@@ -1,69 +1,96 @@
-# Trade Review — Claude research with phone-approved trading
+# Trade Review
 
-The active application is [`cloud-review/`](cloud-review/README.md), deployed on
-Cloudflare Workers and D1. Claude researches and prepares proposals. Only the
-owner’s explicit review can request a live Alpaca order after fresh data and
-cash/risk checks. Notifications alone never approve trades.
+Claude researches markets on a schedule and drafts trade proposals. **Only an
+owner passkey approval can request a live broker order.** Claude holds no
+execution capability: every tool it is given returns `canExecute: false`, and
+it can never approve, submit, cancel or modify an order.
 
-The previous Python quant, local-model, options, crypto and macro writers are
-retired. Their launch/install/deploy commands now stop safely. Verified source
-and historical results are preserved locally under `archive/`; they are not
-part of the active application or deployment. The root `.env` remains private
-for existing credential provisioning and is never copied by an old deploy tool.
-
-Owner activation and Claude trade-draft opt-in are verified. At 2026-11-17
-00:59 UTC, a real Claude context call returned enabled trading, 29 positions
-and `canExecute: false`. Exact phone approval remains necessary for every order.
-The saved weekday schedule now uses Opus 5.5 at 09:00 Eastern and Sonnet 5.5
-hourly from 10:00 through 15:00, with shorter research instructions.
-
-Legacy retirement is verified: 172 local source files and 59 main plus 15
-shadow Oracle source files were archived; old units were masked and legacy
-directories protected. Existing protective broker orders were left untouched.
-
-Cloudflare hosts the active app. New freshness proofs, compact market data,
-research receipts and every-minute watchdogs are deployed in Worker version
-`62b0a13e-02ee-44ff-8555-607e94e3d37f`, with migrations 0010/0011 applied.
-All 388 unit tests, the full native runtime suite and hosted asset/auth/private
-file/MCP checks passed. At 2026-11-17T01:11:37.069Z, primary health and current
-primary/backup heartbeats were verified. Oracle is installed under a separate
-restricted user; its timer is enabled/active and its last check succeeded.
-That user cannot read the old broker environment and has no order capability.
-Oracle's direct generic push test returned one provider acceptance and no
-failures, and the user explicitly confirmed that alert arrived on the phone.
-No outage was forced. Claude's connector settings show all nine tools set to
-Always allow. A fresh Sonnet 5.5 Manual diagnostic completed policy, run start,
-compact SPY data, context and completion; its market-closed receipt was
-independently verified at 2026-11-17T01:16:19.578Z. One repeated context
-permission prompt was explicitly reconfirmed. No report, proposal or order
-was created. The connector cannot approve/execute trades; the first future
-timed run remains unverified, separately from this manual diagnostic.
-The hosted after-hours market-data check correctly labeled its quote stale;
-tool operation does not establish a fresh executable quote or a real fill.
-
-The 20% daily gross-turnover and 2% per-order limits remain; buying and selling
-both consume turnover, so a full portfolio transition may require multiple
-sessions. No real order was used as a verification test.
-
-See [current setup](cloud-review/MORNING-SETUP.md),
-[integration evidence](cloud-review/INTEGRATION-CHECK.md), and
-[cutover/watchdog work](docs/superpowers/plans/2026-11-16-cloud-cutover-watchdogs.md).
-No simulated order, backtest or model output establishes profitable live trading.
-
-## Getting started
-
-See **[SETUP.md](SETUP.md)** for a step-by-step guide: Cloudflare D1, secrets,
-deploying, enrolling a phone passkey, and connecting Claude's scheduled tasks.
-Start on Alpaca paper trading; live execution stays disabled until you turn it
-on deliberately.
+Runs on Cloudflare Workers and D1 against an Alpaca brokerage account.
 
 ## How it works
 
-Claude runs on a schedule, researches public sources, and may draft a proposal
-card. A push notification reaches your phone. **You** approve with a passkey,
-and only then does the Worker re-check the live quote, cash and risk limits and
-submit a single exact order to Alpaca. Claude holds no execution capability:
-every tool it has returns `canExecute: false`, and it can never approve,
-submit, cancel or modify an order.
+```
+Claude (scheduled task)
+  → MCP connector: 9 tools, canExecute:false
+  → Worker saves a research report, may draft a proposal card
+  → push notification to your phone
+  → YOU approve with a passkey
+  → Worker re-checks the live quote, cash and risk, then submits one exact order
+```
 
-This is not financial advice and nothing here predicts returns.
+A notification never approves anything. An approval authorises one exact order
+and nothing else. If the market moves between drafting and your approval, the
+order is **refused** rather than filled at a price you did not agree to — that
+is the system working, not a failure.
+
+## Getting started
+
+**[SETUP.md](SETUP.md)** walks through it: create D1, template your config,
+apply migrations, load secrets, deploy, enrol a phone passkey, and connect
+Claude's scheduled tasks. Start on Alpaca **paper** trading; live execution
+stays off until you deliberately enable it.
+
+## Risk limits
+
+Defined in [`cloud-review/src/live-risk.mjs`](cloud-review/src/live-risk.mjs)
+and enforced server-side on every approval. Read them before going live.
+
+| limit | value | meaning |
+|---|---|---|
+| `grossPercent` | 80% | ceiling on total stock exposure |
+| `namePercent` | 35% | most of the account any one position may become |
+| `sectorPercent` | 50% | per-sector ceiling |
+| `dailyTurnoverPercent` | 20% | how much **Claude** may churn per day; owner-written tickets are outside this |
+| `maxQuoteSpreadPercent` | 1% | refuses to trade on a wide quote |
+| `openDelayMinutes` / `closeBufferMinutes` | 15 / 30 | avoids the open and the close |
+
+A small full exit may cross a wider spread, so a tiny leftover position is not
+permanently unsellable. That allowance is sized off the live bid, so a low
+limit price cannot disguise a large position as a small one.
+
+## Repository
+
+| path | |
+|---|---|
+| `cloud-review/src/` | Worker: risk, trading, research MCP, watchdog, notifications |
+| `cloud-review/public/` | owner review UI; `review-contract.js` holds the rules the Worker and browser must agree on |
+| `cloud-review/tests/` | 913 tests — the main safety net |
+| `cloud-review/integrations/` | the scheduled-task prompts Claude runs |
+| `cloud-review/migrations/` | D1 schema |
+
+## Development
+
+```bash
+cd cloud-review
+npm ci
+cp wrangler.example.jsonc wrangler.jsonc
+npm test              # unit tests
+npm run test:runtime  # isolated workerd + D1 runtime checks
+npm run verify:release
+```
+
+All three must pass before deploying. CI runs the same on every pull request,
+plus a scan that fails the build if a diff contains anything shaped like a
+credential.
+
+Values both the Worker and the browser depend on live in
+`public/review-contract.js` and are imported by both — never copy one into the
+other. Earlier drift between those copies silently hid valid trade cards.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). The rule that matters most: **Claude
+must never gain execution capability**, and a risk guard is not weakened to
+make a test pass.
+
+## Caveats
+
+- Market data is Alpaca's **IEX** feed: one exchange. Quotes on thin names and
+  odd lots are routinely minutes old and widely spread.
+- A protective stop is placed *after* a confirmed fill, so there is a brief
+  unprotected gap. Stops are regular-session stop-market orders: no overnight
+  trigger, slippage possible, no guaranteed fill.
+- Alpaca cannot place stop orders on fractional shares, so buys are
+  whole-share only. Fractional sells are allowed.
+- Nothing here is financial advice. No backtest, simulated order or model
+  output establishes profitable live trading.
