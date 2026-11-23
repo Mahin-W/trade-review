@@ -1,0 +1,250 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+const risk=await import('../src/live-risk.mjs').catch(()=>({}));
+const now=Date.parse('2026-11-16T17:00:00Z');
+const iso=n=>new Date(n).toISOString();
+function fixture(){return {intent:{id:'intent',accountId:'account',mode:'live',payload:{order:{symbol:'AAPL',side:'buy',qty:'1',limitPrice:'100.00',timeInForce:'day'},protection:{type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false}}},snapshot:{mode:'live',capturedAt:iso(now),coherent:true,writerVerified:true,
+ account:{id:'account',status:'ACTIVE',currency:'USD',cash:'1000',equity:'10000',non_marginable_buying_power:'900',short_market_value:'0',trading_blocked:false,account_blocked:false,trade_suspended_by_user:false},
+ configuration:{max_margin_multiplier:'1',no_shorting:true,max_options_trading_level:0},
+ clock:{is_open:true,timestamp:iso(now),next_close:'2026-11-16T21:00:00Z'},positions:[],orders:[],
+ asset:{symbol:'AAPL',class:'us_equity',status:'active',tradable:true,fractionable:true,exchange:'NASDAQ'},quote:{bp:99.99,ap:100,t:iso(now)},
+ pacing:{referenceEquity:10000,spent:0,lastApprovalAt:null}},now};}
+test('live risk validator exists',()=>assert.equal(typeof risk.validateLiveSnapshot,'function'));
+test('eligible protected whole-share DAY limit passes actual numeric cash checks',()=>assert.doesNotThrow(()=>risk.validateLiveSnapshot(fixture())));
+test('shared quote eligibility allows one percent, rejects 1.01 percent, and preserves freshness boundaries',()=>{
+ assert.equal(typeof risk.validateLiveQuote,'function');
+ assert.equal(risk.LIVE_POLICY.maxQuoteSpreadPercent,1);
+ for(const [bp,ap,eligible] of [[99.5,100.5,true],[99.495,100.505,false]]){
+  const quote={bp,ap,t:iso(now)},f=fixture();f.snapshot.quote=quote;f.intent.payload.order.limitPrice='100.51';
+  if(eligible){assert.doesNotThrow(()=>risk.validateLiveQuote(quote,now));assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));}
+  else{assert.throws(()=>risk.validateLiveQuote(quote,now),error=>error.code==='WIDE_QUOTE');assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='WIDE_QUOTE');}
+ }
+ for(const quote of [{bp:100,ap:99,t:iso(now)},{bp:99,ap:100,t:iso(now)}])assert.throws(()=>risk.validateLiveQuote(quote,now),error=>error.code==='WIDE_QUOTE');
+ assert.doesNotThrow(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-10000)},now));
+ assert.doesNotThrow(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-600000)},now));
+ assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-900001)},now),error=>error.code==='STALE_DATA');
+ assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-86400000)},now),error=>error.code==='STALE_DATA');
+ assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now+2001)},now),error=>error.code==='STALE_DATA');
+});
+test('the observed HPE quote passes spread eligibility without relaxing its exact reviewed limit-price bounds',()=>{
+ const f=fixture();f.intent.payload.order={...f.intent.payload.order,symbol:'HPE',limitPrice:'46.09'};f.intent.payload.protection.stopPrice='44.00';f.snapshot.asset.symbol='HPE';f.snapshot.quote={bp:45.69,ap:46.09,t:iso(now)};
+ assert.doesNotThrow(()=>risk.validateLiveQuote(f.snapshot.quote,now));assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ f.intent.payload.order.limitPrice='46.08';assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PRICE_MOVED');
+ f.intent.payload.order.limitPrice='46.56';assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ f.intent.payload.order.limitPrice='46.09';f.snapshot.quote.t=iso(now-900001);assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='STALE_DATA');
+});
+test('favorable quote moves preserve exact limits while worse prices and crossed protective triggers are blocked',()=>{
+ assert.equal(typeof risk.validateLiveOrderQuote,'function');
+ for(const side of ['buy','sell']){
+  const f=fixture();f.intent.payload.order.side=side;
+  if(side==='sell'){delete f.intent.payload.protection;f.snapshot.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];}
+  f.snapshot.quote={bp:side==='buy'?97:103,ap:side==='buy'?97.01:103.01,t:iso(now)};
+  const before=structuredClone(f.intent.payload);
+  assert.doesNotThrow(()=>risk.validateLiveOrderQuote(f.intent.payload,f.snapshot.quote,now));
+  assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));assert.deepEqual(f.intent.payload,before);
+  f.snapshot.quote=side==='buy'?{bp:99.99,ap:100,t:iso(now)}:{bp:100,ap:100.01,t:iso(now)};
+  assert.doesNotThrow(()=>risk.validateLiveOrderQuote(f.intent.payload,f.snapshot.quote,now));
+  f.snapshot.quote=side==='buy'?{bp:100,ap:100.01,t:iso(now)}:{bp:99.99,ap:100,t:iso(now)};
+  assert.throws(()=>risk.validateLiveOrderQuote(f.intent.payload,f.snapshot.quote,now),error=>error.code==='PRICE_MOVED');
+  assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PRICE_MOVED');
+ }
+ const buy=fixture();buy.snapshot.quote={bp:95,ap:95.01,t:iso(now)};
+ assert.throws(()=>risk.validateLiveOrderQuote(buy.intent.payload,buy.snapshot.quote,now),error=>error.code==='PROTECTION_PRICE');
+ assert.throws(()=>risk.validateLiveSnapshot(buy),error=>error.code==='PROTECTION_PRICE');
+ buy.snapshot.quote={bp:95.01,ap:95.02,t:iso(now)};assert.doesNotThrow(()=>risk.validateLiveOrderQuote(buy.intent.payload,buy.snapshot.quote,now));
+ buy.snapshot.quote.t=iso(now-900001);assert.throws(()=>risk.validateLiveOrderQuote(buy.intent.payload,buy.snapshot.quote,now),error=>error.code==='STALE_DATA');
+});
+test('fractional sales respect account permission without disabling whole-share orders',()=>{
+ const sale=()=>{const f=fixture();f.intent.payload.order={...f.intent.payload.order,side:'sell',qty:'0.4',limitPrice:'99.99'};delete f.intent.payload.protection;f.snapshot.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];return f;};
+ const disabled=sale();disabled.snapshot.configuration.fractional_trading=false;
+ assert.throws(()=>risk.validateLiveSnapshot(disabled),error=>error.code==='FRACTIONAL_UNAVAILABLE');
+ const enabled=sale();enabled.snapshot.configuration.fractional_trading=true;assert.doesNotThrow(()=>risk.validateLiveSnapshot(enabled));
+ const whole=fixture();whole.snapshot.configuration.fractional_trading=false;assert.doesNotThrow(()=>risk.validateLiveSnapshot(whole));
+ const absent=sale();assert.doesNotThrow(()=>risk.validateLiveSnapshot(absent));
+ for(const value of [null,0,1,'false','true']){const invalid=sale();invalid.snapshot.configuration.fractional_trading=value;assert.throws(()=>risk.validateLiveSnapshot(invalid),error=>error.code==='INVALID_DATA');}
+});
+test('explicit configuration suspension blocks buys and sells even when account flags are clear',()=>{
+ for(const side of ['buy','sell']){
+  const f=fixture();f.intent.payload.order.side=side;
+  if(side==='sell'){f.intent.payload.order.limitPrice='99.99';f.snapshot.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];}
+  f.snapshot.configuration.suspend_trade=false;assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+  f.snapshot.configuration.suspend_trade=true;
+  assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='TRADING_SUSPENDED');
+ }
+});
+test('closing-only configuration blocks purchases but preserves covered long-position sales',()=>{
+ const buy=fixture();buy.snapshot.configuration.closing_transactions_only=false;assert.doesNotThrow(()=>risk.validateLiveSnapshot(buy));
+ buy.snapshot.configuration.closing_transactions_only=true;
+ assert.throws(()=>risk.validateLiveSnapshot(buy),error=>error.code==='CLOSING_ONLY');
+ const sell=fixture();sell.snapshot.configuration.closing_transactions_only=true;
+ sell.intent.payload.order.side='sell';sell.intent.payload.order.limitPrice='99.99';
+ sell.snapshot.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(sell));
+ sell.intent.payload.order.qty='1.1';assert.throws(()=>risk.validateLiveSnapshot(sell),error=>error.code==='INSUFFICIENT_SHARES');
+});
+test('present configuration restriction flags must be booleans while absence stays compatible',()=>{
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(fixture()));
+ for(const flag of ['suspend_trade','closing_transactions_only'])for(const value of [null,undefined,0,1,'false','true']){
+  const f=fixture();f.snapshot.configuration[flag]=value;
+  assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='INVALID_DATA');
+ }
+});
+test('margin settings, missing settled capacity, stale quotes and nonfractionable assets reject',()=>{
+ for(const change of [f=>f.snapshot.configuration.max_margin_multiplier='4',f=>delete f.snapshot.account.non_marginable_buying_power,f=>f.snapshot.quote.t=iso(now-900001),f=>{f.snapshot.asset.fractionable=false;f.intent.payload.order.qty='0.4';},f=>f.snapshot.account.cash='-1']){
+  const f=fixture();change(f);assert.throws(()=>risk.validateLiveSnapshot(f));
+ }
+});
+test('buy uses the lesser cash ceiling and includes cash buffer',()=>{
+ const f=fixture();f.snapshot.account.cash='50';f.snapshot.account.non_marginable_buying_power='5000';assert.throws(()=>risk.validateLiveSnapshot(f),/cash/i);
+ f.snapshot.account.cash='5000';f.snapshot.account.non_marginable_buying_power='50';assert.throws(()=>risk.validateLiveSnapshot(f),/cash/i);
+});
+test('protected shares, external buy orders and unknown asset classifications block',()=>{
+ const f=fixture();f.intent.payload.order.side='sell';f.intent.payload.order.limitPrice='99.99';f.snapshot.positions=[{symbol:'AAPL',qty:'1',qty_available:'0.2',market_value:'100'}];assert.throws(()=>risk.validateLiveSnapshot(f),/shares/i);
+ const g=fixture();g.snapshot.orders=[{side:'buy',symbol:'MSFT',status:'new',type:'limit',qty:'1',filled_qty:'0',limit_price:'100'}];assert.throws(()=>risk.validateLiveSnapshot(g),/order/i);
+ const h=fixture();h.intent.payload.order.symbol='UNVERIFIED';h.snapshot.asset.symbol='UNVERIFIED';assert.throws(()=>risk.validateLiveSnapshot(h),/classification/i);
+});
+test('opening allowance, daily budget and close buffer remain while timed cadence is removed',()=>{
+ for(const time of ['2026-11-16T14:35:00Z','2026-11-16T20:45:00Z']){const f=fixture();f.now=Date.parse(time);f.snapshot.capturedAt=f.snapshot.clock.timestamp=f.snapshot.quote.t=time;assert.throws(()=>risk.validateLiveSnapshot(f),/pacing/i);}
+ const f=fixture();f.snapshot.pacing.lastApprovalAt=iso(now);assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ const g=fixture();g.snapshot.pacing.spent=2000;assert.throws(()=>risk.validateLiveSnapshot(g),/turnover/i);
+ const h=fixture();h.snapshot.clock.next_close='2026-11-16T17:15:00Z';assert.throws(()=>risk.validateLiveSnapshot(h),/pacing/i);
+});
+test('cash-only configuration never changes existing holdings or protective orders',()=>{
+ const f=fixture();f.snapshot.orders=[{symbol:'ARCC',side:'sell',type:'trailing_stop',status:'new',qty:'2',filled_qty:'0'}];const before=structuredClone(f);risk.validateLiveSnapshot(f);assert.deepEqual(f,before);
+});
+test('changed snapshots and shorts reject before submission',()=>{
+ const f=fixture();f.snapshot.coherent=false;assert.throws(()=>risk.validateLiveSnapshot(f),/snapshot/i);
+ const g=fixture();g.snapshot.account.short_market_value='-100';assert.throws(()=>risk.validateLiveSnapshot(g),/short/i);
+});
+test('null or coerced account numbers and missing cadence evidence fail closed',()=>{
+ for(const value of [null,'',false,[],undefined]){
+  const f=fixture();f.snapshot.account.short_market_value=value;assert.throws(()=>risk.validateLiveSnapshot(f),/account|short/i);
+  const g=fixture();g.snapshot.pacing.lastApprovalAt=value;if(value!==null)assert.throws(()=>risk.validateLiveSnapshot(g),/pacing/i);
+ }
+});
+test('omitted optional options metadata does not invent permissions or block equity-only execution',()=>{
+ const f=fixture();delete f.snapshot.configuration.max_options_trading_level;
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ assert.equal(f.snapshot.configuration.max_options_trading_level,undefined);
+ for(const level of [null,1,'0']){const g=fixture();g.snapshot.configuration.max_options_trading_level=level;assert.throws(()=>risk.validateLiveSnapshot(g),/settings/i);}
+ const option=fixture();delete option.snapshot.configuration.max_options_trading_level;option.snapshot.asset.class='us_option';assert.throws(()=>risk.validateLiveSnapshot(option),/equity/i);
+});
+test('whole-share buys below one dollar reject while small covered fractional sells remain permitted',()=>{
+ const f=fixture();f.intent.payload.order.limitPrice='0.50';f.intent.payload.protection.stopPrice='0.40';f.snapshot.quote={bp:.4999,ap:.5,t:iso(now)};
+ assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='MINIMUM_BUY');
+ f.intent.payload.order.qty='2';assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ f.intent.payload.order.side='sell';f.intent.payload.order.qty='0.1';f.intent.payload.order.limitPrice='0.4999';delete f.intent.payload.protection;
+ f.snapshot.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'.5'}];f.snapshot.positions[0].market_value='0.5';assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+});
+
+test('new buys require a reviewed whole-share stop below the fresh bid and healthy coverage',()=>{
+ const f=fixture();f.intent.payload.order.qty='1';delete f.intent.payload.protection;
+ assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_REQUIRED');
+ f.intent.payload.protection={type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false};
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ f.intent.payload.protection.stopPrice='99.99';assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_PRICE');
+ f.intent.payload.protection.stopPrice='95.00';f.snapshot.protectionReady=false;
+ assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_UNRESOLVED');
+ delete f.snapshot.protectionReady;f.intent.payload.order.qty='0.4';
+ assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_REQUIRED');
+});
+
+function timed(time,{close='2026-11-16T21:00:00Z',qty='1',spent=0}={}){
+ const f=fixture();f.now=Date.parse(time);f.snapshot.capturedAt=f.snapshot.clock.timestamp=f.snapshot.quote.t=time;
+ f.snapshot.clock.next_close=close;f.intent.payload.order.qty=qty;f.snapshot.pacing.spent=spent;return f;
+}
+test('the full daily turnover is unavailable at9:44 and entirely available at9:45, with no intraday drip',()=>{
+ assert.throws(()=>risk.validateLiveSnapshot(timed('2026-11-16T14:44:00Z')),e=>e.code==='PACING_WINDOW');
+ // The whole 20% is released the moment the window opens; there is no ramp.
+ const open=timed('2026-11-16T14:45:00Z');
+ const a=risk.livePacingAllowance({equity:10000,referenceEquity:10000,spent:0,clock:open.snapshot.clock,now:open.now});
+ assert.equal(a.released,2000);assert.equal(a.remaining,2000);
+ // Spend still reduces the allowance and still binds exactly.
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(timed('2026-11-16T14:45:00Z',{qty:'2',spent:1800})));
+ assert.throws(()=>risk.validateLiveSnapshot(timed('2026-11-16T14:45:00Z',{qty:'2',spent:1800.01})),e=>e.code==='TURNOVER_LIMIT');
+});
+test('the allowance is a flat20% for full and early sessions and never exceeds it',()=>{
+ assert.equal(typeof risk.livePacingAllowance,'function');
+ // Same released figure early and late in the session, and for an early close.
+ for(const [time,close] of [['2026-11-16T14:46:00Z','2026-11-16T21:00:00Z'],['2026-11-16T17:37:30Z','2026-11-16T21:00:00Z'],['2026-11-16T16:07:30Z','2026-11-16T18:00:00Z']]){
+  const f=timed(time,{close});const a=risk.livePacingAllowance({equity:10000,referenceEquity:10000,spent:800,clock:f.snapshot.clock,now:f.now});
+  assert.equal(a.inWindow,true);assert.equal(a.released,2000);assert.equal(a.remaining,1200);
+  // Probe the turnover edge with spend, not order size, so cash and per-name
+  // limits cannot mask it: 20% of 10000 leaves exactly 200 at spent=1800.
+  assert.doesNotThrow(()=>risk.validateLiveSnapshot(timed(time,{close,qty:'2',spent:1800})));
+  assert.throws(()=>risk.validateLiveSnapshot(timed(time,{close,qty:'2',spent:1800.01})),e=>e.code==='TURNOVER_LIMIT');
+ }
+ // The 20% cap still exhausts, and the window still shuts 30 minutes early.
+ for(const [time,close] of [['2026-11-16T20:29:59Z','2026-11-16T21:00:00Z'],['2026-11-16T17:29:59Z','2026-11-16T18:00:00Z']]){
+  const f=timed(time,{close}),a=risk.livePacingAllowance({equity:10000,referenceEquity:10000,spent:2000,clock:f.snapshot.clock,now:f.now});
+  assert.equal(a.released,2000);assert.equal(a.remaining,0);assert.throws(()=>risk.validateLiveSnapshot({...f,snapshot:{...f.snapshot,pacing:{...f.snapshot.pacing,spent:2000}}}),e=>e.code==='TURNOVER_LIMIT');
+  f.now+=1000;f.snapshot.capturedAt=f.snapshot.clock.timestamp=f.snapshot.quote.t=iso(f.now);
+  assert.throws(()=>risk.validateLiveSnapshot(f),e=>e.code==='PACING_WINDOW');
+ }
+});
+test('no per-order slice cap remains: exits are bounded by shares held and buys by the per-name limit',()=>{
+ const f=timed('2026-11-16T17:37:30Z',{qty:'5'});assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ // A buy is still concentration-bound, now at 35% of equity. Fund the fixture
+ // past its 850 cash ceiling so the concentration caps are what actually bind.
+ f.snapshot.account.cash='10000';f.snapshot.account.non_marginable_buying_power='10000';
+ f.intent.payload.order.qty='36';assert.throws(()=>risk.validateLiveSnapshot(f),e=>e.code==='NAME_LIMIT');
+ // Between the per-name cap and the order size, the flat 20% daily turnover is
+ // what binds first: no single order can exceed it however large the name cap.
+ f.intent.payload.order.qty='21';assert.throws(()=>risk.validateLiveSnapshot(f),e=>e.code==='TURNOVER_LIMIT');
+ f.intent.payload.order.qty='5';assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ f.intent.payload.order.side='sell';f.snapshot.quote.bp=100;f.snapshot.quote.ap=100.01;delete f.intent.payload.protection;
+ f.snapshot.positions=[{symbol:'AAPL',qty:'10',qty_available:'10',market_value:'1000'}];
+ // An exit larger than the old 5% slice now succeeds; the whole position can go
+ // in one order, and only the shares actually available bound it.
+ f.intent.payload.order.qty='5.01';assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ f.intent.payload.order.qty='10';assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ f.intent.payload.order.qty='10.01';assert.throws(()=>risk.validateLiveSnapshot(f),e=>e.code==='INSUFFICIENT_SHARES');
+ f.intent.payload.order.qty='5';f.snapshot.pacing.lastApprovalAt=iso(f.now);assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ f.snapshot.pacing.lastApprovalAt=iso(f.now-11*60000);assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+});
+
+test('shared allowance uses the lesser daily reference, excludes closed or next-day sessions and rejects malformed spend',()=>{
+ const f=timed('2026-11-16T17:37:30Z'),input={equity:10000,referenceEquity:9000,spent:0,clock:f.snapshot.clock,now:f.now};
+ const first=risk.livePacingAllowance(input),declined=risk.livePacingAllowance({...input,equity:9000,referenceEquity:10000});
+ assert.equal(first.released,1800);assert.deepEqual(first,declined);
+ for(const clock of [{...input.clock,is_open:false},{...input.clock,next_close:'2026-11-17T21:00:00Z'}])assert.equal(risk.livePacingAllowance({...input,clock}).remaining,0);
+ for(const spent of [-1,null,'',NaN])assert.throws(()=>risk.livePacingAllowance({...input,spent}));
+});
+
+test('quote freshness is minutes while account and clock freshness stay seconds',()=>{
+ // A reviewed DAY limit order caps its own execution price, so a minutes-old IEX
+ // quote cannot fill worse than approved. A stale ACCOUNT snapshot can
+ // double-spend cash, so that budget is intentionally unchanged.
+ assert.equal(risk.LIVE_POLICY.quoteMaxAgeMilliseconds,900000);
+ assert.equal(risk.LIVE_POLICY.systemMaxAgeMilliseconds,10000);
+ for(const age of [0,60000,600000,900000])assert.doesNotThrow(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-age)},now),`quote age ${age} should pass`);
+ for(const age of [900001,3600000,86400000])assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-age)},now),error=>error.code==='STALE_DATA',`quote age ${age} should fail`);
+ const stale=fixture();stale.snapshot.capturedAt=iso(now-10001);
+ assert.throws(()=>risk.validateLiveSnapshot(stale),error=>error.code==='STALE_DATA');
+ const staleClock=fixture();staleClock.snapshot.clock={...staleClock.snapshot.clock,timestamp:iso(now-10001)};
+ assert.throws(()=>risk.validateLiveSnapshot(staleClock),error=>error.code==='STALE_DATA');
+});
+
+test('a small full exit may cross a wider spread, but a large one may not, and a low limit cannot fake one',()=>{
+ const wide=f=>{f.snapshot.quote.bp=96;f.snapshot.quote.ap=100;return f;};  // 4.08% spread
+ const sell=(qty,limit)=>{
+  const f=wide(fixture());
+  f.intent.payload.order={...f.intent.payload.order,side:'sell',qty,limitPrice:limit};
+  delete f.intent.payload.protection;
+  f.snapshot.positions=[{symbol:'AAPL',qty:'50',qty_available:'50',market_value:'4800'}];
+  return f;
+ };
+ // 0.2 shares at a 96 bid is about 19 dollars: dust, so the wider cap applies.
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(sell('0.2','90.00')));
+ // 10 shares is about 960 dollars: the standard 1% guard still refuses it.
+ assert.throws(()=>risk.validateLiveSnapshot(sell('10','90.00')),e=>e.code==='WIDE_QUOTE');
+ // A deliberately low limit does not shrink the exit: it is valued at the live
+ // bid, so 10 shares stays large however the limit is written.
+ assert.throws(()=>risk.validateLiveSnapshot(sell('10','1.00')),e=>e.code==='WIDE_QUOTE');
+ // The allowance is for exits only; a buy of the same size keeps the 1% guard.
+ const buy=wide(fixture());buy.intent.payload.order={...buy.intent.payload.order,qty:'1',limitPrice:'100.00'};
+ assert.throws(()=>risk.validateLiveSnapshot(buy),e=>e.code==='WIDE_QUOTE');
+ // A spread past even the dust cap is still refused.
+ const absurd=sell('0.2','90.00');absurd.snapshot.quote.bp=80;absurd.snapshot.quote.ap=100;
+ assert.throws(()=>risk.validateLiveSnapshot(absurd),e=>e.code==='WIDE_QUOTE');
+});

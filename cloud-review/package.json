@@ -1,0 +1,38 @@
+{
+  "name": "trade-review",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "preview": "npm run build:browser && node scripts/preview.mjs",
+    "build": "npm run build:browser && wrangler deploy --dry-run --outdir dist",
+    "deploy": "npm run build:browser && node scripts/check-deploy.mjs && wrangler deploy",
+    "build:browser": "node scripts/build-browser.mjs",
+    "test:runtime": "npm run build && node scripts/runtime-smoke.mjs && node scripts/push-runtime-smoke.mjs && node scripts/live-runtime-smoke.mjs && node tests/watchdog-runtime.mjs",
+    "verify:release": "node scripts/verify-release.mjs",
+    "test:live-runtime": "node scripts/live-runtime-smoke.mjs",
+    "test:push-runtime": "node scripts/push-runtime-smoke.mjs",
+    "prepare:secrets": "node scripts/prepare-secrets.mjs",
+    "check:hosted": "node scripts/hosted-smoke.mjs",
+    "check:research": "node scripts/check-research-connector.mjs"
+  },
+  "dependencies": {
+    "@block65/webcrypto-web-push": "2.0.0",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@simplewebauthn/browser": "14.0.0",
+    "@simplewebauthn/server": "14.1.0",
+    "lightweight-charts": "5.3.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261113.0-beta",
+    "qrcode": "1.5.4",
+    "wrangler": "4.162.0"
+  }
+}

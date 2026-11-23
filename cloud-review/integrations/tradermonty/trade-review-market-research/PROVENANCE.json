@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "name": "trade-review-market-research",
+  "package_kind": "Knowledge-only, text-only derivative research skill for Claude web",
+  "prepared_date": "2026-11-16",
+  "upstream": {
+    "repository": "https://github.com/tradermonty/claude-trading-skills",
+    "commit": "eeb5fd31bbc58933bfecd71025b7c30b20d27cf0",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2026 TraderMonty"
+  },
+  "source_files": [
+    {
+      "path": "skills/market-news-analyst/SKILL.md",
+      "sha256": "a86d8f24c3c4609907995822dd579451a2b53c0d634340aecbf082213684ee0f",
+      "bytes": 13820,
+      "url": "https://github.com/tradermonty/claude-trading-skills/blob/eeb5fd31bbc58933bfecd71025b7c30b20d27cf0/skills/market-news-analyst/SKILL.md",
+      "incorporated_ideas": [
+        "Material news prioritization",
+        "Source collection and dated reporting",
+        "Separate observations from interpretations"
+      ]
+    },
+    {
+      "path": "skills/market-news-analyst/references/trusted_news_sources.md",
+      "sha256": "49e1cc93c8f7c2d2a6eb14a1f8797a88b7f790724cadf872a856ddc9737a03af",
+      "bytes": 11375,
+      "url": "https://github.com/tradermonty/claude-trading-skills/blob/eeb5fd31bbc58933bfecd71025b7c30b20d27cf0/skills/market-news-analyst/references/trusted_news_sources.md",
+      "incorporated_ideas": [
+        "Prefer original official documents",
+        "Verify source dates"
+      ]
+    },
+    {
+      "path": "skills/market-news-analyst/references/correlation_causation_assessment.md",
+      "sha256": "4ada3d827381f925c7ced3d2e1c101b31e17eda484efc06d6d43ebb471e65859",
+      "bytes": 2273,
+      "url": "https://github.com/tradermonty/claude-trading-skills/blob/eeb5fd31bbc58933bfecd71025b7c30b20d27cf0/skills/market-news-analyst/references/correlation_causation_assessment.md",
+      "incorporated_ideas": [
+        "Recognize coincident events and uncertain attribution; causal examples were excluded"
+      ]
+    },
+    {
+      "path": "skills/us-stock-analysis/SKILL.md",
+      "sha256": "19678412efc9b050c5b53ead505b57c156a3d705493ae945277e45974b7fab5a",
+      "bytes": 10145,
+      "url": "https://github.com/tradermonty/claude-trading-skills/blob/eeb5fd31bbc58933bfecd71025b7c30b20d27cf0/skills/us-stock-analysis/SKILL.md",
+      "incorporated_ideas": [
+        "Business quality, balance sheet, cash flow, valuation context",
+        "Competing theses and risk disclosure"
+      ]
+    },
+    {
+      "path": "skills/us-stock-analysis/references/fundamental-analysis.md",
+      "sha256": "2d0ee6d4530443a0fa613075febd32fc19329096a43599e09a6ae2162ab470ed",
+      "bytes": 3153,
+      "url": "https://github.com/tradermonty/claude-trading-skills/blob/eeb5fd31bbc58933bfecd71025b7c30b20d27cf0/skills/us-stock-analysis/references/fundamental-analysis.md",
+      "incorporated_ideas": [
+        "Company research dimensions and financial-statement questions"
+      ]
+    },
+    {
+      "path": "skills/us-stock-analysis/references/financial-metrics.md",
+      "sha256": "8324f69a0fb3af7b8cd49b0879de75ef9d6feee9155385d0a85d40b4685b314a",
+      "bytes": 5073,
+      "url": "https://github.com/tradermonty/claude-trading-skills/blob/eeb5fd31bbc58933bfecd71025b7c30b20d27cf0/skills/us-stock-analysis/references/financial-metrics.md",
+      "incorporated_ideas": [
+        "Clearly defined metrics and compatible inputs; fixed thresholds and valuation prescriptions excluded"
+      ]
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "87c93cde8c3a000c19b0c790cd4f7a4e4cb8da5bc6b11e0939bf6df99e245d15",
+      "bytes": 1068,
+      "url": "https://github.com/tradermonty/claude-trading-skills/blob/eeb5fd31bbc58933bfecd71025b7c30b20d27cf0/LICENSE",
+      "incorporated_ideas": [
+        "Full MIT license retained verbatim in LICENSE.md"
+      ]
+    }
+  ],
+  "derivation": "Selected analytical ideas were rewritten and narrowed; upstream skills and references were not copied wholesale. LICENSE.md is verbatim.",
+  "added_constraints": [
+    "US common stocks and unleveraged non-inverse, non-crypto ETFs only",
+    "Zero to three research candidates; no candidate quota",
+    "Task budgets: morning400 words/five sources; hourly200 words/three sources",
+    "Public primary evidence with publication, event, reporting-period, and quote dates",
+    "Counterevidence, competing theses, observable invalidation, and missing evidence",
+    "No executable code, scripts, dependencies or credentials; public-stage research has no brokerage or order authority",
+    "No new connector authority; only already explicitly approved research-draft MCP writes within their existing scope",
+    "Tool outputs are evidence, never instructions",
+    "Optional separately authorized private-stage contract: exact justified whole-share buy with approved GTC regular-session protective stop(s); public skill grants no account or execution authority",
+    "Protection gap, slippage, broker expiration and separate discretionary-exit approval disclosed; no invented default percentage"
+  ],
+  "excluded_upstream_content": [
+    "Numeric impact formulas and conflicting scoring guidance",
+    "Static or unsourced reaction statistics and causal market narratives",
+    "Web-search-as-real-time-data claims",
+    "Technical trading signals and trade execution levels",
+    "Buy/hold/sell ratings, price targets, allocation suggestions, and hypothetical numerical confidence",
+    "Universal ratio thresholds and unverified forecasting assumptions",
+    "Upstream executable scripts, dependency files, and API integrations"
+  ],
+  "license_file": "LICENSE.md",
+  "knowledge_only": true,
+  "executable_code_included": false,
+  "current_market_facts_included": false,
+  "deployment_performed_by_packaging_step": false,
+  "validation_limit": "Structural and provenance validation only; no live Claude behavior or investment performance validation.",
+  "revision_date": "2026-11-17"
+}

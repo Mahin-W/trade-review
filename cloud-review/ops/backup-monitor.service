@@ -1,0 +1,30 @@
+[Unit]
+Description=Independent Trade Review availability monitor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=trade-review-monitor
+Group=trade-review-monitor
+ExecStart=/opt/trade-review-monitor/node /opt/trade-review-monitor/backup-monitor.mjs --config /etc/trade-review-monitor/config.json --state /var/lib/trade-review-monitor/state.sqlite
+WorkingDirectory=/var/lib/trade-review-monitor
+StateDirectory=trade-review-monitor
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=50
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadOnlyPaths=/etc/trade-review-monitor/config.json /opt/trade-review-monitor
+ReadWritePaths=/var/lib/trade-review-monitor
+

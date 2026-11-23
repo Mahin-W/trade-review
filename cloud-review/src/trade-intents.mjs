@@ -1,0 +1,485 @@
+import { ReviewError } from './errors.mjs';
+import { createContextProofStore, validateContextEvidence, LIVE_REVIEW_MILLISECONDS } from './context-proof.mjs';
+
+/**
+ * Durable reviewed-intent journal only: no network, broker, environment switch,
+ * or dispatch capability. A live row/approval/claim is not live activation.
+ *
+ * The trusted server binds owner, accountId, mode and policyVersion at creation
+ * of this store. The maker can supply only the strict review payload. Human
+ * routes must authenticate the owner session and enforce CSRF before passing
+ * reviewerId to decideExplicit; a model/machine endpoint must never expose it.
+ * Source validation checks syntax only. It does not verify evidence or markets.
+ * New approvals and claims require this store's current policyVersion. Older
+ * versions remain visible and may be declined or reconciled; their active
+ * reservations still block the entire account regardless of policy version.
+ * Claims journal a reservation before any future independently gated execution;
+ * fresh risk evidence and manual cutover remain outside this storage module.
+ */
+export const TRADE_INTENT_LIMITS = Object.freeze({
+  rationaleCharacters: 4000, riskCharacters: 2000, sources: 12,
+  sourceTitleCharacters: 160, sourceUrlCharacters: 2048, payloadBytes: 60000,
+  reviewMilliseconds: LIVE_REVIEW_MILLISECONDS, paperReviewMilliseconds: 900000, claimMilliseconds: 60000, listLimit: 100,
+  maximumQuantity: 999999999, maximumNotional: 1e12
+});
+const ACTIVE = ['SUBMITTING', 'UNKNOWN', 'ACKNOWLEDGED', 'PARTIALLY_FILLED'];
+const TERMINAL = ['FILLED', 'CANCELED', 'EXPIRED', 'REJECTED'];
+const encoder = new TextEncoder();
+const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+const bad = message => { throw new ReviewError(400, message); };
+
+function shape(value, required, optional = []) {
+  if (!value || Object.getPrototypeOf(value) !== Object.prototype ||
+      required.some(key => !own(value, key)) ||
+      Reflect.ownKeys(value).some(key => typeof key !== 'string' || ![...required, ...optional].includes(key))) {
+    bad('Trade intent fields do not match the accepted schema.');
+  }
+  for (const key of Object.keys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !own(descriptor, 'value')) bad('Trade intent fields must be literal values.');
+  }
+}
+
+function text(value, max, label, multiline = false) {
+  const controls = multiline ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/;
+  if (typeof value !== 'string' || !value.trim() || value.length > max || controls.test(value)) bad(`${label} is missing or invalid.`);
+  return value;
+}
+
+function clock(now) {
+  if (!Number.isSafeInteger(now) || now < 0 || now > Date.parse('9999-12-31T23:44:59.999Z')) {
+    throw new ReviewError(503, 'The trade review clock is unavailable.');
+  }
+  return new Date(now).toISOString();
+}
+
+function timestamp(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) ||
+      !Number.isFinite(Date.parse(value)) || new Date(Date.parse(value)).toISOString() !== value) bad('A real ISO UTC timestamp is required.');
+  return value;
+}
+
+// Normalize maker-supplied publication claims only. Existing stored payloads and
+// their hashes are never rewritten; canonical legacy inputs retain their hash.
+export function normalizeSourceTimestamp(value) {
+  const match = typeof value === 'string' && /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (!match || Number(match[2]) > 23 || Number(match[3]) > 59 || Number(match[4]) > 59) bad('A real RFC3339 publication timestamp is required.');
+  const date = Date.parse(match[1] + 'T00:00:00.000Z');
+  if (!Number.isFinite(date) || new Date(date).toISOString().slice(0,10) !== match[1]) bad('A real RFC3339 publication timestamp is required.');
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) bad('A real RFC3339 publication timestamp is required.');
+  const normalized = new Date(parsed).toISOString();
+  if (!/^\d{4}-/.test(normalized)) bad('Publication timestamp is outside supported bounds.');
+  return normalized;
+}
+
+function sourceURL(value) {
+  text(value, TRADE_INTENT_LIMITS.sourceUrlCharacters, 'Source URL');
+  let url;
+  try { url = new URL(value); } catch { bad('Source URL must be public HTTPS.'); }
+  const host = url.hostname.toLowerCase();
+  if (value !== value.trim() || !value.startsWith('https://') || url.protocol !== 'https:' ||
+      url.username || url.password || url.port || host.endsWith('.') || !host.includes('.') ||
+      /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':') || host.includes('[') ||
+      /(?:^|\.)(?:localhost|local|internal|invalid|test)$/.test(host)) bad('Source URL must be public HTTPS without credentials or a custom port.');
+  return value;
+}
+
+const SHARE_SCALE = 1000000000n;
+function decimalUnits(value, places) {
+  if (typeof value !== 'string' || !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) bad('A nonnegative decimal string is required.');
+  const [whole, fraction = ''] = value.split('.');
+  if (fraction.length > places || whole.length > 12) bad('Decimal precision exceeds supported bounds.');
+  return BigInt(whole) * 10n ** BigInt(places) + BigInt((fraction + '0'.repeat(places)).slice(0, places));
+}
+function quantityString(units) {
+  const whole = units / SHARE_SCALE, fraction = String(units % SHARE_SCALE).padStart(9, '0').replace(/0+$/, '');
+  return `${whole}${fraction ? `.${fraction}` : ''}`;
+}
+function numberDecimal(value) {
+  if (!Number.isFinite(value) || value < 0) bad('Invalid observed quantity.');
+  const [coefficient, exponent = '0'] = String(value).split('e');
+  const [whole, fraction = ''] = coefficient.split('.');
+  const digits = whole + fraction, point = whole.length + Number(exponent);
+  return point <= 0 ? `0.${'0'.repeat(-point)}${digits}` : point >= digits.length ? digits + '0'.repeat(point - digits.length) : `${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+function journalQuantity(units) {
+  const number = Number(quantityString(units));
+  if (decimalUnits(numberDecimal(number), 9) !== units) bad('Quantity exceeds exact journal precision.');
+  return number;
+}
+
+/** Exact cent-rounded cash and share remainders; no binary subtraction/sizing. */
+export function tradeOrderAmounts(order, filledQty = '0') {
+  shape(order, ['symbol', 'side', 'qty', 'limitPrice', 'timeInForce']);
+  if (typeof order.symbol !== 'string' || !/^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol) ||
+      !['buy', 'sell'].includes(order.side) || order.timeInForce !== 'day') bad('Only valid equity DAY limit orders are supported.');
+  const quantity = decimalUnits(order.qty, 9);
+  if (quantity <= 0n || quantity > BigInt(TRADE_INTENT_LIMITS.maximumQuantity) * SHARE_SCALE) bad('Quantity is outside supported bounds.');
+  const priceUnits = decimalUnits(order.limitPrice, 4);
+  if (priceUnits <= 0n || (priceUnits >= 10000n && (order.limitPrice.split('.')[1]?.length ?? 0) > 2)) bad('A supported decimal limit price is required.');
+  const filled = decimalUnits(typeof filledQty === 'number' ? numberDecimal(filledQty) : filledQty, 9);
+  if (filled > quantity) bad('Filled quantity exceeds the reviewed quantity.');
+  const divisor = SHARE_SCALE * 100n;
+  const cash = units => Number((units * priceUnits + divisor - 1n) / divisor) / 100;
+  const notional = cash(quantity);
+  if (notional > TRADE_INTENT_LIMITS.maximumNotional) bad('Order notional is outside supported bounds.');
+  return { qty: journalQuantity(quantity), price: Number(order.limitPrice), notional,
+    filledQty: journalQuantity(filled), remainingQty: journalQuantity(quantity - filled),
+    reservedCash: order.side === 'buy' ? cash(quantity - filled) : 0 };
+}
+
+/** Ceiling in integer cents, including provider average prices up to 18 decimals. */
+export function filledNotionalCents(order, filledQty, averagePrice) {
+  const amount=tradeOrderAmounts(order,filledQty),qty=decimalUnits(filledQty,9);
+  if(qty===0n){if(averagePrice!=null&&decimalUnits(averagePrice,18)!==0n)bad('Zero fill cannot carry an execution price.');return '0';}
+  const average=decimalUnits(averagePrice,18),limit=decimalUnits(order.limitPrice,18);
+  if(average<=0n||(order.side==='buy'?average>limit:average<limit))bad('Fill price is outside the reviewed limit.');
+  const divisor=10n**25n, cents=(qty*average+divisor-1n)/divisor;
+  if(cents>BigInt(Number.MAX_SAFE_INTEGER))bad('Execution notional exceeds journal bounds.');
+  return String(cents);
+}
+
+export function meetsMinimumBuy(order) {
+  tradeOrderAmounts(order);
+  return decimalUnits(order.qty,9)*decimalUnits(order.limitPrice,4)>=SHARE_SCALE*10000n;
+}
+
+/** New buy consent includes an exact regular-session GTC stop. Legacy rows
+ * remain hash-compatible; callers apply required=true only before new dispatch. */
+export function validateProtectivePlan(payload,{required=true}={}) {
+  const order=payload?.order;tradeOrderAmounts(order);
+  const plan=payload.protection;
+  if(order.side==='sell'){if(plan!==undefined)bad('A sell cannot attach a new protective stop.');return null;}
+  if(plan===undefined){if(required)bad('A buy requires an exact reviewed protective stop.');return null;}
+  shape(plan,['type','stopPrice','timeInForce','extendedHours']);
+  if(plan.type!=='stop'||plan.timeInForce!=='gtc'||plan.extendedHours!==false)bad('Only a regular-session GTC stop-market is supported.');
+  if(!/^[1-9]\d{0,8}$/.test(order.qty))bad('Protected new buys require whole shares.');
+  const price=decimalUnits(plan.stopPrice,4),limit=decimalUnits(order.limitPrice,4);
+  if(price<=0n||price>=limit||(price>=10000n&&(plan.stopPrice.split('.')[1]?.length??0)>2))bad('The exact stop must have supported precision and be below the buy limit.');
+  return {type:'stop',stopPrice:plan.stopPrice,timeInForce:'gtc',extendedHours:false};
+}
+
+function validatePayload(input) {
+  shape(input, ['order', 'rationale', 'risk', 'sources'], ['protection']);
+  const order = input.order;
+  tradeOrderAmounts(order);
+  if (!Array.isArray(input.sources) || input.sources.length < 1 || input.sources.length > TRADE_INTENT_LIMITS.sources) bad('One to twelve sources are required.');
+  const sources = Array.from(input.sources, source => {
+    shape(source, ['title', 'url'], ['publishedAt']);
+    return { title: text(source.title, TRADE_INTENT_LIMITS.sourceTitleCharacters, 'Source title'), url: sourceURL(source.url),
+      ...(own(source, 'publishedAt') ? { publishedAt: normalizeSourceTimestamp(source.publishedAt) } : {}) };
+  });
+  const value = { order: { symbol: order.symbol, side: order.side, qty: order.qty, limitPrice: order.limitPrice, timeInForce: 'day' },
+    rationale: text(input.rationale, TRADE_INTENT_LIMITS.rationaleCharacters, 'Rationale', true),
+    risk: text(input.risk, TRADE_INTENT_LIMITS.riskCharacters, 'Risk', true), sources,
+    ...(own(input,'protection')?{protection:validateProtectivePlan(input)}:{}) };
+  const body = JSON.stringify(value);
+  if (encoder.encode(body).length > TRADE_INTENT_LIMITS.payloadBytes) bad('Trade intent payload is too large.');
+  return { value, body };
+}
+
+export const normalizeTradePayload = input => validatePayload(input).value;
+
+function canonical(value) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean' ||
+      (typeof value === 'number' && Number.isFinite(value))) return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && Object.getPrototypeOf(value) === Object.prototype) {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
+  }
+  bad('Unsupported hash value.');
+}
+
+export async function hashTradeIntent(intent) {
+  const content = canonical({ version: intent.evidence ? 'trade-intent-v2' : 'trade-intent-v1', id: intent.id, owner: intent.owner,
+    accountId: intent.accountId, mode: intent.mode, policyVersion: intent.policyVersion,
+    payload: intent.payload, createdAt: intent.createdAt, expiresAt: intent.expiresAt,
+    ...(intent.evidence ? {evidence:intent.evidence} : {}) });
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(content)));
+  return Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+}
+
+export async function hashTradeProposalPayload(payload, contextReceiptId) {
+  const { value } = validatePayload(payload);
+  if(contextReceiptId!==undefined&& (typeof contextReceiptId!=='string'||!/^[a-f0-9-]{36}$/.test(contextReceiptId)))bad('A context receipt identifier is required.');
+  const body=contextReceiptId===undefined?`trade-proposal-request-v1:${canonical(value)}`:`trade-proposal-request-v2:${canonical({payload:value,contextReceiptId})}`;
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(body)));
+  return Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+}
+
+export async function tradeClientOrderIdFor(intent) {
+  return `tri-${(await hashTradeIntent(intent)).slice(0, 40)}`;
+}
+
+function present(row) {
+  if (!row) return null;
+  return { id: row.id, owner: row.owner, accountId: row.account_id, mode: row.mode, policyVersion: row.policy_version,
+    payload: JSON.parse(row.payload), evidence: row.evidence ? JSON.parse(row.evidence) : null, payloadHash: row.payload_hash, createdAt: row.created_at, expiresAt: row.expires_at,
+    approval: row.approval ? JSON.parse(row.approval) : null, state: row.state, clientOrderId: row.client_order_id,
+    reservedCash: row.reserved_cash, remainingQty: row.remaining_qty, filledQty: row.filled_qty,
+    dispatchStartedAt: row.dispatch_started_at ?? null, filledAveragePrice: row.filled_average_price ?? null, filledNotionalCents: row.filled_notional_cents ?? null,
+    brokerOrderId: row.broker_order_id, brokerStatus: row.broker_status, reason: row.reason, updatedAt: row.updated_at };
+}
+
+function hash(value) {
+  if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) bad('An exact reviewed payload hash is required.');
+}
+
+export function createTradeIntentStore(db, binding) {
+  shape(binding, ['owner', 'accountId', 'mode', 'policyVersion']);
+  const { owner, accountId, mode, policyVersion } = binding;
+  text(owner, 100, 'Owner'); text(accountId, 128, 'Account'); text(policyVersion, 100, 'Policy version');
+  if (!['live', 'paper'].includes(mode)) bad('A live or paper account scope is required.');
+  const scope = [owner, accountId, mode];
+  const proof = (id,symbol,now) => createContextProofStore(db,binding).get(id,{symbol,now});
+  const sourceDates = (value,now) => {if(value.sources.some(source=>source.publishedAt&&Date.parse(source.publishedAt)>now))bad('Source publication time cannot be in the future.');};
+  const read = async id => present(await db.prepare('SELECT * FROM trade_intents WHERE owner=? AND account_id=? AND mode=? AND id=?').bind(...scope, id).first());
+  const expire = async now => db.prepare("UPDATE trade_intents SET state='EXPIRED',updated_at=? WHERE owner=? AND account_id=? AND mode=? AND state IN ('PENDING','APPROVED') AND (expires_at<=? OR (evidence IS NOT NULL AND json_extract(evidence,'$.validUntil')<=?))").bind(now, ...scope, now,now).run();
+  async function integrity(item) {
+    if (item && await hashTradeIntent(item) !== item.payloadHash) throw new ReviewError(409, 'Stored reviewed content failed its integrity check.');
+    return item;
+  }
+
+  return {
+    async createPending(payload, { now = Date.now(), contextReceiptId } = {}) {
+      const createdAt = clock(now), { value, body } = validatePayload(payload);
+      sourceDates(value,now);
+      const evidence=contextReceiptId===undefined?null:await proof(contextReceiptId,value.order.symbol,now);
+      const intent = { id: crypto.randomUUID(), owner, accountId, mode, policyVersion, payload: value,
+        evidence, createdAt, expiresAt: clock(now + (mode==='live'?TRADE_INTENT_LIMITS.reviewMilliseconds:TRADE_INTENT_LIMITS.paperReviewMilliseconds)) };
+      const payloadHash = await hashTradeIntent(intent);
+      const row = await db.prepare(`INSERT INTO trade_intents
+        (id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,state,updated_at,evidence)
+        VALUES(?,?,?,?,?,?,?,?,?,'PENDING',?,?) RETURNING *`)
+        .bind(intent.id, ...scope, policyVersion, body, payloadHash, createdAt, intent.expiresAt, createdAt,evidence?JSON.stringify(evidence):null).first();
+      return present(row);
+    },
+
+    async createPendingOnce(payload, options) {
+      shape(options, ['requestKey', 'requestHash'], ['now','contextReceiptId']);
+      const { requestKey, requestHash, now = Date.now(),contextReceiptId } = options;
+      if (mode !== 'live' || typeof requestKey !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(requestKey)) bad('Invalid live proposal request key.');
+      hash(requestHash);
+      const createdAt = clock(now), { value, body } = validatePayload(payload);
+      if (await hashTradeProposalPayload(value,contextReceiptId) !== requestHash) bad('Proposal request digest does not match its exact content.');
+      const receipt = () => db.prepare('SELECT * FROM claude_trade_receipts WHERE owner=? AND account_id=? AND mode=? AND request_key=?')
+        .bind(...scope, requestKey).first();
+      const replay = async row => {
+        if (row.payload_hash !== requestHash) throw new ReviewError(409, 'This request key already belongs to different immutable trade content.');
+        const intent = await integrity(await read(row.intent_id));
+        if (!intent) throw new ReviewError(503, 'The trade proposal receipt could not be verified.');
+        return { intent, created: false };
+      };
+      await expire(createdAt);
+      const existing = await receipt();
+      if (existing) return replay(existing);
+      sourceDates(value,now);
+      const evidence=contextReceiptId===undefined?null:await proof(contextReceiptId,value.order.symbol,now);
+      const intent = { id: crypto.randomUUID(), owner, accountId, mode, policyVersion, payload: value,
+        evidence,createdAt, expiresAt: clock(now + TRADE_INTENT_LIMITS.reviewMilliseconds) };
+      const payloadHash = await hashTradeIntent(intent);
+      // Conditional insertion and the receipt commit together, or both roll
+      // back. A crashed response never leaves a second retry free to create an
+      // untracked card. Concurrent batches observe the first durable receipt.
+      try { await db.batch([
+        db.prepare(`INSERT INTO trade_intents
+          (id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,state,updated_at,evidence)
+          SELECT ?,?,?,?,?,?,?,?,?,'PENDING',?,? WHERE NOT EXISTS
+          (SELECT 1 FROM claude_trade_receipts WHERE owner=? AND account_id=? AND mode=? AND request_key=?)`)
+          .bind(intent.id, ...scope, policyVersion, body, payloadHash, createdAt, intent.expiresAt, createdAt,evidence?JSON.stringify(evidence):null, ...scope, requestKey),
+        db.prepare(`INSERT INTO claude_trade_receipts(owner,account_id,mode,request_key,payload_hash,intent_id)
+          SELECT ?,?,?,?,?,id FROM trade_intents WHERE id=? AND owner=? AND account_id=? AND mode=?
+          ON CONFLICT(owner,account_id,mode,request_key) DO NOTHING`)
+          .bind(...scope, requestKey, requestHash, intent.id, ...scope)
+      ]); } catch (error) {
+        const message = String(error?.message);
+        if (message.includes('live_pending_limit')) throw new ReviewError(429, 'The account already has the maximum number of pending reviews.');
+        if (/UNIQUE constraint failed: trade_intents.owner, trade_intents.account_id, trade_intents.mode, trade_intents.policy_version, trade_intents.payload/.test(message)) {
+          throw new ReviewError(409, 'Identical content is already awaiting human review under another request.');
+        }
+        throw error;
+      }
+      const saved = await receipt();
+      if (!saved) throw new ReviewError(503, 'No durable trade proposal receipt was obtained.');
+      const result = await replay(saved);
+      return { ...result, created: saved.intent_id === intent.id };
+    },
+
+    async getIntent(id, { now = Date.now() } = {}) {
+      await expire(clock(now));
+      return integrity(await read(id));
+    },
+
+    async listIntents({ now = Date.now(), limit = 50 } = {}) {
+      if (!Number.isInteger(limit) || limit < 1 || limit > TRADE_INTENT_LIMITS.listLimit) bad('Invalid inbox limit.');
+      await expire(clock(now));
+      const rows = await db.prepare('SELECT * FROM trade_intents WHERE owner=? AND account_id=? AND mode=? ORDER BY created_at DESC,id DESC LIMIT ?').bind(...scope, limit).all();
+      return Promise.all(rows.results.map(row => integrity(present(row))));
+    },
+
+    async decideExplicit(id, input) {
+      shape(input, ['payloadHash', 'decision', 'reviewerId'], ['now']);
+      const { payloadHash, decision, reviewerId, now = Date.now() } = input;
+      if (reviewerId !== owner) throw new ReviewError(403, 'The authenticated owner must make this decision.');
+      hash(payloadHash);
+      if (!['approve', 'decline'].includes(decision)) bad('An explicit approve or decline decision is required.');
+      const at = clock(now);
+      await expire(at);
+      const item=await integrity(await read(id));
+      if(mode==='live'&&decision==='approve')validateContextEvidence(item?.evidence,{symbol:item?.payload.order.symbol,now});
+      const approval = { decision, payloadHash, reviewerId, approvedAt: at };
+      const row = await db.prepare(`UPDATE trade_intents SET state=?,approval=?,approved_at=?,updated_at=?
+        WHERE owner=? AND account_id=? AND mode=? AND id=? AND payload_hash=? AND state='PENDING'
+        AND created_at<=? AND expires_at>? AND (?='decline' OR policy_version=?) RETURNING *`)
+        .bind(decision === 'approve' ? 'APPROVED' : 'DECLINED', JSON.stringify(approval), at, at,
+          ...scope, id, payloadHash, at, at, decision, policyVersion).first();
+      if (!row) throw new ReviewError(409, 'This intent expired, changed, was already reviewed, or uses an inactive policy.');
+      return present(row);
+    },
+
+    async claimIntent(id, input) {
+      shape(input, ['expectedHash', 'clientOrderId', 'reservedCash', 'remainingQty', 'claimedAt']);
+      const { expectedHash, clientOrderId, reservedCash, remainingQty, claimedAt } = input;
+      hash(expectedHash); timestamp(claimedAt);
+      const item = await integrity(await read(id));
+      if (!item || item.payloadHash !== expectedHash) return false;
+      if(mode==='live')try{validateContextEvidence(item.evidence,{symbol:item.payload.order.symbol,now:Date.parse(claimedAt)});}catch{return false;}
+      const { qty, notional } = tradeOrderAmounts(item.payload.order);
+      if (clientOrderId !== await tradeClientOrderIdFor(item) || remainingQty !== qty ||
+          reservedCash !== (item.payload.order.side === 'buy' ? notional : 0)) bad('Reservation must exactly match the reviewed order and stable client ID.');
+      const earliest = new Date(Date.parse(claimedAt) - TRADE_INTENT_LIMITS.claimMilliseconds).toISOString();
+      // Single conditional UPDATE owns the reservation. A preceding read does
+      // not lock cash; a unique partial index independently enforces exclusivity.
+      const row = await db.prepare(`UPDATE trade_intents SET state='SUBMITTING',client_order_id=?,reserved_cash=?,remaining_qty=?,updated_at=?
+        WHERE owner=? AND account_id=? AND mode=? AND id=? AND state='APPROVED' AND payload_hash=?
+        AND policy_version=?
+        AND approved_at>=? AND approved_at<=? AND expires_at>? AND created_at<=?
+        AND json_extract(approval,'$.decision')='approve' AND json_extract(approval,'$.payloadHash')=payload_hash
+        AND json_extract(approval,'$.reviewerId')=owner
+        AND NOT EXISTS (SELECT 1 FROM trade_intents blocker WHERE blocker.account_id=? AND blocker.mode=?
+          AND blocker.state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED')) RETURNING id`)
+        .bind(clientOrderId, reservedCash, remainingQty, claimedAt, ...scope, id, expectedHash,
+          policyVersion, earliest, claimedAt, claimedAt, claimedAt, accountId, mode).first();
+      return Boolean(row);
+    },
+
+    async finishIntent(id, input) {
+      shape(input, ['state', 'reservedCash', 'remainingQty', 'updatedAt'], ['filledQty', 'filledAveragePrice', 'clientOrderId', 'brokerOrderId', 'brokerStatus', 'reason']);
+      const { state, reservedCash, remainingQty, updatedAt } = input;
+      timestamp(updatedAt);
+      if (![...ACTIVE, ...TERMINAL].includes(state) || !Number.isFinite(reservedCash) || reservedCash < 0 ||
+          !Number.isFinite(remainingQty) || remainingQty < 0) bad('Invalid execution observation.');
+      const filled = input.filledQty ?? null;
+      if (filled !== null && (!Number.isFinite(filled) || filled < 0)) bad('Invalid filled quantity.');
+      if (TERMINAL.includes(state) && (reservedCash !== 0 || remainingQty !== 0)) bad('A confirmed terminal observation must release its reservation.');
+      for (const key of ['clientOrderId', 'brokerOrderId', 'brokerStatus', 'reason']) if (own(input, key)) text(input[key], key === 'reason' ? 1000 : 128, key);
+      const item = await integrity(await read(id));
+      if (!item || !ACTIVE.includes(item.state)) return item;
+      const amounts = tradeOrderAmounts(item.payload.order), { qty, notional } = amounts;
+      const observedNotional=own(input,'filledAveragePrice')?filledNotionalCents(item.payload.order,numberDecimal(filled??item.filledQty),input.filledAveragePrice):null;
+      if (reservedCash > (item.payload.order.side === 'buy' ? notional : 0) || remainingQty > qty ||
+          (filled !== null && filled > qty)) bad('Observation exceeds the reviewed envelope.');
+      if (state === 'SUBMITTING' && item.state !== 'SUBMITTING') return item;
+      if (state === 'SUBMITTING' && (remainingQty !== qty || reservedCash !== amounts.reservedCash || (filled ?? 0) !== 0)) bad('A submitting intent must retain its full reservation.');
+      if (state === 'ACKNOWLEDGED' && (item.state === 'PARTIALLY_FILLED' || (filled ?? item.filledQty) > 0)) return item;
+      if (state === 'FILLED' && filled !== qty) bad('A filled observation must account for every reviewed share.');
+      if (state === 'PARTIALLY_FILLED' && !(filled > 0 && filled < qty)) bad('A partial fill must provide a nonterminal filled quantity.');
+      const nextFilled = filled ?? item.filledQty;
+      if (['ACKNOWLEDGED', 'PARTIALLY_FILLED'].includes(state)) {
+        const pending = tradeOrderAmounts(item.payload.order, nextFilled);
+        if (remainingQty !== pending.remainingQty || reservedCash < pending.reservedCash) bad('Active observation understates its unfilled reservation.');
+      }
+      // Unknown cannot reduce a known reservation. Out-of-order observations,
+      // decreasing fill counts, changed order IDs, and terminal rows are ignored.
+      const row = await db.prepare(`UPDATE trade_intents SET state=?,
+        reserved_cash=CASE WHEN ?='UNKNOWN' THEN MAX(reserved_cash,?) ELSE ? END,
+        remaining_qty=CASE WHEN ?='UNKNOWN' THEN MAX(remaining_qty,?) ELSE ? END,
+        filled_qty=COALESCE(?,filled_qty),filled_average_price=COALESCE(?,filled_average_price),
+        filled_notional_cents=CASE WHEN ? IS NULL THEN filled_notional_cents ELSE CAST(MAX(COALESCE(CAST(filled_notional_cents AS INTEGER),0),CAST(? AS INTEGER)) AS TEXT) END,
+        broker_order_id=COALESCE(?,broker_order_id),
+        broker_status=COALESCE(?,broker_status),reason=?,updated_at=?
+        WHERE owner=? AND account_id=? AND mode=? AND id=?
+        AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED') AND updated_at<=?
+        AND (? IS NULL OR filled_qty<=?) AND (? IS NULL OR client_order_id=?)
+        AND (? IS NULL OR broker_order_id IS NULL OR broker_order_id=?)
+        AND (?!='SUBMITTING' OR state='SUBMITTING')
+        AND (?!='ACKNOWLEDGED' OR (state!='PARTIALLY_FILLED' AND COALESCE(?,filled_qty)=0)) RETURNING *`)
+        .bind(state, state, reservedCash, reservedCash, state, remainingQty, remainingQty, filled,
+          input.filledAveragePrice ?? null, observedNotional, observedNotional, input.brokerOrderId ?? null, input.brokerStatus ?? null, input.reason ?? null, updatedAt,
+          ...scope, id, updatedAt, filled, filled, input.clientOrderId ?? null, input.clientOrderId ?? null,
+          input.brokerOrderId ?? null, input.brokerOrderId ?? null, state, state, filled).first();
+      return row ? present(row) : read(id);
+    },
+
+    async markDispatchStarted(id,{payloadHash,now=Date.now()}) {
+      hash(payloadHash);const at=clock(now);
+      const row=await db.prepare(`UPDATE trade_intents SET dispatch_started_at=?,updated_at=?
+        WHERE owner=? AND account_id=? AND mode=? AND id=? AND payload_hash=? AND state='SUBMITTING'
+        AND dispatch_started_at IS NULL AND approved_at>? AND approved_at<=? AND expires_at>?
+        AND NOT EXISTS (SELECT 1 FROM live_trading_controls WHERE account_id=? AND paused=1) RETURNING id`)
+        .bind(at,at,...scope,id,payloadHash,clock(Math.max(0,now-60000)),at,at,accountId).first();
+      return Boolean(row);
+    },
+
+    async resolveUnsubmitted(id,{payloadHash,reviewerId,note,now=Date.now()}) {
+      hash(payloadHash);text(note,1000,'Recovery note');const at=clock(now);
+      if(reviewerId!==owner)throw new ReviewError(403,'The authenticated owner must resolve this claim.');
+      const item=await integrity(await read(id));
+      if(!item||item.payloadHash!==payloadHash)throw new ReviewError(409,'The reviewed intent does not match.');
+      if(item.state==='REJECTED'&&item.reason==='OPERATOR_CONFIRMED_NOT_DISPATCHED')return item;
+      await db.batch([
+        db.prepare(`UPDATE trade_intents SET state='REJECTED',reserved_cash=0,remaining_qty=0,reason='OPERATOR_CONFIRMED_NOT_DISPATCHED',updated_at=?
+          WHERE owner=? AND account_id=? AND mode=? AND id=? AND payload_hash=? AND state IN ('SUBMITTING','UNKNOWN')
+          AND dispatch_started_at IS NULL AND broker_order_id IS NULL AND filled_qty=0 AND approved_at<?
+          AND NOT EXISTS (SELECT 1 FROM trade_operator_actions WHERE id=?)`)
+          .bind(at,...scope,id,payloadHash,clock(Math.max(0,now-60000)),`legacy-dispatch:${id}`),
+        db.prepare(`INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at)
+          SELECT ?,account_id,owner,id,'confirm_not_submitted',?,payload_hash,? FROM trade_intents
+          WHERE owner=? AND account_id=? AND mode=? AND id=? AND state='REJECTED' AND reason='OPERATOR_CONFIRMED_NOT_DISPATCHED'
+          ON CONFLICT(id) DO NOTHING`).bind(`recover:${id}`,note,at,...scope,id)
+      ]);
+      const saved=await read(id);if(saved.state!=='REJECTED'||saved.reason!=='OPERATOR_CONFIRMED_NOT_DISPATCHED')throw new ReviewError(409,'Dispatch may have occurred. Keep the reservation and reconcile with Alpaca; a missing order is not proof.');
+      return saved;
+    },
+
+    async recordExecutionAudit(id,{observation,discrepancy,notionalCents=null,now=Date.now()}) {
+      const item=await integrity(await read(id));if(!item||!item.clientOrderId)throw new ReviewError(409,'No reviewed broker execution to audit.');
+      const body=canonical(observation),at=clock(now);
+      if(typeof discrepancy!=='boolean'||body.length>4000||(notionalCents!==null&&!/^(?:0|[1-9]\d{0,15})$/.test(notionalCents)))bad('Invalid execution audit.');
+      await db.batch([
+        db.prepare('INSERT INTO trade_execution_audits(id,intent_id,account_id,owner,observed_at,observation,discrepancy,notional_cents) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(intent_id,observation) DO NOTHING')
+          .bind(crypto.randomUUID(),id,accountId,owner,at,body,discrepancy?1:0,notionalCents),
+        db.prepare('INSERT INTO trade_execution_audit_checks(intent_id,checked_at) VALUES(?,?) ON CONFLICT(intent_id) DO UPDATE SET checked_at=excluded.checked_at').bind(id,at)
+      ]);
+      const row=await db.prepare('SELECT * FROM trade_execution_audits WHERE intent_id=? AND observation=?').bind(id,body).first();
+      return {id:row.id,observedAt:row.observed_at,observation:JSON.parse(row.observation),discrepancy:row.discrepancy===1,notionalCents:row.notional_cents};
+    },
+
+    async listAuditIntents({now=Date.now(),limit=1}={}) {
+      if(!Number.isSafeInteger(limit)||limit<1||limit>25)bad('Invalid audit limit.');
+      const rows=await db.prepare(`SELECT t.* FROM trade_intents t LEFT JOIN trade_execution_audit_checks c ON c.intent_id=t.id
+        WHERE t.account_id=? AND t.mode=? AND t.client_order_id IS NOT NULL AND t.state IN ('FILLED','CANCELED','EXPIRED','REJECTED')
+        AND (t.state!='REJECTED' OR t.broker_order_id IS NOT NULL) AND t.approved_at>=? ORDER BY COALESCE(c.checked_at,''),t.approved_at DESC LIMIT ?`).bind(accountId,mode,clock(Math.max(0,now-7*86400000)),limit).all();
+      return Promise.all(rows.results.map(row=>integrity(present(row))));
+    },
+
+    async listActiveIntents() {
+      const rows = await db.prepare(`SELECT * FROM trade_intents WHERE account_id=? AND mode=?
+        AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED') LIMIT 2`).bind(accountId, mode).all();
+      if (rows.results.length > 1) throw new ReviewError(503, 'The account execution journal is inconsistent.');
+      return Promise.all(rows.results.map(row => integrity(present(row))));
+    },
+
+    async listReservations(requestAccountId, requestMode) {
+      if (requestAccountId !== accountId || requestMode !== mode) throw new ReviewError(403, 'Reservation scope does not match.');
+      const rows = await db.prepare(`SELECT * FROM trade_intents WHERE account_id=? AND mode=?
+        AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED')`).bind(accountId, mode).all();
+      return rows.results.map(row => {
+        const item = present(row);
+        return { id: item.id, state: item.state, symbol: item.payload.order.symbol, side: item.payload.order.side,
+          remainingQty: item.remainingQty, reservedCash: item.reservedCash, clientOrderId: item.clientOrderId };
+      });
+    }
+  };
+}

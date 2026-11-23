@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "archive": "trade-review-market-research.zip",
+  "archive_bytes": 14119,
+  "archive_sha256": "d9e908fd46db7474d5a292766c08ec24ae24ef5f434eb7800249a549708be1c6",
+  "root_folder": "trade-review-market-research",
+  "file_count": 5,
+  "files": [
+    {
+      "path": "trade-review-market-research/LICENSE.md",
+      "bytes": 1068,
+      "sha256": "87c93cde8c3a000c19b0c790cd4f7a4e4cb8da5bc6b11e0939bf6df99e245d15"
+    },
+    {
+      "path": "trade-review-market-research/PROVENANCE.json",
+      "bytes": 5894,
+      "sha256": "30e40b9175b206a33bb5a671003a0f853bf01d5dbd2931442e6b17ebbf8443c0"
+    },
+    {
+      "path": "trade-review-market-research/SKILL.md",
+      "bytes": 12754,
+      "sha256": "55c0108b4921b4d29331764dffc2836001963991baf152a5c409ca487be5f5ff"
+    },
+    {
+      "path": "trade-review-market-research/references/company-and-fund-research.md",
+      "bytes": 5601,
+      "sha256": "54eb2d340b4c64bff4996865fcd97692aca0c32b4dc990c204cc1541dfa95c4a"
+    },
+    {
+      "path": "trade-review-market-research/references/news-and-sources.md",
+      "bytes": 5758,
+      "sha256": "a4fe9d77b1925955cc33aad87f3af22521c2307c5323f457080bb957b0f1fe49"
+    }
+  ],
+  "checks": {
+    "zip_crc_passed": true,
+    "exact_allowlisted_file_set": true,
+    "single_root_folder": true,
+    "safe_relative_paths": true,
+    "markdown_and_json_only": true,
+    "utf8_decoding_passed": true,
+    "no_symlinks_or_executable_files": true,
+    "frontmatter_name_and_description_passed": true,
+    "local_reference_links_exist": true,
+    "pinned_source_hashes_verified": true,
+    "full_mit_license_preserved_verbatim": true,
+    "archive_bytes_match_source_files": true,
+    "system_path_and_common_secret_pattern_scan_passed": true
+  },
+  "limits": [
+    "Secret-pattern scan is not a proof against every conceivable secret format; all shipped text was authored for this task or is the public MIT license.",
+    "No upstream code was executed.",
+    "No installation or live model run was performed during packaging."
+  ],
+  "revision_note": "2026-11-17 local practical research profile: observed price/relative-performance setups, essential versus peripheral evidence gaps, and unchanged owner/protection authority. Native skill UI save is separate and unverified by packaging. Original INSTALLED-v1 export remains historical.",
+  "plugin_archive": {
+    "path": "trade-review-market-research-plugin-v2.zip",
+    "bytes": 6434,
+    "sha256": "e24a6965fa6979c3d20378a9a0510e64c73d82effa3d4a7a6f87d316280121be",
+    "file_count": 2,
+    "native_skill_matches_source": true,
+    "plugin_metadata_unchanged": true
+  }
+}

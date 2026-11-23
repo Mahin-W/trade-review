@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#08090b">
+    <meta name="description" content="Review each proposal before approving. Private, explicit, and in your control.">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="Trade Review">
+    <title>Trade Review</title>
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/icon-192.png">
+    <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#review-desk">Skip to holdings</a>
+    <header class="site-header">
+      <a class="wordmark" href="/" aria-label="Trade Review home"><img src="/icon.svg" width="35" height="35" alt=""><span>Trade Review</span></a>
+      <div class="header-actions"><button id="sign-out" type="button" class="button button-quiet sign-out" hidden>Sign out</button><span class="mode-label" id="trade-mode">Review desk</span></div>
+    </header>
+    <main id="review-desk">
+      <div class="intro">
+        <div><p class="eyebrow">YOU HAVE THE FINAL SAY</p><h1>Your portfolio.</h1><p class="intro-copy">Holdings, proposals and decisions in one place.</p></div>
+        <button class="button button-quiet refresh-button" id="refresh" type="button" disabled><span aria-hidden="true">↻</span> Refresh</button>
+      </div>
+      
+      <div id="message" class="message" role="status" aria-live="polite" tabindex="-1" hidden></div>
+      <div id="error" class="message message-error" role="alert" tabindex="-1" hidden></div>
+      <section id="auth-panel" class="auth-panel" aria-labelledby="auth-title">
+        <span class="auth-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg></span>
+        <p class="eyebrow">YOUR PRIVATE REVIEW DESK</p>
+        <h2 id="auth-title">Checking your sign-in.</h2>
+        <p id="auth-copy" class="auth-copy">Your proposals stay hidden until your session is verified.</p>
+        <div id="auth-login" hidden><button id="sign-in" type="button" class="button button-primary full-width">Sign in with passkey</button><p class="tiny-note">Use the passkey you created for Trade Review. Your device may ask for Face ID, Touch ID, or its unlock code.</p></div>
+        <div id="auth-register" hidden>
+          <p id="setup-link-ready" class="setup-link-ready" hidden><span class="status-dot"></span>Setup link ready</p>
+          <div id="setup-code-field" class="setup-code-field"><label for="setup-code">Owner setup code</label><input id="setup-code" type="password" maxlength="512" autocomplete="off" autocapitalize="off" spellcheck="false" data-1p-ignore="true" placeholder="Paste your setup code"><p class="tiny-note">Use the private setup link or code provided to you. It is only for the first enrollment.</p></div>
+          <button id="create-passkey" type="button" class="button button-primary full-width">Create my passkey</button>
+          <p class="tiny-note">Create this on your own device. Your passkey signs you in; it does not approve any proposal.</p>
+        </div>
+        <p id="passkey-support" class="auth-support" hidden></p>
+        <details id="auth-recovery" hidden><summary>Recover with my saved recovery code</summary><p class="tiny-note">Creates a replacement passkey and signs out every device. Use only your saved Trade Review recovery code.</p><label for="recovery-code">Recovery code</label><input id="recovery-code" type="password" autocomplete="off" maxlength="43" autocapitalize="off" spellcheck="false"><button id="recover-passkey" class="button button-secondary full-width" type="button">Recover my passkey</button></details>
+      </section>
+      <div class="desk-grid" id="private-desk" hidden>
+<nav class="desk-tabs" role="tablist" aria-label="Trade Review sections"><button id="tab-holdings" type="button" role="tab" aria-controls="panel-holdings" aria-selected="true" tabindex="0">Holdings</button><button id="tab-proposals" type="button" role="tab" aria-controls="panel-proposals" aria-selected="false" tabindex="-1">Proposals</button><button id="tab-settings" type="button" role="tab" aria-controls="panel-settings" aria-selected="false" tabindex="-1">Status & Alerts</button><button id="tab-research" type="button" role="tab" aria-controls="panel-research" aria-selected="false" tabindex="-1">Research</button></nav>
+<section id="panel-holdings" class="desk-panel" role="tabpanel" aria-labelledby="tab-holdings">
+ <div class="section-heading"><h2>Current holdings</h2><button id="manual-buy" class="button button-primary" type="button" disabled>Buy</button></div>
+ <p id="holdings-sync" class="sync-status">Not checked</p>
+ <div id="holdings-summary" aria-label="Account summary"></div>
+ <div id="holding-ranges" class="holding-range-controls" role="group" aria-label="Portfolio and stock history range"><button id="history-range-1H" type="button" aria-pressed="false">1H</button><button id="history-range-1D" type="button" aria-pressed="true">1D</button><button id="history-range-1W" type="button" aria-pressed="false">1W</button><button id="history-range-1M" type="button" aria-pressed="false">1M</button><button id="history-range-3M" type="button" aria-pressed="false">3M</button><button id="history-range-1Y" type="button" aria-pressed="false">1Y</button><button id="history-range-5Y" type="button" aria-pressed="false">5Y</button></div>
+ <section id="portfolio-performance" class="portfolio-performance" aria-label="Portfolio performance"></section>
+ <div class="holdings-controls">
+  <div><label for="holdings-search">Search holdings</label><input id="holdings-search" type="search" maxlength="15" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Symbol"></div>
+  <div><label for="holdings-sort">Sort by</label><select id="holdings-sort"><option value="symbol">Name</option><option value="marketValue">Current worth</option><option value="costBasis">Purchase cost</option><option value="unrealizedPl">Unrealized P&amp;L ($)</option><option value="unrealizedPlPercent">Percent change</option><option value="dayUnrealizedPl">Today P&amp;L ($)</option><option value="dayUnrealizedPlPercent">Today P&amp;L (%)</option><option value="dayPriceChangePercent">Today price change (%)</option><option value="periodChangePercent">Selected range price change (%)</option><option value="qty">Shares</option></select></div>
+  <div><label for="holdings-direction">Order</label><select id="holdings-direction"><option value="asc">Ascending</option><option value="desc">Descending</option></select></div>
+ </div>
+
+ <p id="holding-history-status" class="tiny-note" role="status"></p>
+ <div id="holdings-list"></div>
+<section class="trade-desk" aria-labelledby="trade-title">
+            <div class="section-heading"><h2 id="trade-title">Recent orders</h2><span id="trade-sync" class="sync-status">Checking availability…</span></div>
+            
+            
+            
+            
+            
+            <div id="trade-error" class="message message-error" role="status" hidden></div>
+            <div id="trade-intents" aria-live="polite" aria-busy="false"></div>
+          </section>
+ <details class="account-overview"><summary>Account overview</summary><section class="broker-card" aria-labelledby="broker-title">
+            <div class="section-heading"><h2 id="broker-title">Brokerage account <span class="read-only-label">Read only</span></h2></div>
+            <div id="broker-snapshot" aria-live="polite"></div>
+            <p class="broker-disabled">Account snapshot only · Trade controls and order status appear separately below.</p>
+          </section></details>
+</section>
+<section id="panel-proposals" class="desk-panel" role="tabpanel" aria-labelledby="tab-proposals" hidden>
+ <div class="section-heading"><h2>Proposals</h2><span id="claude-proposals-count" class="sync-status"></span></div>
+ <p class="tiny-note">All trade requests, including Claude proposals, attached research and your tickets. You decide whether to send each exact order.</p>
+            <details id="trade-ticket" class="trade-ticket">
+              <summary>New order</summary>
+              <p class="trade-ticket-copy">Create a saved review first. Only “Approve &amp; send to Alpaca” attempts a real order.</p>
+              <div class="trade-fields">
+                <div class="trade-field"><label for="trade-symbol">Symbol</label><input id="trade-symbol" maxlength="15" autocapitalize="characters" autocorrect="off" spellcheck="false" autocomplete="off" placeholder="e.g. AAPL"></div>
+                <div class="trade-field"><label for="trade-side">Side</label><select id="trade-side"><option value="">Choose…</option><option value="buy">Buy</option><option value="sell">Sell</option></select></div>
+                <div class="trade-field"><label for="trade-qty">Shares</label><input id="trade-qty" type="text" inputmode="decimal" maxlength="20" autocomplete="off" placeholder="e.g. 0.5"></div>
+                <div class="trade-field"><label for="trade-limit">Limit price (USD)</label><input id="trade-limit" type="text" inputmode="decimal" maxlength="17" autocomplete="off" placeholder="e.g. 100.00"></div>
+                <div class="trade-field"><label for="trade-stop">Protective stop for a buy (USD)</label><input id="trade-stop" type="text" inputmode="decimal" maxlength="17" autocomplete="off"><p class="tiny-note">Required for new whole-share buys. Leave blank for a sell.</p></div>
+                <p class="trade-terms">DAY limit entry · Regular session only. Buy approval also authorizes the exact GTC stop after confirmed whole-share fills. A triggered stop becomes a market sell.</p>
+              </div>
+              <details id="trade-analysis" class="trade-supporting">
+                <summary>Attach research (optional)</summary>
+                <p class="tiny-note">Your own orders need no written reason. An analyst can attach their assessment here; it does not approve the trade.</p>
+                <div class="trade-fields">
+                  <div class="trade-field"><label for="trade-analysis-reason">Analysis and author</label><textarea id="trade-analysis-reason" maxlength="3960" rows="3"></textarea></div>
+                  <div class="trade-field"><label for="trade-analysis-risk">Risks and contrary evidence</label><textarea id="trade-analysis-risk" maxlength="2000" rows="3"></textarea></div>
+                  <div class="trade-field"><label for="trade-analysis-source-title">Source title</label><input id="trade-analysis-source-title" maxlength="160" autocomplete="off"></div>
+                  <div class="trade-field"><label for="trade-analysis-source-url">Source URL</label><input id="trade-analysis-source-url" type="url" maxlength="2048" autocomplete="off"></div>
+                </div>
+              </details>
+              <div class="trade-ticket-actions"><button id="trade-clear" class="button button-quiet" type="button">Clear ticket</button><button id="trade-create" class="button button-primary" type="button" disabled>Review trade</button></div>
+            </details>
+ <div id="claude-intents" aria-live="polite"></div>
+</section>
+<section id="panel-settings" class="desk-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+<section class="health-panel" aria-labelledby="health-title">
+            <div class="section-heading"><h2 id="health-title">Operational health <span class="read-only-label">Read only</span></h2><span id="health-sync" class="sync-status">Not checked</span></div>
+            <p id="health-summary" class="health-summary" role="status" aria-live="polite">Checking operational health…</p>
+            <details id="health-history"><summary>Checks, alerts and research receipts</summary><div id="health-details"></div></details>
+            <p class="tiny-note">Updates automatically while this app is open, with slower retries after errors. A push accepted by the service does not confirm delivery to this phone.</p>
+          </section>
+<section class="account-controls" aria-labelledby="account-controls-title"><h2 id="account-controls-title">Trading settings</h2><div class="test-notice"><span class="notice-icon" aria-hidden="true">i</span><p id="trade-notice">Real orders require a saved trade review and your explicit approval.</p></div><div id="trading-status" class="trading-status" role="status" aria-live="polite"></div>
+<button id="trading-pause" class="button button-secondary" type="button" hidden disabled>Pause new orders</button>
+
+<div id="trading-activation" class="trading-activation" hidden>
+              <p>Sets maximum buying power to 1× and blocks short selling. Options trading is unavailable in Trade Review. This does not place a trade.</p>
+              <button id="trading-activate" class="button button-secondary full-width" type="button" hidden disabled>Enable cash-only trading</button>
+            </div>
+<div id="claude-drafts-access" class="trading-activation" hidden>
+              <p>Shares account cash, holdings and requested quotes with your connected Claude account. Claude can prepare review cards; only your explicit approval on your phone or Mac can send an order.</p>
+              <button id="claude-drafts-enable" class="button button-secondary full-width" type="button" disabled>Allow Claude trade drafts</button>
+              <button id="claude-drafts-disable" class="button button-quiet full-width" type="button" hidden disabled>Disable Claude account access and drafts</button>
+              <p id="claude-drafts-status" class="tiny-note" role="status"></p>
+            </div></section>
+<details class="protection-settings"><summary>Protective stops and coverage</summary><div id="protection-coverage"></div></details>
+<aside class="setup" aria-labelledby="setup-title">
+          <div class="setup-heading"><span class="bell" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9Z"/><path d="M10 21h4"/></svg></span><div><p class="eyebrow">ON YOUR IPHONE</p><h2 id="setup-title">Ready when you are.</h2></div></div>
+          <p class="setup-copy">Get an alert, open the proposal, then choose Approve or Decline.</p>
+          <ol class="setup-steps"><li><span>1</span><div><strong>Add to Home Screen</strong><p>In Safari, tap Share, then Add to Home Screen. Keep “Open as Web App” on if shown.</p></div></li><li><span>2</span><div><strong>Open your new icon</strong><p>Launch Trade Review from your Home Screen and sign in.</p></div></li><li><span>3</span><div><strong>Enable alerts</strong><p>Allow notifications here, then send a test to this phone.</p></div></li></ol>
+          <div class="notification-state"><span id="notification-dot" class="small-dot"></span><p id="notification-status">Checking notification setup…</p></div>
+          <button id="enable-notifications" class="button button-primary full-width" type="button" disabled>Enable notifications</button>
+          <button id="send-test" class="button button-quiet full-width" type="button" disabled>Send a test notification</button>
+          <p id="notification-diagnostics" class="tiny-note" role="status" aria-live="polite">Checking notification support…</p>
+          <p class="tiny-note">Focus or Scheduled Summary can delay alerts. Opening an alert never approves a proposal.</p>
+          <details id="account-security"><summary>Passkeys and account recovery</summary>
+            <p class="tiny-note">Use a backup passkey or save a recovery code before losing access to your device. Security changes ask you to verify your current passkey.</p>
+            <button id="security-refresh" class="button button-quiet full-width" type="button">Show enrolled passkeys</button>
+            <div id="security-passkeys"></div>
+            <button id="security-add" class="button button-secondary full-width" type="button">Add backup passkey</button>
+            <button id="security-recovery-create" class="button button-secondary full-width" type="button">Create a new recovery code</button>
+            <div id="security-recovery-output" hidden><label for="security-recovery-code">Save this private recovery code</label><input id="security-recovery-code" type="text" readonly autocomplete="off" spellcheck="false"><p class="tiny-note">Store it in your password manager. Anyone with this code can replace your passkeys. It is shown only in this page session; a new code replaces the old one.</p></div>
+            <button id="security-logout-all" class="button button-quiet full-width" type="button">Sign out every device</button>
+          </details>
+        </aside>
+</section>
+<section id="panel-research" class="desk-panel" role="tabpanel" aria-labelledby="tab-research" hidden><section class="research-inbox" aria-labelledby="research-title">
+            <div class="section-heading"><h2 id="research-title">Research inbox <span class="read-only-label">Read only</span></h2><span id="research-sync" class="sync-status">Connecting…</span></div>
+            <div id="research-error" class="message message-error" role="status" hidden></div>
+            <div id="research-reports"></div>
+          </section></section>
+</div>
+      <footer class="footer"><span><span class="status-dot"></span>Explicit approval, every time</span><span>No response means no action.</span></footer>
+    </main>
+    <noscript><p class="noscript">JavaScript is required to review proposals. No action will be taken while this page is unavailable.</p></noscript>
+  </body>
+</html>

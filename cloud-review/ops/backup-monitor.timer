@@ -1,0 +1,12 @@
+[Unit]
+Description=Check Trade Review independently every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=1s
+Unit=backup-monitor.service
+
+[Install]
+WantedBy=timers.target
+

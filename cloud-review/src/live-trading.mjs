@@ -1,0 +1,436 @@
+import { createAlpacaClient } from './alpaca.mjs';
+import { ReviewError } from './errors.mjs';
+import { createTradeIntentStore, tradeOrderAmounts, normalizeTradePayload, validateProtectivePlan } from './trade-intents.mjs';
+import { createLiveExecutionEngine } from './live-execution.mjs';
+import { LIVE_POLICY, CASH_ONLY_ACTIVATION_VERSION, cashOnlyConfiguration, eligibleLiveAccount, easternParts, livePacingAllowance, liveApprovalSpacingMinutes, validateLiveQuote, validateLiveOrderQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
+import { activationFailure } from './activation-diagnostics.mjs';
+import { createContextProofStore } from './context-proof.mjs';
+import {createProtectionStore} from './protection-store.mjs';
+import {createProtectionCoordinator,reviewedProtectionCoverage} from './protection.mjs';
+import {tradeValuation} from './position-valuation.mjs';
+import {effectiveLivePolicy,publicTransition} from './transition-policy.mjs';
+import {readCurrentQuotes} from './current-quotes.mjs';
+
+const OWNER='owner';
+const fail=(code,status=409)=>{const error=new ReviewError(status,`Live trading is unavailable (${code}).`);error.code=code;throw error;};
+const text=value=>typeof value==='string'&&value.length>0&&value.length<=512&&!/[\u0000-\u001f\u007f]/.test(value);
+function instant(value){return typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)&&Number.isFinite(Date.parse(value));}
+function canonical(value){
+ if(value===null||['string','boolean'].includes(typeof value))return JSON.stringify(value);
+ if(typeof value==='number'&&Number.isFinite(value))return JSON.stringify(value);
+ if(Array.isArray(value))return '['+Array.from(value,canonical).join(',')+']';
+ if(value&&Object.getPrototypeOf(value)===Object.prototype){
+  const keys=Reflect.ownKeys(value);if(keys.some(key=>typeof key!=='string'||!Object.hasOwn(Object.getOwnPropertyDescriptor(value,key),'value')))fail('INVALID_PAYLOAD',400);
+  return '{'+keys.sort().map(key=>JSON.stringify(key)+':'+canonical(value[key])).join(',')+'}';
+ }
+ fail('INVALID_PAYLOAD',400);
+}
+function decimal(value){
+ if(typeof value!=='string'||value.length>64||! /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)||!Number.isFinite(Number(value)))fail('INVALID_BROKER_DATA');
+ const [whole,fraction='']=value.split('.'),tail=fraction.replace(/0+$/,'');
+ return (whole==='-0'&&!tail?'0':whole)+(tail?'.'+tail:'');
+}
+function material({account,positions,orders}){
+ if(!account||!Array.isArray(positions)||!Array.isArray(orders)||orders.length>=500)fail('INCOMPLETE_SNAPSHOT');
+ const a={};
+ for(const key of ['id','status','currency','trading_blocked','account_blocked','trade_suspended_by_user'])a[key]=account[key]??null;
+ for(const key of ['cash','non_marginable_buying_power','short_market_value','multiplier'])a[key]=decimal(account[key]);
+ const p=positions.map(value=>({symbol:value.symbol,qty:decimal(value.qty),available:decimal(value.qty_available)})).sort((a,b)=>a.symbol.localeCompare(b.symbol));
+ if(new Set(p.map(value=>value.symbol)).size!==p.length)fail('INVALID_BROKER_DATA');
+ const o=orders.map(value=>{
+  const row={};
+  for(const key of ['id','client_order_id','symbol','side','type','status','time_in_force','order_class','extended_hours','replaces','replaced_by'])row[key]=value[key]??null;
+  for(const key of ['qty','filled_qty'])row[key]=decimal(value[key]);
+  for(const key of ['limit_price','stop_price','trail_price','trail_percent'])row[key]=value[key]==null?null:decimal(value[key]);
+  return row;
+ }).sort((a,b)=>String(a.id).localeCompare(String(b.id)));
+ if(new Set(o.map(value=>value.id)).size!==o.length)fail('INVALID_BROKER_DATA');
+ return canonical({account:a,positions:p,orders:o});
+}
+function cents(order){
+ tradeOrderAmounts(order);
+ const units=(value,scale)=>{const [whole,fraction='']=value.split('.');return BigInt(whole)*10n**BigInt(scale)+BigInt(fraction.padEnd(scale,'0'));};
+ const product=units(order.qty,9)*units(order.limitPrice,4),divisor=100000000000n;
+ return (product+divisor-1n)/divisor;
+}
+
+/** Human routes provide authentication/CSRF. This service has no scheduler that
+ * approves, resumes an unclaimed approval, retries a POST, or activates itself. */
+export function createLiveTradingService(env,{now=Date.now,clientFactory=createAlpacaClient,owner=OWNER}={}){
+ if(owner!==OWNER)fail('OWNER_REQUIRED',403);
+ const time=()=>{const value=now();if(!Number.isSafeInteger(value)||value<0||value>Date.parse('9999-12-31T23:44:59.999Z'))fail('CLOCK_UNAVAILABLE',503);return value;};
+ const policy=()=>effectiveLivePolicy(env,time());
+ const requirePolicy=selected=>{const current=policy();if(selected.version!==current.version)fail('POLICY_CHANGED');return current;};
+ const configured=()=>Boolean(env?.DB?.prepare&&env.ALPACA_READ_MODE==='live'&&text(env.ALPACA_READ_KEY)&&text(env.ALPACA_READ_SECRET)&&text(env.ALPACA_EXPECTED_ACCOUNT_ID)&&env.ALPACA_EXPECTED_ACCOUNT_ID.length<=128);
+ function gates(at){
+  const reasons=[];
+  if(!configured())reasons.push('Live broker configuration is incomplete.');
+  if(env?.LIVE_TRADING_ENABLED!=='true')reasons.push('Live execution is disabled by deployment settings.');
+  if(!instant(env?.LEGACY_WRITER_STOPPED_AT)||Date.parse(env.LEGACY_WRITER_STOPPED_AT)>at)reasons.push('The previous trading process has not been confirmed stopped.');
+  return reasons;
+ }
+ const requireGates=()=>{if(gates(time()).length)fail('DEPLOYMENT_GATE');};
+ const client=(privileged=false)=>{if(!configured())fail('NOT_CONFIGURED',503);return clientFactory({keyId:env.ALPACA_READ_KEY,secretKey:env.ALPACA_READ_SECRET,mode:'live',expectedAccountId:env.ALPACA_EXPECTED_ACCOUNT_ID,allowLiveSubmission:privileged,now});};
+ const store=(selected=policy())=>{if(!configured())fail('NOT_CONFIGURED',503);return createTradeIntentStore(env.DB,{owner:OWNER,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,mode:'live',policyVersion:selected.version});};
+ const activation=()=>env.DB.prepare('SELECT activated_at FROM live_trading_activation WHERE account_id=? AND policy_version=?').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,CASH_ONLY_ACTIVATION_VERSION).first();
+ const activeRow=(row,at)=>row&&instant(row.activated_at)&&Date.parse(row.activated_at)<=at;
+ function safeAccount(account){return account?.id===env.ALPACA_EXPECTED_ACCOUNT_ID&&eligibleLiveAccount(account);}
+
+ async function criticalState(at){
+  // One atomic D1 read preserves all three gates and reserves request budget for
+  // persisting an uncertain broker result and rendering its final owner response.
+  const [healthRows,pausedRows,issueRows]=await env.DB.batch([
+   env.DB.prepare("SELECT ok,last_attempt,last_success FROM health_observations WHERE component='reconciliation' AND subject=''"),
+   env.DB.prepare('SELECT paused,reason FROM live_trading_controls WHERE account_id=?').bind(env.ALPACA_EXPECTED_ACCOUNT_ID),
+   env.DB.prepare("SELECT a.id FROM trade_execution_audits a WHERE a.account_id=? AND a.discrepancy=1 AND NOT EXISTS(SELECT 1 FROM trade_operator_actions o WHERE o.id='audit:'||a.id) LIMIT 1").bind(env.ALPACA_EXPECTED_ACCOUNT_ID)]);
+  const health=healthRows.results[0],paused=pausedRows.results[0],issue=issueRows.results[0];
+  const monitoringReady=health?.ok===1&&Number.isSafeInteger(health.last_success)&&health.last_success<=at&&at-health.last_success<=180000&&health.last_attempt===health.last_success;
+  return {monitoringReady,paused:paused?.paused===1,executionDiscrepancy:Boolean(issue)};
+ }
+ async function requireCritical(){const c=await criticalState(time());if(c.paused)fail('OWNER_PAUSED');if(c.executionDiscrepancy)fail('EXECUTION_DISCREPANCY');if(!c.monitoringReady)fail('RECONCILIATION_STALE');}
+ async function recordReconciliation(ok){const at=time();await env.DB.prepare(`INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures)
+  VALUES('reconciliation','',?,?,?, ?,?) ON CONFLICT(component,subject) DO UPDATE SET ok=excluded.ok,code=excluded.code,last_attempt=excluded.last_attempt,
+  last_success=CASE WHEN excluded.ok=1 THEN excluded.last_attempt ELSE last_success END,failures=CASE WHEN excluded.ok=1 THEN 0 ELSE failures+1 END WHERE last_attempt<=excluded.last_attempt`)
+  .bind(ok?1:0,ok?'OK':'RECONCILIATION_FAILED',at,ok?at:null,ok?0:1).run();}
+
+ const protectionStore=()=>createProtectionStore(env.DB,{owner:OWNER,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,now});
+ async function protectionState(orders){
+  const {health,parents,children}=await protectionStore().coverageSnapshot();
+  const coverage=reviewedProtectionCoverage(parents,children,orders),at=time();
+  const fresh=health?.ok===1&&Number.isSafeInteger(health.last_success)&&health.last_success<=at&&at-health.last_success<=300000&&health.last_attempt===health.last_success;
+  return {...coverage,protectionReady:fresh&&coverage.coverageReady};
+ }
+ function protectionCoordinator(){
+  const transport=client(true);
+  const broker={...transport,async snapshotProtection(symbol){
+   const started=time(),read=async()=>{const [account,positions,orders]=await Promise.all([transport.getAccount(),transport.getPositions(),transport.getOrders()]);return {account,positions,orders};};
+   const before=await read(),[configuration,clock,asset]=await Promise.all([transport.getAccountConfiguration(),transport.getClock(),transport.getAsset(symbol)]),after=await read();
+   if(material(before)!==material(after))fail('ACCOUNT_CHANGED');
+   return {...after,configuration,clock,asset,capturedAt:new Date(started).toISOString(),mode:'live',coherent:true};
+  }};
+  return createProtectionCoordinator({db:env.DB,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,owner:OWNER,broker,now,
+   async canSubmit(child){requireGates();if(!activeRow(await activation(),time()))fail('ACTIVATION_REQUIRED');const issue=await env.DB.prepare("SELECT a.id FROM trade_execution_audits a WHERE a.intent_id=? AND a.discrepancy=1 AND NOT EXISTS(SELECT 1 FROM trade_operator_actions o WHERE o.id='audit:'||a.id) LIMIT 1").bind(child.parentId).first();if(issue)fail('EXECUTION_DISCREPANCY');}});
+ }
+ async function maintainProtection(){if(!configured())return {processed:false,protection:null,healthy:false,unresolvedProtection:1};return protectionCoordinator().maintain();}
+ async function cancelProtection(id,input){
+  exactInput(input,['payloadHash','protectionId']);const intent=await owned(id,input.payloadHash),coordinator=protectionCoordinator();
+  let child=await coordinator.store.get(input.protectionId);if(!child||child.parentId!==id)fail('NOT_FOUND',404);
+  if(!['FILLED','CANCELED','EXPIRED','REJECTED'].includes(child.state))child=await coordinator.reconcile(child);
+  if(['FILLED','CANCELED','EXPIRED','REJECTED'].includes(child.state))return {intent,protection:safeChild(child),cancel:{requested:false,confirmed:child.state==='CANCELED'},trading:await status()};
+  if(!['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)||!child.brokerOrderId)fail('UNRESOLVED_ORDER');
+  const claimed=await env.DB.prepare('INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING RETURNING id')
+   .bind('cancel-protection:'+child.id,env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER,id,'cancel_protection','Explicit cancellation of the reviewed protective child.',intent.payloadHash,new Date(time()).toISOString()).first();
+  if(claimed){try{await client(true).cancelOrder(child.brokerOrderId);}catch{/* A lost cancellation response is reconciled, never blindly retried. */}}
+  child=await coordinator.reconcile(child);
+  return {intent,protection:safeChild(child),cancel:{requested:Boolean(claimed),confirmed:child.state==='CANCELED'},trading:await status()};
+ }
+ function safeChild(c){return Object.fromEntries(['id','parentId','parentPayloadHash','symbol','qty','stopPrice','state','filledQty','reservedQty','brokerStatus','reason','createdAt','updatedAt','dispatchStartedAt'].map(k=>[k,c[k]]));}
+ async function status(){
+  const at=time(),blockReasons=gates(at);let requiresCashOnlyActivation=true,critical={monitoringReady:false,paused:false,executionDiscrepancy:false},protection={protectionReady:false,unresolvedProtection:0};
+  if(configured()){
+   try{
+    critical=await criticalState(at);protection=await protectionState();
+    if(critical.paused)blockReasons.push('The owner paused new live submissions.');
+    if(!critical.monitoringReady)blockReasons.push('Fresh successful broker reconciliation is required.');
+    if(critical.executionDiscrepancy)blockReasons.push('An execution discrepancy requires explicit review.');
+    const read=client(),[account,configuration,row]=await Promise.all([read.getAccount(),read.getAccountConfiguration(),activation()]);
+    if(!safeAccount(account))blockReasons.push('The live account is ineligible or its identity could not be verified.');
+    requiresCashOnlyActivation=!activeRow(row,at)||!cashOnlyConfiguration(configuration);
+    if(requiresCashOnlyActivation)blockReasons.push('Explicit cash-only activation is required for this policy.');
+   }catch{blockReasons.push('Fresh broker settings or activation evidence are unavailable.');}
+  }
+  const selected=policy(),transition=publicTransition(selected);
+  return {...critical,...protection,configured:configured(),enabled:blockReasons.length===0,mode:'live',accountLabel:'Existing Alpaca live account',policyVersion:selected.version,blockReasons,requiresCashOnlyActivation,
+   limits:Object.fromEntries(['grossPercent','namePercent','sectorPercent','dailyTurnoverPercent','slicePercent','minIntervalMinutes'].map(key=>[key,selected[key]])),...(transition?{transition}:{}),checkedAt:new Date(time()).toISOString()};
+ }
+ async function requireEnabled(){const trading=await status();if(!trading.enabled)fail('ACTIVATION_REQUIRED');return trading;}
+ async function activate(){
+  let stage='PREFLIGHT';
+  try{
+  requireGates();const read=client(),[account,configuration,row]=await Promise.all([read.getAccount(),read.getAccountConfiguration(),activation()]);
+  if(!safeAccount(account))fail('ACCOUNT_INELIGIBLE');
+  if(activeRow(row,time())&&cashOnlyConfiguration(configuration)){await reconcileAll();stage='STATUS';return {trading:await status()};}
+  requireGates();
+  // Only this explicit human action can obtain the fixed configuration writer.
+  stage='CONFIGURATION_WRITE';await client(true).setCashOnlyConfiguration();
+  stage='VERIFY';
+  const [verified,config]=await Promise.all([read.getAccount(),read.getAccountConfiguration()]);
+  if(!safeAccount(verified)||!cashOnlyConfiguration(config))fail('CASH_ONLY_NOT_CONFIRMED');
+  requireGates();const at=new Date(time()).toISOString();
+  stage='PERSIST';
+  await env.DB.prepare('INSERT INTO live_trading_activation(account_id,policy_version,activated_at) VALUES(?,?,?) ON CONFLICT(account_id,policy_version) DO UPDATE SET activated_at=excluded.activated_at').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,CASH_ONLY_ACTIVATION_VERSION,at).run();
+  await reconcileAll();stage='STATUS';return {trading:await status()};
+  }catch(error){throw activationFailure(stage,error);}
+ }
+ async function pacing(intent,snapshot,at){
+  const day=easternParts(at).date,equity=decimal(snapshot.account.equity);
+  if(Number(equity)<=0)fail('INVALID_BROKER_DATA');
+  // UTC range bounds the query; ET date comparison handles DST without assuming
+  // midnight is always the same UTC hour. Include all owners and policy versions.
+  const start=new Date(Date.parse(day+'T00:00:00.000Z')).toISOString(),end=new Date(Date.parse(day+'T00:00:00.000Z')+2*86400000).toISOString();
+  // D1 executes a batch in order: the immutable daily reference is inserted
+  // before it and both bounded fill histories are read in the same transaction.
+  const [,referenceRows,rows,claudeRows,protective]=await env.DB.batch([
+   env.DB.prepare("INSERT INTO live_daily_reference(account_id,mode,trading_date,reference_equity,captured_at) VALUES(?,'live',?,?,?) ON CONFLICT(account_id,mode,trading_date) DO NOTHING").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,day,equity,snapshot.capturedAt),
+   env.DB.prepare("SELECT reference_equity FROM live_daily_reference WHERE account_id=? AND mode='live' AND trading_date=?").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,day),
+   // The daily turnover allowance paces CLAUDE's churn. Orders the owner wrote
+   // themselves are approved one by one by a human and are outside it: they
+   // neither consume the allowance nor are capped by it.
+   env.DB.prepare("SELECT payload,approved_at,filled_qty,filled_average_price,filled_notional_cents,(SELECT MAX(CAST(a.notional_cents AS INTEGER)) FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id) AS audited_cents FROM trade_intents WHERE account_id=? AND mode='live' AND client_order_id IS NOT NULL AND EXISTS(SELECT 1 FROM claude_trade_receipts c WHERE c.intent_id=trade_intents.id) AND (state!='REJECTED' OR filled_qty>0 OR EXISTS(SELECT 1 FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id AND CAST(a.notional_cents AS INTEGER)>0)) AND id!=? AND approved_at>=? AND approved_at<? ORDER BY approved_at DESC LIMIT 500").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,intent.id,start,end),
+   env.DB.prepare("SELECT 1 AS present FROM claude_trade_receipts WHERE intent_id=?").bind(intent.id),
+   env.DB.prepare('SELECT filled_notional_cents,last_fill_at FROM trade_protective_orders WHERE account_id=? AND filled_qty>0 AND last_fill_at>=? AND last_fill_at<? LIMIT 500').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,start,end)
+  ]);
+  const reference=referenceRows.results[0];
+  if(rows.results.length>=500)fail('PACING_HISTORY_INCOMPLETE');
+  let used=0n,lastApprovalAt=null;
+  for(const row of rows.results){
+   if(!instant(row.approved_at))fail('PACING_HISTORY_INVALID');
+   const approved=Date.parse(row.approved_at);if(easternParts(approved).date!==day)continue;
+   if(approved>at)fail('PACING_HISTORY_INVALID');
+   if(row.filled_qty>0&&row.filled_average_price===null&&row.audited_cents===null)fail('PACING_HISTORY_UNVERIFIED');
+   const reviewed=cents(JSON.parse(row.payload).order),observed=row.filled_notional_cents===null?0n:BigInt(row.filled_notional_cents),audited=BigInt(row.audited_cents??0),actual=observed>audited?observed:audited;
+   used+=actual>reviewed?actual:reviewed;
+   if(lastApprovalAt===null||approved>Date.parse(lastApprovalAt))lastApprovalAt=row.approved_at;
+  }
+  if(protective.results.length>=500)fail('PACING_HISTORY_INCOMPLETE');
+  // Protective stop fills are involuntary exits, not discretionary turnover.
+  // Charging them against the pacing allowance let one triggered stop consume
+  // hours of drafting capacity on exactly the days risk was already realized,
+  // so their notional is excluded from `used`. The rows are still read and
+  // validated: a malformed or future-dated fill remains a hard failure, and
+  // protectiveNotional is reported so the exclusion stays observable.
+  let protectiveNotional=0n;
+  for(const row of protective.results){if(!instant(row.last_fill_at)||Date.parse(row.last_fill_at)>at)fail('PACING_HISTORY_INVALID');if(easternParts(Date.parse(row.last_fill_at)).date===day)protectiveNotional+=BigInt(row.filled_notional_cents);}
+  if(protectiveNotional>BigInt(Number.MAX_SAFE_INTEGER))fail('PACING_HISTORY_INVALID');
+  if(used>BigInt(Number.MAX_SAFE_INTEGER))fail('PACING_HISTORY_INVALID');
+  return {referenceEquity:decimal(reference?.reference_equity),spent:Number(used)/100,protectiveSpent:Number(protectiveNotional)/100,lastApprovalAt,pacedByTurnover:claudeRows.results.length>0};
+ }
+ function engine(journal,privileged=false){
+  const transport=client(privileged),selected=policy();
+  const broker={...transport,mode:'live',accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,
+   submitLimitOrder(order){
+    // Recheck immediately before entering the transport, including a policy
+    // activation/expiry during awaited journal or cryptographic operations.
+    if(policy().version!==selected.version){const error=new ReviewError(409,'The reviewed policy changed before dispatch.');error.code='POLICY_CHANGED';error.outcome='NOT_SUBMITTED';throw error;}
+    return transport.submitLimitOrder(order);
+   },
+   async snapshot(symbol){
+    requireGates();const started=time();
+    const read=async()=>{const [account,positions,orders]=await Promise.all([transport.getAccount(),transport.getPositions(),transport.getOrders()]);return {account,positions,orders};};
+    const before=await read();
+    const [asset,clock,configuration]=await Promise.all([transport.getAsset(symbol),transport.getClock(),transport.getAccountConfiguration()]);
+    const after=await read();
+    if(material(before)!==material(after))fail('ACCOUNT_CHANGED');
+    requireGates();if(!activeRow(await activation(),time()))fail('ACTIVATION_REQUIRED');
+    const quotes=await readCurrentQuotes(s=>transport.getLatestQuotes(s),[symbol],time);
+    return {...after,asset,quote:quotes[symbol],clock,configuration,mode:'live',capturedAt:new Date(started).toISOString(),coherent:true,writerVerified:true};
+   }};
+  return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,now,
+   async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);if(input.intent.payload.order.side==='buy')input.snapshot.protectionReady=(await protectionState(input.snapshot.orders)).protectionReady;requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
+ }
+ async function recoveryJournal(intent){
+  if(intent.accountId!==env.ALPACA_EXPECTED_ACCOUNT_ID||intent.mode!=='live')fail('WRONG_ACCOUNT');
+  return intent.owner===OWNER?store():createTradeIntentStore(env.DB,{owner:intent.owner,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,mode:'live',policyVersion:policy().version});
+ }
+ async function reconcileAll(){
+  if(!configured())return {intents:[],audits:[]};
+  try{
+   const journal=store(),active=await journal.listActiveIntents(),intents=[],audits=[];
+   for(const intent of active)intents.push(await engine(await recoveryJournal(intent)).reconcile(intent.id));
+   const recent=await journal.listAuditIntents({now:time(),limit:1});
+   for(const intent of recent){if(intents.some(value=>value.id===intent.id))continue;const result=await engine(await recoveryJournal(intent)).audit(intent.id);audits.push({intentId:intent.id,...result.audit});}
+   await recordReconciliation(true);return {intents,audits};
+  }catch(error){await recordReconciliation(false);throw error;}
+ }
+ function exactInput(input,keys){if(!input||Object.getPrototypeOf(input)!==Object.prototype||Reflect.ownKeys(input).length!==keys.length||keys.some(key=>!Object.hasOwn(input,key)))fail('INVALID_OPERATOR_ACTION',400);}
+ async function owned(id,payloadHash){if(typeof id!=='string'||id.length>128||typeof payloadHash!=='string'||!/^[a-f0-9]{64}$/.test(payloadHash))fail('INVALID_OPERATOR_ACTION',400);const intent=await store().getIntent(id,{now:time()});if(!intent)fail('NOT_FOUND',404);if(intent.payloadHash!==payloadHash)fail('HASH_MISMATCH');return intent;}
+ async function pause(input){
+  exactInput(input,['paused','reason']);if(typeof input.paused!=='boolean'||!text(input.reason))fail('INVALID_OPERATOR_ACTION',400);
+  if(!configured())fail('NOT_CONFIGURED',503);const at=new Date(time()).toISOString();
+  await env.DB.batch([
+   env.DB.prepare('INSERT INTO live_trading_controls(account_id,paused,reason,updated_at) VALUES(?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET paused=excluded.paused,reason=excluded.reason,updated_at=excluded.updated_at').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,input.paused?1:0,input.reason,at),
+   env.DB.prepare('INSERT INTO trade_operator_actions(id,account_id,owner,action,note,created_at) VALUES(?,?,?,?,?,?)').bind(crypto.randomUUID(),env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER,input.paused?'pause':'resume',input.reason,at)
+  ]);return {trading:await status()};
+ }
+ async function reconcile(id,input){
+  exactInput(input,['payloadHash']);let intent=await owned(id,input.payloadHash),audit=null;
+  if(['SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED'].includes(intent.state))intent=await engine(store()).reconcile(id);
+  else if(intent.clientOrderId){const result=await engine(store()).audit(id);audit=result.audit;}
+  await reconcileAll();return {intent,audit,trading:await status()};
+ }
+ async function recover(id,input){
+  const keys=input?.action==='acknowledge_discrepancy'?['action','payloadHash','auditId','note']:['action','payloadHash','note'];exactInput(input,keys);
+  if(!['verify_terminal','confirm_not_submitted','acknowledge_discrepancy'].includes(input.action)||!text(input.note))fail('INVALID_OPERATOR_ACTION',400);
+  let intent=await owned(id,input.payloadHash);
+  if(['SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED'].includes(intent.state))intent=await engine(store()).reconcile(id);
+  if(input.action==='confirm_not_submitted'){const saved=await store().resolveUnsubmitted(id,{payloadHash:input.payloadHash,reviewerId:OWNER,note:input.note,now:time()});await reconcileAll();return {intent:saved,trading:await status()};}
+  if(!['FILLED','CANCELED','EXPIRED','REJECTED'].includes(intent.state))fail('UNRESOLVED_ORDER');
+  const result=await engine(store()).audit(id);
+  if(input.action==='acknowledge_discrepancy'){
+   const observation=result.audit.observation;
+   const terminalOrder=observation.kind==='order'&&['FILLED','CANCELED','EXPIRED','REJECTED'].includes(observation.state);
+   const localRejection=result.audit.discrepancy===false&&observation.kind==='not_submitted'&&observation.code==='LOCAL_PREFLIGHT_REJECTED';
+   if(typeof input.auditId!=='string'||!/^[a-f0-9-]{36}$/.test(input.auditId)||(!terminalOrder&&!localRejection))fail('UNRESOLVED_DISCREPANCY');
+   const issue=await env.DB.prepare('SELECT id,observation FROM trade_execution_audits WHERE id=? AND intent_id=? AND account_id=? AND owner=? AND discrepancy=1').bind(input.auditId,id,env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER).first();if(!issue)fail('UNRESOLVED_DISCREPANCY');
+   // A fresh proven local refusal resolves only the old missing-order mistake,
+   // never an actual/invalid broker contradiction. Retain both audit rows and
+   // require this explicit owner action; a later read cannot acknowledge it.
+   if(localRejection&&canonical(JSON.parse(issue.observation))!==canonical({kind:'missing',code:'ORDER_NOT_FOUND'}))fail('UNRESOLVED_DISCREPANCY');
+  }
+  await env.DB.prepare('INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING').bind(input.action==='acknowledge_discrepancy'?`audit:${input.auditId}`:crypto.randomUUID(),env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER,id,input.action,input.note,input.payloadHash,new Date(time()).toISOString()).run();
+  await reconcileAll();return {...result,trading:await status()};
+ }
+ async function cancel(id,input){
+  exactInput(input,['payloadHash']);let intent=await owned(id,input.payloadHash);const journal=store();
+  if(!intent.clientOrderId)fail('NO_BROKER_ORDER');
+  intent=await engine(journal).reconcile(id);
+  if(['FILLED','CANCELED','EXPIRED','REJECTED'].includes(intent.state))return {intent,cancel:{requested:false,confirmed:intent.state==='CANCELED'},trading:await status()};
+  if(!['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(intent.state)||!intent.brokerOrderId)fail('UNRESOLVED_ORDER');
+  const claimed=await env.DB.prepare('INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING RETURNING id').bind(`cancel:${id}`,env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER,id,'cancel','Explicit owner cancellation of exact reviewed app order.',input.payloadHash,new Date(time()).toISOString()).first();
+  let accepted=false,uncertain=false;if(claimed)try{accepted=(await client(true).cancelOrder(intent.brokerOrderId))?.accepted===true;}catch{uncertain=true;}
+  intent=await engine(journal).reconcile(id);
+  return {intent,cancel:{requested:true,accepted,uncertain,confirmed:intent.state==='CANCELED',replayed:!claimed},trading:await status()};
+ }
+ async function list(){
+  if(!configured())return {intents:[],trading:await status()};
+  await reconcileAll();const read=client(),[positions,orders,audits]=await Promise.all([read.getPositions(),read.getOrders(),
+   env.DB.prepare("SELECT a.id,a.intent_id,a.observed_at,a.observation FROM trade_execution_audits a WHERE a.account_id=? AND a.owner=? AND a.discrepancy=1 AND NOT EXISTS(SELECT 1 FROM trade_operator_actions o WHERE o.id='audit:'||a.id) ORDER BY a.observed_at DESC LIMIT 25").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER).all()]);
+  const intents=await withOrigins(await store().listIntents({now:time(),limit:100}));let closed=[];
+  const filled=intents.filter(intent=>intent.filledQty>0);
+  if(filled.length)try{
+   const after=new Date(Math.min(...filled.map(intent=>Date.parse(intent.createdAt)))).toISOString();
+   const result=await read.getOrders({status:'closed',after,limit:500});
+   if(Array.isArray(result)&&result.length<500)closed=result;
+  }catch{/* Optional fill-time enrichment cannot replace the durable journal. */}
+  const checkedAt=time(),candidates=[...orders,...closed];
+  return {intents:intents.map(intent=>({...intent,valuation:tradeValuation(intent,{position:positions.find(p=>p.symbol===intent.payload.order.symbol),brokerOrder:candidates.find(order=>order?.client_order_id===intent.clientOrderId&&order?.id===intent.brokerOrderId),checkedAt})})),trading:await status(),protection:{...protectionSummary(positions,orders),...await protectionState(orders),reviewedChildren:(await protectionStore().list()).map(safeChild)},
+   executionAudits:audits.results.map(row=>({id:row.id,intentId:row.intent_id,observedAt:row.observed_at,observation:JSON.parse(row.observation),discrepancy:true}))};
+ }
+ async function create(payload,options={}){
+  payload=normalizeTradePayload(payload);
+  if(!options||Object.getPrototypeOf(options)!==Object.prototype||Object.keys(options).some(key=>!['requestKey','requestHash','contextReceiptId'].includes(key)))fail('INVALID_REQUEST_KEY',400);
+  const selected=policy(),journal=store(selected);
+  if(Object.hasOwn(options,'requestKey')&&await env.DB.prepare("SELECT 1 AS found FROM claude_trade_receipts WHERE owner=? AND account_id=? AND mode='live' AND request_key=?").bind(OWNER,env.ALPACA_EXPECTED_ACCOUNT_ID,options.requestKey).first()){
+   const result=await journal.createPendingOnce(payload,{...options,now:time()});return {...result,trading:await status()};
+  }
+  const trading=await requireEnabled();
+  requirePolicy(selected);if(trading.policyVersion!==selected.version)fail('POLICY_CHANGED');
+  validateProtectivePlan(payload);if(payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');
+  await journal.listIntents({now:time(),limit:100});
+  if(Object.hasOwn(options,'requestKey')){
+   if(typeof options.contextReceiptId!=='string')fail('CONTEXT_REQUIRED');
+   // A two-minute creation receipt does not guarantee current order eligibility.
+   // Check the exact terms before saving a card; durable replays return above.
+   const quoteReader=client(),quotes=await readCurrentQuotes(s=>quoteReader.getLatestQuotes(s),[payload.order.symbol],time);
+   requirePolicy(selected);
+   validateLiveOrderQuote(payload,quotes[payload.order.symbol],time());
+   try{const result=await journal.createPendingOnce(payload,{requestKey:options.requestKey,requestHash:options.requestHash,contextReceiptId:options.contextReceiptId,now:time()});return {...result,trading};}
+   catch(error){if(error instanceof ReviewError)throw error;if(String(error?.message).includes('live_pending_limit'))fail('PENDING_LIMIT',429);fail('JOURNAL_UNAVAILABLE',503);}
+  }
+  const freshContext=await context([payload?.order?.symbol]);
+  requirePolicy(selected);
+  const quote=freshContext.quotes.find(row=>row.symbol===payload.order.symbol);
+  validateLiveOrderQuote(payload,{bp:quote?.bid,ap:quote?.ask,t:quote?.timestamp},time());
+  try{return {intent:await journal.createPending(payload,{now:time(),contextReceiptId:freshContext.contextReceipt.contextReceiptId}),trading,created:true};}
+  catch(error){
+   if(error instanceof ReviewError)throw error;
+   const current=await journal.listIntents({now:time(),limit:100}),content=canonical(payload);
+   const duplicate=current.find(intent=>intent.state==='PENDING'&&intent.policyVersion===selected.version&&canonical(intent.payload)===content);
+   if(duplicate)return {intent:duplicate,trading,created:false};
+   if(String(error?.message).includes('live_pending_limit'))fail('PENDING_LIMIT',429);
+   fail('JOURNAL_UNAVAILABLE',503);
+  }
+ }
+ async function decide(id,input){
+  if(typeof id!=='string'||id.length>128||!input||Object.getPrototypeOf(input)!==Object.prototype||Reflect.ownKeys(input).length!==2||!Object.hasOwn(input,'decision')||!Object.hasOwn(input,'payloadHash')||!['approve','decline'].includes(input.decision)||typeof input.payloadHash!=='string'||!/^[a-f0-9]{64}$/.test(input.payloadHash))fail('INVALID_DECISION',400);
+  const journal=store(),repeat=intent=>intent?.payloadHash===input.payloadHash&&intent.approval?.payloadHash===input.payloadHash&&intent.approval?.reviewerId===OWNER&&intent.approval?.decision===input.decision;
+  let intent=await journal.getIntent(id,{now:time()});
+  if(!intent)fail('NOT_FOUND',404);
+  if(input.decision==='approve'&&intent.policyVersion!==policy().version)fail('POLICY_CHANGED');
+  if(repeat(intent))return {intent,trading:await status()};
+  if(input.decision==='approve'){validateProtectivePlan(intent.payload);const trading=await requireEnabled();if(intent.payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');}
+  const currentPolicy=policy();if(input.decision==='approve'&&intent.policyVersion!==currentPolicy.version)fail('POLICY_CHANGED');
+  try{intent=await store(currentPolicy).decideExplicit(id,{...input,reviewerId:OWNER,now:time()});}
+  catch(error){const current=await journal.getIntent(id,{now:time()});if(repeat(current))return {intent:current,trading:await status()};throw error;}
+  if(input.decision==='approve')intent=await engine(journal,true).execute(id);
+  return {intent,trading:await status()};
+ }
+ function protectionSummary(positions,orders){
+  const units=value=>{if(typeof value!=='string'||!/^(?:0|[1-9]\d*)(?:\.\d{1,9})?$/.test(value))throw Error('quantity');const [w,f='']=value.split('.');return BigInt(w)*1000000000n+BigInt(f.padEnd(9,'0'));};
+  const quantity=value=>{const tail=String(value%1000000000n).padStart(9,'0').replace(/0+$/,'');return String(value/1000000000n)+(tail?'.'+tail:'');};
+  return {automaticNewPositionProtection:true,guaranteedFill:false,positions:positions.map(p=>{
+   let protectedUnits=0n,heldUnits=0n,unknown=false;const types=new Set();
+   try{heldUnits=units(p.qty);for(const order of orders.filter(o=>o.symbol===p.symbol&&o.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(o.type))){
+    if(!['new','accepted','partially_filled','pending_new'].includes(order.status)){unknown=true;continue;}
+    const total=units(order.qty),filled=units(order.filled_qty);if(filled>total)throw Error('quantity');protectedUnits+=total-filled;types.add(order.type);
+   }if(protectedUnits>heldUnits)unknown=true;}catch{unknown=true;}
+   return {symbol:p.symbol,heldQty:p.qty,protectedQty:unknown?null:quantity(protectedUnits),unprotectedQty:unknown?null:quantity(heldUnits-protectedUnits),coverage:unknown?'unknown':protectedUnits===0n?'none':protectedUnits<heldUnits?'partial':'full',orderTypes:[...types].sort(),guaranteedFill:false};
+  })};
+ }
+ async function draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes},at,selected){
+  const current=await pacing({id:''},{account,capturedAt:new Date(at).toISOString()},at),equity=Number(decimal(account.equity));
+  const {referenceEquity:reference,inWindow,released,remaining,sliceMaximum}=livePacingAllowance({equity,referenceEquity:current.referenceEquity,spent:current.spent,clock,now:at,policy:selected}),buffer=Math.max(5,equity*.005);
+  const cash=Math.max(0,Math.floor(Math.min(Number(decimal(account.cash)),Number(decimal(account.non_marginable_buying_power)))*100)/100-buffer);
+  const money=value=>(Math.floor(Math.max(0,value)*100+1e-7)/100).toFixed(2);
+  const spacing=liveApprovalSpacingMinutes(selected);
+  const next=spacing>0&&current.lastApprovalAt?new Date(Date.parse(current.lastApprovalAt)+spacing*60000).toISOString():null;
+  const blockers=[];if(!trading.enabled)blockers.push(trading.paused?'OWNER_PAUSED':!trading.monitoringReady?'RECONCILIATION_STALE':'LIVE_TRADING_DISABLED');
+  if(!inWindow)blockers.push('PACING_WINDOW');if(next&&Date.parse(next)>at)blockers.push('PACING_WAIT');if(active.length)blockers.push('ACTIVE_ORDER');
+  if(!trading.protectionReady)blockers.push('PROTECTION_UNRESOLVED');
+  if(configuration.suspend_trade===true)blockers.push('TRADING_SUSPENDED');if(!eligibleLiveAccount(account)||!cashOnlyConfiguration(configuration))blockers.push('ACCOUNT_BLOCKED');
+  if(orders.some(o=>o.side!=='sell'||!['stop','stop_limit','trailing_stop'].includes(o.type)||!['new','accepted','partially_filled','pending_new'].includes(o.status)))blockers.push('EXTERNAL_ORDER');
+  let gross=0,unknown=0;const sectors=new Map();for(const p of positions){const value=Number(decimal(p.market_value));gross+=value;const sector=selected.allowedAssets[p.symbol]?.sector;if(sector)sectors.set(sector,(sectors.get(sector)||0)+value);else unknown+=value;}
+  return {indicative:true,pendingDraftsReserveFunds:false,checkedAt:new Date(at).toISOString(),cashBuffer:money(buffer),cashAvailableAfterBuffer:money(cash),
+   turnover:{referenceEquity:money(reference),spent:money(current.spent),protectiveExcluded:money(current.protectiveSpent),released:money(released),remaining:money(remaining),sliceMaximum:money(sliceMaximum),nextSubmissionAt:next},
+   blockers,activeOrder:active.length>0,assetPolicy:Object.entries(selected.allowedAssets).map(([symbol,meta])=>({symbol,sector:meta.sector,kind:meta.kind})),
+   symbols:symbols.map(symbol=>{const meta=selected.allowedAssets[symbol],position=positions.find(p=>p.symbol===symbol),reasons=[...blockers],sellBlockers=[];
+    // The spread guard applies to sells as much as buys, so a wide quote must
+    // zero the sellable quantity too. Reporting shares as sellable here made
+    // Claude draft exits that could never pass their approval-time check.
+    let quoteBlocked=false;
+    try{validateLiveQuote(quotes[symbol],at);}catch(error){if(error.code==='WIDE_QUOTE'){reasons.push('WIDE_QUOTE');quoteBlocked=true;}else throw error;}
+    if(orders.some(o=>o.symbol===symbol))reasons.push('PROTECTED_POSITION');if(configuration.closing_transactions_only===true)reasons.push('CLOSING_ONLY');
+    if(selected.transition){const initial=selected.transition.inventory.find(row=>row.symbol===symbol);if(initial)reasons.push('TRANSITION_ORIGINAL_BUY');if(!transitionInventoryAllows(selected,symbol,position?.qty))sellBlockers.push('TRANSITION_INVENTORY');}
+    const headroom=Math.max(0,Math.min(cash,equity*selected.grossPercent/100-gross,equity*selected.namePercent/100-Number(position?.market_value??0),equity*selected.sectorPercent/100-(sectors.get(meta.sector)||0)-unknown,remaining,sliceMaximum));
+    return {symbol,sector:meta.sector,kind:meta.kind,buyMaximumNotional:money(reasons.length?0:headroom),sellAvailableQty:sellBlockers.length||quoteBlocked?'0':decimal(position?.qty_available??'0'),blockers:reasons,...(selected.transition?{sellBlockers}:{})};})};
+ }
+ async function context(symbols=[]){
+  if(!Array.isArray(symbols)||symbols.length>5||new Set(symbols).size!==symbols.length||symbols.some(symbol=>typeof symbol!=='string'||!Object.hasOwn(LIVE_POLICY.allowedAssets,symbol)))fail('INVALID_CONTEXT_SYMBOLS',400);
+  const startedAt=time(),selected=effectiveLivePolicy(env,startedAt),read=client();
+  const [account,positions,clock,trading,orders,configuration,active]=await Promise.all([read.getAccount(),read.getPositions(),read.getClock(),status(),read.getOrders(),read.getAccountConfiguration(),store().listActiveIntents()]);
+  // Quote age is event time, so do not spend its short freshness window waiting
+  // for unrelated broker/configuration reads.
+  const quotes=symbols.length?await readCurrentQuotes(s=>read.getLatestQuotes(s),symbols,time):{};
+  requirePolicy(selected);if(trading.policyVersion!==selected.version)fail('POLICY_CHANGED');
+  if(account?.id!==env.ALPACA_EXPECTED_ACCOUNT_ID||!Array.isArray(positions)||!instant(clock?.timestamp)||!instant(clock?.next_open)||!instant(clock?.next_close)||typeof clock?.is_open!=='boolean')fail('CONTEXT_UNAVAILABLE',503);
+  const holdings=positions.map(position=>{
+   if(typeof position.symbol!=='string'||!/^[A-Z][A-Z0-9.-]{0,14}$/.test(position.symbol))fail('CONTEXT_UNAVAILABLE',503);
+   return {symbol:position.symbol,qty:decimal(position.qty),qtyAvailable:decimal(position.qty_available),marketValue:decimal(position.market_value)};
+  });
+  const observations=symbols.map(symbol=>{
+   const quote=quotes[symbol];
+   if(!instant(quote?.t)||![quote?.bp,quote?.ap].every(value=>typeof value==='number'&&Number.isFinite(value)&&value>0&&value<=1e12)||quote.ap<quote.bp)fail('CONTEXT_UNAVAILABLE',503);
+   return {symbol,bid:quote.bp,ask:quote.ap,timestamp:quote.t,feed:'iex'};
+  });
+  const limits={};for(const key of ['grossPercent','namePercent','sectorPercent','dailyTurnoverPercent','slicePercent','minIntervalMinutes','openDelayMinutes','closeBufferMinutes'])limits[key]=selected[key];
+  const output={canExecute:false,trading,asOf:clock.timestamp,cash:decimal(account.cash),equity:decimal(account.equity),positions:holdings,limits,
+   protection:{...protectionSummary(positions,orders),...await protectionState(orders)},drafting:await draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes},time(),selected),
+   allowedSymbols:Object.keys(selected.allowedAssets).sort(),clock:{isOpen:clock.is_open,timestamp:clock.timestamp,nextOpen:clock.next_open,nextClose:clock.next_close},quotes:observations};
+  requirePolicy(selected);
+  const contextReceipt=await createContextProofStore(env.DB,{owner:OWNER,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,mode:'live',policyVersion:selected.version}).mint(output,{now:time(),startedAt});
+  requirePolicy(selected);
+  return {...output,contextReceipt};
+ }
+ async function withOrigins(intents){
+  if(!intents.length)return intents;
+  try{
+   if(intents.some(intent=>intent.owner!==OWNER||intent.accountId!==env.ALPACA_EXPECTED_ACCOUNT_ID||intent.mode!=='live'))throw Error();
+   const queries=[];for(let offset=0;offset<intents.length;offset+=90){const ids=intents.slice(offset,offset+90).map(intent=>intent.id);
+    queries.push(env.DB.prepare(`SELECT intent_id FROM claude_trade_receipts WHERE owner=? AND account_id=? AND mode='live' AND intent_id IN (${ids.map(()=>'?').join(',')})`).bind(OWNER,env.ALPACA_EXPECTED_ACCOUNT_ID,...ids));}
+   const results=await env.DB.batch(queries),ids=new Set(results.flatMap(result=>result.results.map(row=>row.intent_id)));
+   return intents.map(intent=>({...intent,origin:ids.has(intent.id)?'claude':'manual'}));
+  }catch{return intents.map(intent=>({...intent,origin:null}));}
+ }
+ const ownerResult=operation=>async(...args)=>{const result=await operation(...args);if(!result?.intent)return result;return {...result,intent:(await withOrigins([result.intent]))[0]};};
+ return {status,activate,list,create:ownerResult(create),decide:ownerResult(decide),reconcileAll,reconcile:ownerResult(reconcile),recover:ownerResult(recover),cancel:ownerResult(cancel),cancelProtection:ownerResult(cancelProtection),maintainProtection,pause,context};
+}

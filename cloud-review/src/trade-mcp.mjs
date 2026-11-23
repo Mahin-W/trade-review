@@ -1,0 +1,170 @@
+import * as z from 'zod/v4';
+import { supportedLiveReviewDuration } from './context-proof.mjs';
+import { ReviewError } from './errors.mjs';
+import { TRADE_INTENT_LIMITS, hashTradeProposalPayload } from './trade-intents.mjs';
+import { createResearchRunGuard } from './research-runs.mjs';
+import { registerMarketDataTool } from './market-data-mcp.mjs';
+import {createPortfolioReview} from './portfolio-review.mjs';
+
+const OWNER = 'owner';
+const symbol = z.string().regex(/^[A-Z][A-Z0-9.-]{0,14}$/);
+const key = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/);
+const time = z.string().max(40).refine(value => Number.isFinite(Date.parse(value)));
+const decimal = z.string().max(40).regex(/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/).refine(value => Number.isFinite(Number(value)) && Math.abs(Number(value)) <= 1e12);
+const number = z.number().finite().min(0).max(1e12);
+const payloadSchema = z.strictObject({
+  order: z.strictObject({ symbol, side: z.enum(['buy', 'sell']),
+    qty: z.string().regex(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,9})?$/),
+    limitPrice: z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/), timeInForce: z.literal('day') }),
+  protection:z.strictObject({type:z.literal('stop'),stopPrice:z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/),timeInForce:z.literal('gtc'),extendedHours:z.literal(false)}).optional(),
+  rationale: z.string().min(1).max(TRADE_INTENT_LIMITS.rationaleCharacters),
+  risk: z.string().min(1).max(TRADE_INTENT_LIMITS.riskCharacters),
+  sources: z.array(z.strictObject({ title: z.string().min(1).max(TRADE_INTENT_LIMITS.sourceTitleCharacters),
+    url: z.string().min(1).max(TRADE_INTENT_LIMITS.sourceUrlCharacters), publishedAt: z.string().max(40).optional() }))
+    .min(1).max(TRADE_INTENT_LIMITS.sources)
+});
+const runFields={runKey:z.string().min(1).max(80),runToken:z.string().uuid()};
+const blocker=z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/);
+const assetInfo={symbol,sector:z.string().min(1).max(64),kind:z.enum(['equity','unleveraged_etf'])};
+// Output objects deliberately strip unknown fields at every level. A future
+// service addition cannot accidentally publish an account ID, token or secret.
+const contextSchema = z.object({
+  contextReceipt:z.object({version:z.literal(1),contextReceiptId:z.string().uuid(),contextHash:z.string().regex(/^[a-f0-9]{64}$/),issuedAt:time,createBefore:time,validUntil:time,symbols:z.array(symbol).max(5),quotesAsOf:z.array(z.object({symbol,timestamp:time})).max(5),sourceVerification:z.literal('unverified')}),
+  canExecute: z.literal(false), asOf: time, cash: decimal, equity: decimal,
+  trading: z.object({ configured: z.boolean(), enabled: z.boolean(), mode: z.literal('live'),
+    policyVersion: z.string().min(1).max(100), requiresCashOnlyActivation: z.boolean(), checkedAt: time,protectionReady:z.boolean().optional(),unresolvedProtection:z.number().int().nonnegative().optional(),paused:z.boolean().optional(),monitoringReady:z.boolean().optional(),executionDiscrepancy:z.boolean().optional(),blockReasons:z.array(z.string().max(256)).max(16).optional(),transition:z.object({id:z.literal('transition-20261118-noon-v1'),active:z.literal(true),activatedAt:time,expiresAt:time,inventoryHash:z.string().regex(/^[a-f0-9]{64}$/)}).optional() }),
+  positions: z.array(z.object({ symbol, qty: decimal, qtyAvailable: decimal, marketValue: decimal })).max(1000),
+  limits: z.object(Object.fromEntries(['grossPercent', 'namePercent', 'sectorPercent', 'dailyTurnoverPercent', 'slicePercent',
+    'minIntervalMinutes', 'openDelayMinutes', 'closeBufferMinutes'].map(name => [name, z.number().finite().min(0).max(name==='dailyTurnoverPercent'?120:100)]))),
+  drafting:z.object({indicative:z.literal(true),pendingDraftsReserveFunds:z.literal(false),checkedAt:time,cashBuffer:decimal,cashAvailableAfterBuffer:decimal,
+    turnover:z.object({referenceEquity:decimal,spent:decimal,protectiveExcluded:decimal,released:decimal,remaining:decimal,sliceMaximum:decimal,nextSubmissionAt:time.nullable()}),
+    blockers:z.array(blocker).max(16),activeOrder:z.boolean(),assetPolicy:z.array(z.object(assetInfo)).max(256),
+    symbols:z.array(z.object({...assetInfo,buyMaximumNotional:decimal,sellAvailableQty:decimal,blockers:z.array(blocker).max(16),sellBlockers:z.array(blocker).max(16).optional()})).max(5)}).optional(),
+  protection:z.object({automaticNewPositionProtection:z.boolean(),unresolvedProtection:z.number().int().nonnegative().optional(),pendingProtectionShares:decimal.optional(),guaranteedFill:z.literal(false),positions:z.array(z.object({symbol,heldQty:decimal,protectedQty:decimal.nullable(),unprotectedQty:decimal.nullable(),coverage:z.enum(['none','partial','full','unknown']),orderTypes:z.array(z.enum(['stop','stop_limit','trailing_stop'])).max(3),guaranteedFill:z.literal(false)})).max(1000)}).optional(),
+  allowedSymbols: z.array(symbol).max(256),
+  clock: z.object({ isOpen: z.boolean(), timestamp: time, nextOpen: time, nextClose: time }),
+  quotes: z.array(z.object({ symbol, bid: number.positive(), ask: number.positive(), timestamp: time, feed: z.literal('iex') })).max(5)
+});
+const annotations = readOnly => ({ readOnlyHint: readOnly, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+const result = (value, isError = false) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value, isError });
+const failure = error => result({ status: error instanceof ReviewError ? error.status : 503,
+  error: error instanceof ReviewError ? error.message : 'Trade drafting is unavailable. No new successful receipt was obtained.' }, true);
+function notification(value) {
+  const count = key => Number.isSafeInteger(value?.[key]) && value[key] >= 0 ? Math.min(value[key], 5) : 0;
+  return { attempted: true, accepted: count('accepted'), failed: count('failed'), removed: count('removed'),
+    unavailable: value?.unavailable === true, deliveryConfirmed: false };
+}
+function receipt(row) {
+  if (!row || !/^[a-f0-9-]{36}$/.test(row.id) || !/^[a-f0-9]{64}$/.test(row.intent_hash) ||
+      !Number.isFinite(Date.parse(row.created_at)) || !supportedLiveReviewDuration(Date.parse(row.expires_at) - Date.parse(row.created_at)) ||
+      typeof row.policy_version !== 'string' || !row.policy_version || row.policy_version.length > 100) {
+    throw new ReviewError(503, 'The stored proposal receipt could not be verified.');
+  }
+  return { id: row.id, requestKey: row.request_key, mode: 'live', kind: 'trade_proposal',
+    payloadHash: row.intent_hash, policyVersion: row.policy_version, createdAt: row.created_at,
+    expiresAt: row.expires_at, canExecute: false };
+}
+
+/**
+ * Adds proposal-only tools after explicit owner opt-in. No execution/activation
+ * methods are ever registered or called. Existing research credentials alone do
+ * not grant account context or proposal creation. The server-owned service must
+ * implement create(payload,{requestKey,requestHash}) atomically with its receipt.
+ */
+export async function registerTradeTools(server, { env, now = Date.now, tradingFactory, onCreated, onOperationalFailure, onOperationalSuccess, runGuard } = {}) {
+  const guard=runGuard??createResearchRunGuard(env.DB,{now,portfolioEnv:env});
+  const observed=async(ok,subject)=>{
+    const callback=ok?onOperationalSuccess:onOperationalFailure;
+    if(typeof callback==='function')try{await callback({component:'requests',subject,ok,...(ok?{}:{code:'REQUEST_FAILED'})},env);}catch{/* Telemetry cannot change a durable result. */}
+  };
+  const success=async(subject,value)=>{await observed(true,subject);return result(value);};
+  const failed=async(subject,error)=>{if((error instanceof ReviewError?error.status:503)>=500)await observed(false,subject);return failure(error);};
+  const enabled = async () => (await env.DB.prepare('SELECT enabled FROM claude_trade_access WHERE owner=?').bind(OWNER).first())?.enabled === 1;
+  if (!await enabled()) return false;
+  async function requireAccess() {
+    if (!await enabled()) throw new ReviewError(403, 'The owner has not enabled Claude trade drafts.');
+    if (env.ALPACA_READ_MODE !== 'live' || typeof env.ALPACA_EXPECTED_ACCOUNT_ID !== 'string' ||
+        !env.ALPACA_EXPECTED_ACCOUNT_ID || env.ALPACA_EXPECTED_ACCOUNT_ID.length > 128) {
+      throw new ReviewError(503, 'The live draft account binding is unavailable.');
+    }
+  }
+  async function service() {
+    await requireAccess();
+    if (typeof tradingFactory !== 'function') throw new ReviewError(503, 'The trade drafting service is unavailable.');
+    return tradingFactory(env, { owner: OWNER, now });
+  }
+  function stored(requestKey) {
+    return env.DB.prepare(`SELECT r.request_key,r.payload_hash AS request_hash,t.id,t.payload_hash AS intent_hash,
+      t.policy_version,t.created_at,t.expires_at FROM claude_trade_receipts r JOIN trade_intents t
+      ON t.id=r.intent_id AND t.owner=r.owner AND t.account_id=r.account_id AND t.mode=r.mode
+      WHERE r.owner=? AND r.account_id=? AND r.mode='live' AND r.request_key=?`)
+      .bind(OWNER, env.ALPACA_EXPECTED_ACCOUNT_ID, requestKey).first();
+  }
+  server.registerTool('get_trade_context', {
+    description: 'Use the active research lease after saving public research. Read owner-authorized holdings, cash, fresh IEX quotes, indicative released turnover and per-symbol limits/blockers, protection coverage and the current risk policy. Returns a server contextReceipt valid for creating a proposal for its symbols within two minutes. Empty symbols reads the portfolio without order coverage. Source URLs and narrative claims are not verified. Cannot approve or execute.',
+    inputSchema: z.strictObject({ ...runFields, symbols: z.array(symbol).max(5).refine(values => new Set(values).size === values.length) }),
+    annotations: annotations(true)
+  }, async input => {
+    const contextSubject=`trade-context:${[...input.symbols].sort().join(':')||'portfolio'}`;
+    try {
+      await requireAccess();const guarded=await guard(input,{operation:'context'});
+      const trading = await service(), raw = await trading.context(input.symbols), output = contextSchema.parse(raw);
+      if (output.quotes.length !== input.symbols.length || new Set(output.quotes.map(quote => quote.symbol)).size !== output.quotes.length ||
+          output.quotes.some(quote => !input.symbols.includes(quote.symbol))) throw new Error('Unverified quote scope');
+      // The exact context proof was already minted. Additional dated research
+      // neither adds covered order symbols nor extends that proof's deadlines.
+      if(input.symbols.length===0&&guarded?.publicResearchSaved===true)output.portfolioReview=await createPortfolioReview(env,{runKey:input.runKey,runToken:input.runToken,context:output},{now});
+      return success(contextSubject,output);
+    } catch (error) { return failed(contextSubject,error); }
+  });
+  server.registerTool('create_trade_proposal', {
+    description: 'Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.',
+    inputSchema: z.strictObject({ ...runFields, requestKey: key, contextReceiptId:z.string().uuid().optional(), payload: payloadSchema }), annotations: annotations(false)
+  }, async input => {
+    try {
+      await requireAccess();
+      // This invokes the same strict canonical validation as journal storage,
+      // including URLs, timestamps, decimal precision and forbidden extra fields.
+      const requestHash = await hashTradeProposalPayload(input.payload,input.contextReceiptId), existing = await stored(input.requestKey);
+      if (existing) {
+        if (existing.request_hash !== requestHash) throw new ReviewError(409, 'This request key already belongs to different immutable trade content.');
+        return success('trade-create',{ receipt: receipt(existing), created: false, notification: { attempted: false, deliveryConfirmed: false } });
+      }
+      if(!input.contextReceiptId)throw new ReviewError(409,'Read fresh trade context for this symbol and supply its contextReceiptId before creating a new proposal.');
+      await guard(input,{operation:'proposal'});
+      const trading = await service();
+      const saved = await trading.create(input.payload, { requestKey: input.requestKey, requestHash,contextReceiptId:input.contextReceiptId });
+      const durable = await stored(input.requestKey);
+      if (!durable || durable.request_hash !== requestHash || durable.id !== saved?.intent?.id || typeof saved.created !== 'boolean') {
+        throw new ReviewError(503, 'No verified durable trade proposal receipt was obtained.');
+      }
+      let notified = { attempted: false, deliveryConfirmed: false };
+      if (saved.created && onCreated) {
+        try { notified = notification(await onCreated(saved.intent, env)); }
+        catch { notified = { attempted: true, unavailable: true, deliveryConfirmed: false }; }
+      }
+      return success('trade-create',{ receipt: receipt(durable), created: saved.created, notification: notified });
+    } catch (error) {
+      // A blocked card previously left no trace anywhere: the MCP returns a
+      // handled failure result with HTTP 200, so neither the tail nor the
+      // database showed why. The per-run budget was still charged.
+      try{console.log(JSON.stringify({event:'trade_proposal_blocked',runKey:input?.runKey??null,
+        requestKey:input?.requestKey??null,symbol:input?.payload?.order?.symbol??null,
+        side:input?.payload?.order?.side??null,contextReceiptId:input?.contextReceiptId??null,
+        code:error?.code??null,status:error instanceof ReviewError?error.status:null,
+        message:String(error?.message??'').slice(0,300)}));}catch{}
+      return failed('trade-create',error);
+    }
+  });
+  server.registerTool('get_trade_proposal_receipt', {
+    description: 'Look up the immutable receipt for one exact requestKey after an uncertain creation response. Does not expose review decisions, order status, account identifiers or execution controls.',
+    inputSchema: z.strictObject({ requestKey: key }), annotations: annotations(true)
+  }, async input => {
+    try {
+      await requireAccess(); const row = await stored(input.requestKey);
+      return success('trade-receipt',{ found: row !== null, receipt: row ? receipt(row) : null });
+    } catch (error) { return failed('trade-receipt',error); }
+  });
+  await registerMarketDataTool(server,{env,now,requireAccess,onOperationalFailure,onOperationalSuccess,runGuard:guard});
+  return true;
+}

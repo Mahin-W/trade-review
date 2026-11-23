@@ -1,0 +1,2250 @@
+import {QUOTE_MAX_AGE_MS,FUTURE_SKEW_MS,supportedCreateWindow,supportedLiveReviewDuration,HISTORY_RANGES,INTRADAY_RANGES,PORTFOLIO_FRAMES,HOLDING_FRAMES,BASELINE_MINUTE_TOLERANCE_MS,BASELINE_DAILY_LOOKBACK_MS} from './review-contract.js';
+const $ = (id) => document.getElementById(id);
+const uuid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
+const requestedResearchId = new URL(location.href).searchParams.get('research');
+const requestedTradeId = new URL(location.href).searchParams.get('trade');
+const requestedHealthId = new URL(location.href).searchParams.get('health');
+let setupToken = (() => {
+  const setupFragment = new URLSearchParams(location.hash.slice(1));
+  if (!setupFragment.has('setup')) return '';
+  const value = setupFragment.get('setup') || '';
+  // Keep the owner bootstrap credential out of the address bar and history.
+  history.replaceState(null, '', location.pathname + location.search);
+  return value.length <= 512 ? value : '';
+})();
+const state = { ready: false, busy: false, loading: false, authBusy: false, auth: null, session: null, reports: [], researchError: '', researchUpdatedAt: null, broker: null, brokerError: '', intents: [], trading: null, tradeError: '', health: null, healthError: false, offline: false, registration: null, subscription: null, preparingPush: false, pushError: '', pushStage: 'Not started' };
+const deskTabs=['holdings','proposals','settings','research'];
+state.activeTab=requestedHealthId?'settings':requestedResearchId?'research':'holdings';
+state.userSelectedTab=false;
+state.expandedHolding=null;state.holdingDetails={};state.holdingViews={};
+state.holdingSort='symbol';state.holdingDirection='asc';state.holdingSearch='';
+state.holdingRange='1D';state.holdingHistoryCache={};
+state.expandedChartType='line';
+let expandedChartMount=null,expandedChartGeneration=0;
+state.portfolioHistoryCache={};state.portfolioHistoryEpoch=0;
+// Which index proxies are overlaid. SPY only by default so the chart stays legible.
+state.benchmarksOn={SPY:true,QQQ:false,DIA:false,IWM:false};
+// Which single index the period comparison metric is measured against.
+state.compareIndex='SPY';
+let connectivityGeneration=0;
+function selectTab(tab,fromUser=false) {
+  if(!deskTabs.includes(tab))return;
+  if(tab!=='holdings')disposeExpandedChart();
+  state.activeTab=tab;if(fromUser)state.userSelectedTab=true;
+  for(const name of deskTabs){
+    $('panel-'+name).hidden=name!==tab;
+    $('tab-'+name).setAttribute('aria-selected',String(name===tab));
+    $('tab-'+name).tabIndex=name===tab?0:-1;
+  }
+  if(fromUser&&tab==='holdings'){void loadHoldingHistory();void loadPortfolioHistory();void syncExpandedChart();}
+}
+for(const [index,name] of deskTabs.entries()){
+  $('tab-'+name).addEventListener('click',()=>selectTab(name,true));
+  $('tab-'+name).addEventListener('keydown',event=>{
+    const next=event.key==='ArrowRight'?deskTabs[(index+1)%deskTabs.length]:event.key==='ArrowLeft'?deskTabs[(index+deskTabs.length-1)%deskTabs.length]:event.key==='Home'?deskTabs[0]:event.key==='End'?deskTabs.at(-1):null;
+    if(next){event.preventDefault();selectTab(next,true);$('tab-'+next).focus();}
+  });
+}
+state.pushCheckedAt=0;
+state.pushSyncedAt=0;
+
+function element(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function notify(text, error = false) {
+  const target = $(error ? 'error' : 'message');
+  target.textContent = text;
+  target.hidden = !text;
+}
+
+const activationStages = new Set(['PREFLIGHT', 'CONFIGURATION_WRITE', 'VERIFY', 'PERSIST', 'STATUS']);
+const activationCodes = new Set(['BROKER_REJECTED', 'INVALID_RESPONSE', 'TIMEOUT', 'TRANSPORT_ERROR', 'REDIRECT_BLOCKED', 'ACCOUNT_MISMATCH', 'DEPLOYMENT_GATE', 'ACCOUNT_INELIGIBLE', 'CASH_ONLY_NOT_CONFIRMED', 'NOT_CONFIGURED', 'CLOCK_UNAVAILABLE', 'UNAVAILABLE']);
+const errorHTTPStatus = value => Number.isInteger(value) && value >= 400 && value <= 599;
+function safeActivationDiagnostic(value) {
+  if (!value || Array.isArray(value) || !activationStages.has(value.stage) || !activationCodes.has(value.code)
+    || !(value.brokerStatus === null || errorHTTPStatus(value.brokerStatus))) return null;
+  return { stage: value.stage, code: value.code, brokerStatus: value.brokerStatus };
+}
+
+async function api(path, body) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  const activation = path === '/api/trading/activate';
+  const claudeAccess = path === '/api/trading/claude-access';
+  const safeMutation = activation || claudeAccess;
+  const mutationFailure = activation ? 'Account setting changes could not be confirmed.' : 'Claude access could not be confirmed.';
+  let mutationStatus = null, activationDiagnostic = null;
+  try {
+    const response = await fetch(path, {
+      method: body === undefined ? 'GET' : 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      headers: { Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (safeMutation && errorHTTPStatus(response.status)) mutationStatus = response.status;
+    // Purge on HTTP status before parsing; a proxy may return HTML or broken
+    // JSON for an expired session, which must not leave private records visible.
+    if (response.status === 401) clearPrivateState();
+    if (!response.headers.get('content-type')?.includes('application/json')) {
+      throw new Error('Your session could not be verified. Reload this page to sign in.');
+    }
+    const data = await response.json();
+    if (!response.ok) {
+      if (activation) activationDiagnostic = safeActivationDiagnostic(data?.activationDiagnostic);
+      const error = new Error(safeMutation ? mutationFailure
+        : typeof data.error === 'string' ? data.error : 'The request was not accepted. Refresh to check its status.');
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  } catch (error) {
+    if (safeMutation) {
+      // These routes expose only bounded HTTP status and the activation route's
+      // fixed diagnostic vocabulary, never server messages or private details.
+      const safe = new Error(mutationFailure);
+      if (mutationStatus !== null) safe.status = mutationStatus;
+      if (activationDiagnostic) safe.activationDiagnostic = activationDiagnostic;
+      throw safe;
+    }
+    if (error.name === 'AbortError') throw new Error('The request timed out. Its result is unknown; refresh to check the saved status before trying again.');
+    if (error instanceof TypeError) throw new Error('Could not reach the service. Check your connection or reload to sign in, then refresh the saved status.');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function clearPrivateState() {
+  disposeExpandedChart();
+  state.pushCheckedAt=0;
+  state.pushSyncedAt=0;
+  state.ready = false;
+  state.session = null;
+  state.reports = [];
+  state.researchError = '';
+  state.researchUpdatedAt = null;
+  state.broker = null;
+  state.brokerError = '';
+  state.expandedHolding=null;state.holdingDetails={};state.holdingViews={};state.holdingSearch='';state.holdingHistoryCache={};
+  clearPortfolioHistory();
+  state.intents = [];
+  state.trading = null;
+  state.protection = null;
+  state.orderAudits = {};
+  state.noSubmissionProofs = {};
+  state.tradeError = '';state.tradeWarning = '';
+  state.health = null;
+  state.healthError = false;
+  state.security = null;
+  state.recoveryCode = '';
+  $('security-recovery-code').value = '';
+  $('recovery-code').value = '';
+  clearTradeTicket();
+  state.auth = { enrolled: state.auth?.enrolled ?? true, authenticated: false };
+  notify('');
+  render();
+}
+
+function passkeySupported() {
+  return window.isSecureContext && 'PublicKeyCredential' in window && 'credentials' in navigator;
+}
+
+function renderAuth() {
+  const authenticated = state.auth?.authenticated === true;
+  $('private-desk').hidden = !authenticated;
+  $('auth-panel').hidden = authenticated;
+  $('sign-out').hidden = !authenticated;
+  $('auth-login').hidden = true;
+  $('auth-register').hidden = true;
+  $('passkey-support').hidden = true;
+  $('auth-recovery').hidden = authenticated || state.auth?.enrolled !== true;
+  if (authenticated) return;
+  if (state.auth === null) {
+    $('auth-title').textContent = state.loading ? 'Checking your sign-in.' : 'Sign-in is unavailable.';
+    $('auth-copy').textContent = state.loading ? 'Your proposals stay hidden until your session is verified.' : 'Check your connection, then refresh this page to try again.';
+  } else if (state.auth.enrolled) {
+    $('auth-title').textContent = 'Welcome back.';
+    $('auth-copy').textContent = 'Sign in with your passkey to open your proposals and review history.';
+    $('auth-login').hidden = false;
+  } else {
+    $('auth-title').textContent = 'Make this desk yours.';
+    $('auth-copy').textContent = 'Use your owner setup link or code to create a passkey. Only you can open this review desk.';
+    $('auth-register').hidden = false;
+    $('setup-link-ready').hidden = !setupToken;
+    $('setup-code-field').hidden = Boolean(setupToken);
+  }
+  if (state.auth && !passkeySupported()) {
+    $('passkey-support').hidden = false;
+    $('passkey-support').textContent = 'Passkeys are unavailable in this browser. Open this site over HTTPS in Safari on your iPhone or a browser that supports passkeys.';
+  }
+  updateAuthControls();
+}
+
+function updateAuthControls() {
+  const busy = state.authBusy || state.loading || state.busy;
+  $('sign-in').disabled = busy || !passkeySupported();
+  $('create-passkey').disabled = busy || !passkeySupported() || !(setupToken || $('setup-code').value.trim());
+  $('setup-code').disabled = busy;
+  $('sign-out').disabled = busy;
+  for(const id of ['security-refresh','security-add','security-recovery-create','security-logout-all']) $(id).disabled = busy || !state.ready || !state.auth?.authenticated;
+  $('recover-passkey').disabled = busy || !passkeySupported();
+  $('sign-in').textContent = state.authBusy ? 'Waiting for your passkey…' : 'Sign in with passkey';
+  $('create-passkey').textContent = state.authBusy ? 'Waiting for your device…' : 'Create my passkey';
+}
+
+function passkeyError(error) {
+  const name = error.cause?.name || error.name;
+  if (name === 'NotAllowedError' || name === 'AbortError' || error.code === 'ERROR_CEREMONY_ABORTED') {
+    return 'The passkey request was cancelled or timed out. Nothing was approved. Tap the button when you are ready to try again.';
+  }
+  if (name === 'InvalidStateError') return 'This device may already have a passkey for Trade Review. Refresh the page and try signing in.';
+  if (name === 'NotSupportedError') return 'Your browser or device could not create this passkey. Try a browser with passkey support, such as Safari or Chrome on your Mac, or Safari on your iPhone.';
+  return error.message || 'Passkey sign-in could not be confirmed. Refresh to check your session.';
+}
+
+async function authenticate(register) {
+  if (state.loading || state.busy || state.authBusy || !passkeySupported() || state.auth?.authenticated) return;
+  if (register) {
+    setupToken = setupToken || $('setup-code').value.trim();
+    $('setup-code').value = '';
+    if (!setupToken) { notify('Open your private setup link or enter your owner setup code first.', true); return; }
+  }
+  state.authBusy = true;
+  notify('');
+  notify('', true);
+  renderAuth();
+  updateControls();
+  let failure = '';
+  try {
+    const passkeys = await passkeyClient();
+    const kind = register ? 'register' : 'login';
+    const challenge = await api(`/api/auth/${kind}/options`, register ? { setupToken } : {});
+    if (typeof challenge.challengeId !== 'string' || !challenge.options || typeof challenge.options !== 'object') throw new Error('The passkey challenge was not valid. Refresh and try again.');
+    const response = register
+      ? await passkeys.startRegistration({ optionsJSON: challenge.options })
+      : await passkeys.startAuthentication({ optionsJSON: challenge.options });
+    const verified = await api(`/api/auth/${kind}/verify`, { challengeId: challenge.challengeId, response, ...(register ? { setupToken } : {}) });
+    if (verified.ok !== true) throw new Error('Passkey sign-in could not be confirmed. Refresh to check your session.');
+    if (register) setupToken = '';
+    $('setup-code').value = '';
+    notify(register ? 'Your passkey is ready. You are signed in. No proposal was approved.' : 'Signed in with your passkey.');
+  } catch (error) {
+    if (register && error.status === 403) {
+      // A rejected bootstrap credential must not trap the owner behind a
+      // hidden input or continue to be presented as a ready setup link.
+      setupToken = '';
+      $('setup-code').value = '';
+    }
+    failure = passkeyError(error);
+  } finally {
+    state.authBusy = false;
+    await load();
+    updateControls();
+    if (failure) notify(failure, true);
+  }
+}
+
+async function signOut(all = false) {
+  if (state.loading || state.busy || state.authBusy || !state.auth?.authenticated) return;
+  state.authBusy = true;
+  updateControls();
+  let failure = '';
+  try {
+    const result = await api(all ? '/api/auth/logout-all' : '/api/auth/logout', {});
+    if (result.ok !== true) throw new Error('Sign-out could not be confirmed. Refresh to check your session.');
+    clearPrivateState();
+    notify('Signed out. Your proposals are hidden.');
+  } catch (error) { failure = error.message; }
+  finally {
+    state.authBusy = false;
+    await load();
+    if (failure) notify(failure, true);
+  }
+}
+
+async function passkeyClient() {
+  try { return await import('/vendor/passkeys.js'); }
+  catch { throw new Error('Passkey support could not be loaded. Check your connection, then refresh.'); }
+}
+
+function validSecurity(value) {
+  return value && typeof value.recoveryConfigured==='boolean' && Array.isArray(value.credentials) && value.credentials.length<=5
+    && value.credentials.every(k=>k&&typeof k.id==='string'&&/^[A-Za-z0-9_-]{1,1024}$/.test(k.id)&&validTimestamp(k.createdAt)&&typeof k.primary==='boolean');
+}
+function renderSecurity() {
+  const target=$('security-passkeys');target.replaceChildren();
+  $('security-recovery-output').hidden = !state.auth?.authenticated || !state.recoveryCode;
+  $('security-recovery-code').value=state.auth?.authenticated ? state.recoveryCode || '' : '';
+  if(!state.auth?.authenticated || !state.security)return;
+  target.append(element('p','tiny-note',state.security.recoveryConfigured?'A recovery code is configured.':'No recovery code is configured.'));
+  for(const key of state.security.credentials) {
+    const row=element('div','security-key');row.append(element('p','tiny-note',`Passkey added ${readableTime(key.createdAt)}`));
+    const button=element('button','button button-quiet','Revoke this passkey and sign out all devices');
+    button.type='button';button.disabled=state.security.credentials.length<2 || state.busy || state.loading || state.authBusy;
+    button.addEventListener('click',()=>void securityAction('revoke',key.id));row.append(button);target.append(row);
+  }
+}
+async function loadSecurity() {
+  if(!state.ready || !state.auth?.authenticated || state.busy || state.loading || state.authBusy)return;
+  await perform(async()=>{
+    const result=await api('/api/auth/passkeys/list',{});
+    if(!validSecurity(result))throw new Error('Passkey list could not be verified.');
+    state.security=result;
+  });
+  renderSecurity();
+}
+async function securityAction(action,credentialId) {
+  if(!state.ready || !state.auth?.authenticated || state.busy || state.loading || state.authBusy)return;
+  state.authBusy=true;updateControls();let failure='';
+  try {
+    const client=await passkeyClient();
+    const login=await api('/api/auth/login/options',{});
+    const response=await client.startAuthentication({optionsJSON:login.options});
+    const verified=await api('/api/auth/login/verify',{challengeId:login.challengeId,response});
+    if(verified.ok!==true)throw new Error('Verify your existing passkey before changing account security.');
+    if(action==='add') {
+      const c=await api('/api/auth/passkeys/add/options',{});
+      const added=await api('/api/auth/passkeys/add/verify',{challengeId:c.challengeId,response:await client.startRegistration({optionsJSON:c.options})});
+      if(added.ok!==true)throw new Error('Backup passkey enrollment could not be confirmed.');
+    } else if(action==='recovery') {
+      const result=await api('/api/auth/recovery/create',{});
+      if(result.ok!==true || typeof result.recoveryCode!=='string' || !/^[A-Za-z0-9_-]{43}$/.test(result.recoveryCode))throw new Error('Recovery code creation could not be confirmed. Create a new code when you are ready to save it.');
+      state.recoveryCode=result.recoveryCode;
+    } else if(action==='revoke') {
+      const result=await api('/api/auth/passkeys/revoke',{credentialId});
+      if(result.ok!==true)throw new Error('Passkey revocation could not be confirmed.');
+      clearPrivateState();
+    }
+    if(state.auth?.authenticated) {
+      const result=await api('/api/auth/passkeys/list',{});
+      if(!validSecurity(result))throw new Error('Passkey list could not be verified. Refresh it before making another change.');
+      state.security=result;
+    }
+  } catch(error){failure=passkeyError(error);}
+  finally {state.authBusy=false;await load();renderSecurity();if(failure)notify(failure,true);}
+}
+async function recoverPasskey() {
+  if(state.auth?.authenticated || state.busy || state.loading || state.authBusy)return;
+  const recoveryCode=$('recovery-code').value.trim();$('recovery-code').value='';
+  if(!/^[A-Za-z0-9_-]{43}$/.test(recoveryCode)){notify('Enter your saved recovery code.',true);return;}
+  state.authBusy=true;updateControls();let failure='';
+  try {
+    const client=await passkeyClient(),c=await api('/api/auth/recovery/options',{recoveryCode});
+    const response=await client.startRegistration({optionsJSON:c.options});
+    const result=await api('/api/auth/recovery/verify',{recoveryCode,challengeId:c.challengeId,response});
+    if(result.ok!==true)throw new Error('Recovery could not be confirmed. Try signing in with the passkey you just created.');
+  }catch(error){failure=passkeyError(error);}
+  finally{state.authBusy=false;await load();if(failure)notify(failure,true);}
+}
+
+function validResearchReport(report) {
+  return report && report.mode === 'research' && uuid.test(report.id)
+    && typeof report.title === 'string' && typeof report.report === 'string'
+    && Number.isFinite(Date.parse(report.asOf)) && Number.isFinite(Date.parse(report.createdAt))
+    && Array.isArray(report.sources) && report.sources.every((source) => source
+      && typeof source.title === 'string' && typeof source.url === 'string')
+    && (!Object.hasOwn(report,'sourceCoverage') || (report.sourceCoverage
+      && Number.isInteger(report.sourceCoverage.sourceCount) && report.sourceCoverage.sourceCount>=report.sources.length && report.sourceCoverage.sourceCount<=12
+      && Number.isInteger(report.sourceCoverage.unavailableSources) && report.sourceCoverage.unavailableSources>=0 && report.sourceCoverage.unavailableSources<=8
+      && report.sourceCoverage.sourceVerification==='model_reported_unverified'));
+}
+
+function researchSourceGap(report) {
+  const count=report.sourceCoverage?.unavailableSources;
+  return Number.isInteger(count)&&count>0
+    ? `${count} source retrieval${count===1?' was':'s were'} unavailable. This report has limited source coverage; review its omissions and risks.` : '';
+}
+
+function safeSourceURL(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password ? url.href : null;
+  } catch { return null; }
+}
+
+function readableTime(value) {
+  return new Date(value).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+}
+
+function validBrokerSnapshot(snapshot) {
+  if (!snapshot || snapshot.executionEnabled !== false) return false;
+  if (snapshot.configured === false) return true;
+  const amount = (value) => typeof value === 'string' && value.length <= 50
+    && /^-?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value));
+  const count = (value) => Number.isSafeInteger(value) && value >= 0;
+  return snapshot.configured === true && ['live', 'paper'].includes(snapshot.mode)
+    && typeof snapshot.checkedAt === 'string' && Number.isFinite(Date.parse(snapshot.checkedAt))
+    && typeof snapshot.account?.status === 'string' && /^[A-Z_]{1,64}$/.test(snapshot.account.status)
+    && typeof snapshot.account.currency === 'string' && /^[A-Z]{3}$/.test(snapshot.account.currency)
+    && amount(snapshot.account.cash) && amount(snapshot.account.equity)
+    && typeof snapshot.account.tradingBlocked === 'boolean' && typeof snapshot.account.accountBlocked === 'boolean'
+    && (snapshot.account.daytradeCount === null || count(snapshot.account.daytradeCount))
+    && count(snapshot.positionsCount) && count(snapshot.openOrdersCount) && typeof snapshot.marketOpen === 'boolean'
+    && validDisplaySession(snapshot.displaySession)
+    && (snapshot.positions === undefined || (Array.isArray(snapshot.positions) && snapshot.positions.length <= 1000 && snapshot.positions.every(validHolding) && new Set(snapshot.positions.map(p=>p.symbol)).size===snapshot.positions.length));
+}
+
+const displayAmount=value=>typeof value==='string'&&value.length<=64&&/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)&&Number.isFinite(Number(value))&&Math.abs(Number(value))<=1e12;
+const nullableAmount=value=>value===null||displayAmount(value);
+function validDisplaySession(v){
+  if(v===undefined)return true;
+  if(!v||!['regular_session','regular_close','unavailable'].includes(v.basis)||(v.isOpen!==null&&typeof v.isOpen!=='boolean')||!(v.nextOpen===null||validTimestamp(v.nextOpen)))return false;
+  if(v.basis==='unavailable')return v.asOf===null;
+  return validTimestamp(v.asOf)&&Date.parse(v.asOf)<=Date.now()+2000&&v.isOpen===(v.basis==='regular_session');
+}
+const regularCloseLabel=v=>v?.basis==='regular_close'?`Regular-session close ${readableTime(v.asOf)}`:v?.basis==='unavailable'?'Closing valuations unavailable':null;
+const usd=value=>displayAmount(value)?new Intl.NumberFormat(undefined,{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:4}).format(Number(value)):'Unavailable';
+const aggregateAmount=value=>typeof value==='string'&&value.length<=80&&/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)&&Number.isFinite(Number(value))&&Math.abs(Number(value))<=1e15;
+const totalCurrency=new Intl.NumberFormat(undefined,{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:2});
+function usdTotal(value){
+  if(!aggregateAmount(value))return 'Unavailable';
+  const negative=value.startsWith('-'),[whole,fraction='']=(negative?value.slice(1):value).split('.'),digits=fraction.padEnd(3,'0');
+  const cents=BigInt(whole)*100n+BigInt(digits.slice(0,2))+(digits[2]>='5'?1n:0n),integer=cents/100n,decimal=(cents%100n).toString().padStart(2,'0');
+  return totalCurrency.formatToParts(negative&&cents>0n?(integer===0n?-0:-integer):integer).map(p=>p.type==='fraction'?decimal:p.value).join('');
+}
+const percent=value=>typeof value==='number'&&Number.isFinite(value)?`${value>0?'+':''}${value.toFixed(2)}%`:'Unavailable';
+function validHolding(p){
+  return p&&typeof p.symbol==='string'&&/^[A-Z][A-Z0-9.-]{0,14}$/.test(p.symbol)&&displayAmount(p.qty)
+    &&(p.qtyAvailable===null||(displayAmount(p.qtyAvailable)&&Number(p.qtyAvailable)>=0&&Number(p.qtyAvailable)<=Math.max(0,Number(p.qty))))
+    &&['avgEntryPrice','currentPrice','marketValue','costBasis','unrealizedPl'].every(key=>nullableAmount(p[key]))
+    &&(p.unrealizedPlPercent===null||(typeof p.unrealizedPlPercent==='number'&&Number.isFinite(p.unrealizedPlPercent)))
+    &&(p.previousClosePrice===undefined||nullableAmount(p.previousClosePrice))&&(p.dayUnrealizedPl===undefined||nullableAmount(p.dayUnrealizedPl))
+    &&['dayPriceChangePercent','dayUnrealizedPlPercent'].every(key=>p[key]===undefined||p[key]===null||typeof p[key]==='number'&&Number.isFinite(p[key]))
+    &&p.acquiredAt===null&&['alpaca_position','alpaca_regular_close_iex','regular_close_unavailable'].includes(p.markSource)&&validTimestamp(p.markObservedAt)&&(p.markTimestamp===null||validTimestamp(p.markTimestamp))&&p.markIsExecutable===false
+    &&(p.markSource!=='alpaca_position'||p.markTimestamp===null)
+    &&(p.markSource!=='regular_close_unavailable'||p.markTimestamp===null&&p.currentPrice===null&&p.marketValue===null&&p.unrealizedPl===null)
+    &&typeof p.canPrepareSell==='boolean'&&Array.isArray(p.sellBlockers)&&p.sellBlockers.length<=20&&p.sellBlockers.every(code=>typeof code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(code));
+}
+function holdingsCurrent(){
+  const age=Date.now()-Date.parse(state.broker?.checkedAt);
+  return Boolean(state.ready&&state.auth?.authenticated&&!state.offline&&!state.brokerError&&state.broker?.configured&&Array.isArray(state.broker.positions)&&age>=-2000&&age<=180000);
+}
+const holdingSortKeys=new Set(['symbol','marketValue','costBasis','unrealizedPl','unrealizedPlPercent','dayUnrealizedPl','dayUnrealizedPlPercent','dayPriceChangePercent','periodChangePercent','qty']);
+function compareAmounts(a,b){
+  const split=value=>{const negative=value.startsWith('-'),[whole,fraction='']=(negative?value.slice(1):value).split('.');return {negative,whole,fraction};};
+  const left=split(a),right=split(b),scale=Math.max(left.fraction.length,right.fraction.length),factor=10n**BigInt(scale);
+  const integer=x=>(x.negative?-1n:1n)*(BigInt(x.whole)*factor+BigInt(x.fraction.padEnd(scale,'0')||'0'));
+  const x=integer(left),y=integer(right);return x<y?-1:x>y?1:0;
+}
+function visibleHoldings(rows){
+  const key=holdingSortKeys.has(state.holdingSort)?state.holdingSort:'symbol',direction=state.holdingDirection==='desc'?-1:1,search=state.holdingSearch.trim().toUpperCase();
+  return rows.filter(p=>p.symbol.includes(search)).sort((a,b)=>{
+    const x=key==='periodChangePercent'?holdingHistoryRow(a.symbol)?.priceChangePercent:a[key],y=key==='periodChangePercent'?holdingHistoryRow(b.symbol)?.priceChangePercent:b[key];if(x==null&&y!=null)return 1;if(y==null&&x!=null)return -1;
+    const order=x==null?0:key==='symbol'?x.localeCompare(y):typeof x==='string'&&typeof y==='string'?compareAmounts(x,y):x<y?-1:x>y?1:0;
+    return order*direction||a.symbol.localeCompare(b.symbol);
+  });
+}
+function validPortfolioTotals(v){
+  return v?.scope==='open_positions'&&Number.isSafeInteger(v.positionCount)&&v.positionCount>=0&&v.positionCount<=1000
+    &&['marketValue','costBasis','unrealizedPl','dayUnrealizedPl'].every(k=>(v[k]===null||aggregateAmount(v[k]))&&['complete','partial'].includes(v.coverage?.[k])&&(v.coverage[k]!=='partial'||v[k]===null))
+    &&['unrealizedPlPercent','dayUnrealizedPlPercent'].every(k=>v[k]===null||typeof v[k]==='number'&&Number.isFinite(v[k]))&&boundedText(v.note,2000);
+}
+function validAccountSummary(v){
+  const nullable=value=>value===null||aggregateAmount(value),finite=value=>value===null||typeof value==='number'&&Number.isFinite(value);
+  return v?.currency==='USD'&&v.availableCashBasis==='cash_capped_by_non_marginable_buying_power'
+    &&nullable(v.availableCash)&&(v.availableCash===null||Number(v.availableCash)>=0)
+    &&nullable(v.initialCapital)&&(v.initialCapital===null||Number(v.initialCapital)>0)
+    &&v.initialCapitalSource===(v.initialCapital===null?null:'owner_configured')
+    &&nullable(v.equityChange)&&finite(v.equityChangePercent)
+    &&(v.initialCapital!==null||v.equityChange===null&&v.equityChangePercent===null)
+    &&(v.equityChange===null)===(v.equityChangePercent===null)
+    &&v.performanceBasis==='account_equity_vs_initial_capital'&&v.cashFlowAdjusted===false;
+}
+function renderHoldingTotals(){
+  const target=$('holdings-summary');target.replaceChildren();if(!state.auth?.authenticated)return;
+  const totals=validPortfolioTotals(state.broker?.portfolioTotals)?state.broker.portfolioTotals:null;
+  const account=validAccountSummary(state.broker?.accountSummary)?state.broker.accountSummary:null;
+  const values=element('dl','holdings-summary-metrics');
+  detail(values,'Available cash',usdTotal(account?.availableCash));detail(values,'Invested',usdTotal(totals?.marketValue));detail(values,'Unrealized P&L',usdTotal(totals?.unrealizedPl));detail(values,'Total change (%)',percent(account?.equityChangePercent));target.append(values);
+  const baseline=account?.initialCapital?`Since your ${usdTotal(account.initialCapital)} start`:'Starting balance unavailable';
+  const explanation=element('details','holding-total-note');explanation.append(element('summary','',`${baseline}${totals?` · ${totals.positionCount} holdings`:''}${holdingsCurrent()?'':' · Values may be stale'}`),
+    element('p','tiny-note',`Account equity: ${usdTotal(state.broker?.account&&Object.hasOwn(state.broker.account,'displayEquity')?state.broker.account.displayEquity:state.broker?.account?.equity)}. Change since start: ${usdTotal(account?.equityChange)}. Total change compares account equity with your starting balance; deposits and withdrawals are not adjusted out.`),
+    element('p','tiny-note','Available cash is the nonnegative cash balance capped at Alpaca’s non-margin buying power. Order reservations, safety buffers and current trading checks can further limit an order. Invested is the current market value of all holdings; unrealized P&L covers only those unsold holdings.'));
+  target.append(explanation);
+  const closeLabel=regularCloseLabel(state.broker?.displaySession);if(closeLabel)target.append(element('p','tiny-note',`${closeLabel}. Cash, quantities and order availability remain current.`));
+}
+for(const id of ['holdings-sort','holdings-direction'])$(id).addEventListener('change',()=>{state.holdingSort=$('holdings-sort').value;state.holdingDirection=$('holdings-direction').value;renderHoldings();});
+$('holdings-search').addEventListener('input',()=>{state.holdingSearch=$('holdings-search').value.slice(0,15);renderHoldings();});
+const holdingRanges=HISTORY_RANGES,holdingFrames=HOLDING_FRAMES;
+const holdingHistoryTTL=60000;
+const holdingHistoryReasons=new Set([null,'ACCESS_DENIED','RATE_LIMITED','PROVIDER_UNAVAILABLE','REDIRECT_BLOCKED','TIMEOUT','TRANSPORT_ERROR','INVALID_RESPONSE','PAGINATION_LIMIT','POINT_LIMIT','NO_BARS','INSUFFICIENT_POINTS','CALENDAR_UNAVAILABLE','NO_COMPLETED_SESSION']);
+const changeClass=value=>typeof value==='number'&&Number.isFinite(value)?value>0?'is-positive':value<0?'is-negative':'':'';
+function heldSymbols(){return Array.isArray(state.broker?.positions)?state.broker.positions.map(p=>p.symbol).sort():[];}
+function holdingHistoryKey(range=state.holdingRange){return range+'|'+heldSymbols().join(',');}
+function holdingHistoryEntry(){return state.holdingHistoryCache[holdingHistoryKey()];}
+function holdingHistoryRow(symbol){return holdingHistoryEntry()?.data?.symbols.find(row=>row.symbol===symbol)??null;}
+// ETF proxies for the major indexes. Alpaca serves no raw index values, so the
+// UI labels these as proxies rather than claiming to plot the index itself.
+const benchmarkCatalogue=Object.freeze([{symbol:'SPY',label:'S&P 500',color:'#8ab4f8'},{symbol:'QQQ',label:'Nasdaq 100',color:'#c58af9'},
+  {symbol:'DIA',label:'Dow 30',color:'#f8c76a'},{symbol:'IWM',label:'Russell 2000',color:'#7fd1b9'}]);
+const benchmarkSymbols=benchmarkCatalogue.map(b=>b.symbol);
+function validHoldingHistory(value,range,symbols){
+  if(!value||value.schemaVersion!==1||value.range!==range||value.canExecute!==false||!validTimestamp(value.checkedAt)||Date.parse(value.checkedAt)>Date.now()+2000
+    ||value.provider?.name!=='Alpaca'||value.provider.feed!=='iex'||value.provider.currency!=='USD'||value.provider.adjustment!=='split,spin-off'
+    ||!['available','partial','unavailable','empty'].includes(value.status)||!Array.isArray(value.symbols)||value.symbols.length>50)return false;
+  const w=value.window,nullableStamp=x=>x===null||validTimestamp(x),finite=x=>typeof x==='number'&&Number.isFinite(x);
+  if(!w||!nullableStamp(w.start)||!nullableStamp(w.end)||(w.start===null)!==(w.end===null)||(w.start!==null&&Date.parse(w.start)>Date.parse(w.end))
+    ||w.timeframe!==holdingFrames[range]||w.regularSessionOnly!==INTRADAY_RANGES.includes(range)||!(w.sessionDate===null||dateText(w.sessionDate))
+    ||w.baseline!=='first_observed_bar_close'||w.timestampMeaning!=='bar_start'||w.incompleteBars!=='excluded')return false;
+  const validRow=(row,allowed,seen)=>{
+    if(!row||!allowed.includes(row.symbol)||seen.has(row.symbol)||!['available','partial','unavailable'].includes(row.status)||!holdingHistoryReasons.has(row.reason)
+      ||!Array.isArray(row.points)||row.points.length>250||!nullableStamp(row.firstObservedAt)||!nullableStamp(row.asOf)
+      ||!(row.priceChange===null||finite(row.priceChange))||!(row.priceChangePercent===null||finite(row.priceChangePercent))
+      ||typeof row.paginationComplete!=='boolean'||typeof row.truncated!=='boolean')return false;
+    seen.add(row.symbol);let previous=-Infinity;
+    for(const point of row.points){const at=Date.parse(point?.timestamp);
+      if(!validTimestamp(point?.timestamp)||!finite(point.price)||point.price<=0||point.price>1e12||at<=previous||w.start===null||at<Date.parse(w.start)||at>=Date.parse(w.end)||at>Date.parse(value.checkedAt)+2000)return false;
+      const bar=point.ohlc;
+      if(bar!==undefined&&bar!==null&&(![bar.open,bar.high,bar.low,bar.close].every(v=>finite(v)&&v>0&&v<=1e12)||bar.close!==point.price||bar.low>Math.min(bar.open,bar.close)||bar.high<Math.max(bar.open,bar.close)||bar.low>bar.high||!(bar.volume===null||finite(bar.volume)&&bar.volume>=0&&bar.volume<=1e15)))return false;
+      previous=at;
+    }
+    if(row.points.length?(row.firstObservedAt!==row.points[0].timestamp||row.asOf!==row.points.at(-1).timestamp):(row.firstObservedAt!==null||row.asOf!==null))return false;
+    if(row.status==='available'&&(row.points.length<2||!row.paginationComplete||row.truncated))return false;
+    if(row.status==='unavailable'&&(row.priceChange!==null||row.priceChangePercent!==null))return false;
+    return true;
+  };
+  const seen=new Set();
+  for(const row of value.symbols)if(!validRow(row,symbols,seen))return false;
+  // Benchmarks are optional for older payloads, but when present they must be
+  // exactly the known proxies and pass the same observation checks.
+  if(value.benchmarks!==undefined){
+    if(!Array.isArray(value.benchmarks)||value.benchmarks.length>benchmarkSymbols.length)return false;
+    const benchSeen=new Set();
+    for(const row of value.benchmarks){
+      if(!validRow(row,benchmarkSymbols,benchSeen)||row.proxy!==true||!boundedText(row.name,40))return false;
+    }
+  }
+  return true;
+}
+function makeHoldingChart(row,large=false){
+  if(!row||row.status==='unavailable'||row.points.length<2)return element('span','holding-chart-unavailable','—');
+  const width=large?640:140,height=large?220:48,pad=large?10:3,points=row.points;
+  const low=Math.min(...points.map(p=>p.price)),high=Math.max(...points.map(p=>p.price)),span=high-low;
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox',`0 0 ${width} ${height}`);
+  svg.setAttribute('class',`${large?'holding-chart-large':'holding-sparkline'} ${changeClass(row.priceChangePercent)}`);svg.setAttribute('role','img');
+  svg.setAttribute('aria-label',`${row.symbol} ${state.holdingRange} observed stock-price history${row.status==='partial'?' · Partial coverage':''}`);
+  // Same rule as the account chart: even index spacing and one line per
+  // session, so overnight gaps are breaks rather than long straight segments.
+  const last=points.length-1,xAt=index=>pad+(last?index/last:0.5)*(width-pad*2);
+  const yAt=price=>span?height-pad-(price-low)/span*(height-pad*2):height/2;
+  for(const segment of sessionSegments(points,intradayFrame(holdingHistoryEntry()?.data?.window?.timeframe))){
+    if(segment.length<2)continue;
+    const line=document.createElementNS('http://www.w3.org/2000/svg','polyline');
+    line.setAttribute('points',segment.map(s=>`${xAt(s.index).toFixed(2)},${yAt(s.point.price).toFixed(2)}`).join(' '));
+    line.setAttribute('fill','none');line.setAttribute('stroke','currentColor');line.setAttribute('stroke-width',large?'2':'1.8');line.setAttribute('vector-effect','non-scaling-stroke');svg.append(line);
+  }
+  return svg;
+}
+function chooseHoldingRange(range){if(!holdingRanges.includes(range))return;state.holdingRange=range;renderHoldings();void loadHoldingHistory();void loadPortfolioHistory();}
+for(const range of holdingRanges)$('history-range-'+range).addEventListener('click',()=>chooseHoldingRange(range));
+function renderHoldingHistoryStatus(){
+  const entry=holdingHistoryEntry(),data=entry?.data;
+  for(const range of holdingRanges){$('history-range-'+range).setAttribute('aria-pressed',String(range===state.holdingRange));$('history-range-'+range).disabled=Boolean(state.offline||!state.ready);}
+  $('holding-history-status').textContent=!state.auth?.authenticated?'':state.offline?'Offline · Saved price history may be stale.':entry?.loading?'Loading price history…':entry?.error?'Price history unavailable. Saved charts may be stale; other holding values remain separate.':data?`${state.holdingRange} stock-price movement · IEX · Split-adjusted bar closes${data.status==='partial'?' · Partial coverage':data.status==='unavailable'?' · Unavailable':data.status==='empty'?' · No holdings':''} · Checked ${readableTime(data.checkedAt)}${Date.now()-entry.requestedAt>holdingHistoryTTL?' · May be stale':''}`:'Price history not yet checked.';
+}
+async function loadHoldingHistory(){
+  if(state.activeTab!=='holdings'||document.visibilityState!=='visible'||!holdingsCurrent())return;
+  const range=state.holdingRange,symbols=heldSymbols(),symbolKey=symbols.join(','),key=holdingHistoryKey(range),old=state.holdingHistoryCache[key];
+  // Bound private memory to this account's current held set and seven ranges.
+  for(const cached of Object.keys(state.holdingHistoryCache))if(cached.slice(cached.indexOf('|')+1)!==symbolKey)delete state.holdingHistoryCache[cached];
+  if(!symbols.length||old?.loading||old&&Date.now()-old.requestedAt<holdingHistoryTTL)return;
+  const generation=connectivityGeneration,entry={loading:true,requestedAt:Date.now(),data:old?.data??null,error:false};state.holdingHistoryCache[key]=entry;renderHoldingHistoryStatus();
+  try{
+    const data=await api('/api/holdings/history?range='+range);
+    if(generation!==connectivityGeneration||state.holdingHistoryCache[key]!==entry||!state.auth?.authenticated||state.offline||heldSymbols().join(',')!==symbolKey)return;
+    if(!validHoldingHistory(data,range,symbols))throw new Error('Unverified history');
+    entry.data=data;
+  }catch{
+    if(generation===connectivityGeneration&&state.holdingHistoryCache[key]===entry&&state.auth?.authenticated&&!state.offline)entry.error=true;
+  }finally{
+    entry.loading=false;
+    if(state.holdingHistoryCache[key]===entry&&(generation!==connectivityGeneration||heldSymbols().join(',')!==symbolKey))delete state.holdingHistoryCache[key];
+    if(state.auth?.authenticated&&generation===connectivityGeneration&&key===holdingHistoryKey())renderHoldings();
+  }
+}
+function disposeExpandedChart(){
+  expandedChartGeneration++;
+  const mounted=expandedChartMount;expandedChartMount=null;
+  if(mounted?.controller)mounted.controller.dispose();
+}
+async function syncExpandedChart(){
+  const symbol=state.expandedHolding,view=state.holdingViews[symbol],row=holdingHistoryRow(symbol),host=view?.chartHost;
+  if(!state.auth?.authenticated||state.activeTab!=='holdings'||document.visibilityState!=='visible'||state.offline||!host?.isConnected||view.body.hidden||!row||row.status==='unavailable'||row.points.length<2){disposeExpandedChart();return;}
+  // Changing the overlay selection must remount, so it is part of the identity.
+  const overlays=activeBenchmarks().map(b=>({symbol:b.symbol,label:b.label,color:b.color,points:b.row.points}));
+  const overlayKey=overlays.map(b=>b.symbol).join(',');
+  if(expandedChartMount?.host===host&&expandedChartMount.row===row&&expandedChartMount.overlayKey===overlayKey)return;
+  disposeExpandedChart();const generation=expandedChartGeneration,range=state.holdingRange,mounted={host,row,overlayKey,controller:null};expandedChartMount=mounted;
+  const isCurrent=()=>expandedChartMount===mounted&&generation===expandedChartGeneration&&state.auth?.authenticated&&state.expandedHolding===symbol&&state.activeTab==='holdings'&&document.visibilityState==='visible'&&!state.offline&&state.holdingRange===range&&host.isConnected&&!view.body.hidden;
+  try{
+    const module=await import('./expanded-chart.js');if(!isCurrent())return;
+    const controller=await module.mountExpandedChart(host,{row,range,type:state.expandedChartType,benchmarks:overlays,onTypeChange:type=>{if(isCurrent())state.expandedChartType=type;},isCurrent});
+    if(!isCurrent()){controller?.dispose();return;}mounted.controller=controller;
+  }catch{
+    if(isCurrent()){host.replaceChildren(makeHoldingChart(row,true),element('p','tiny-note','Interactive chart unavailable. The observed price line remains visible.'));}
+  }
+}
+function renderExpandedHoldingChart(body,position){
+  const section=element('section','holding-chart-section'),controls=element('div','holding-range-controls');controls.setAttribute('aria-label','Portfolio and stock history range');
+  for(const range of holdingRanges){const button=element('button','',range);button.type='button';button.setAttribute('aria-pressed',String(range===state.holdingRange));button.disabled=Boolean(state.offline||!state.ready);button.addEventListener('click',()=>chooseHoldingRange(range));controls.append(button);}
+  const row=holdingHistoryRow(position.symbol),entry=holdingHistoryEntry(),host=element('div','expanded-chart-host');host.append(makeHoldingChart(row,true));
+  if(state.holdingViews[position.symbol])state.holdingViews[position.symbol].chartHost=host;
+  section.append(controls,host);
+  section.append(element('p',`holding-period-detail ${changeClass(row?.priceChangePercent)}`,`${state.holdingRange} price ${row?.priceChangePercent==null?'—':percent(row.priceChangePercent)}${row?.status==='partial'?' · Partial coverage':''}`));
+  section.append(element('p','tiny-note',row?.asOf?`Observed ${readableTime(row.firstObservedAt)} → ${readableTime(row.asOf)} (bar start times). ${holdingFrames[state.holdingRange]} bars · Complete bars only. ${entry?.data?.window.regularSessionOnly?'Regular-session bars. ':''}IEX split/spin-off-adjusted closes; gaps may exist. Movement is first-to-last observed price, not your profit.${entry?.error||state.offline||Date.now()-(entry?.requestedAt??0)>holdingHistoryTTL?' Saved history may be stale.':''}`:'Price history is unavailable for this range. No performance value is inferred.'));
+  body.append(section);
+  if(state.expandedHolding===position.symbol)void Promise.resolve().then(syncExpandedChart);
+}
+const portfolioHistoryTTL=60000;
+const portfolioFrames=PORTFOLIO_FRAMES;
+function clearPortfolioHistory(){state.portfolioHistoryEpoch++;state.portfolioHistoryCache={};}
+function portfolioHistoryKey(range=state.holdingRange){return `${state.portfolioHistoryEpoch}|${range}`;}
+function portfolioHistoryEntry(){return state.portfolioHistoryCache[portfolioHistoryKey()];}
+function accountHistoryCurrent(){
+  const age=Date.now()-Date.parse(state.broker?.checkedAt);
+  return Boolean(state.ready&&state.auth?.authenticated&&!state.offline&&!state.brokerError&&state.broker?.configured&&age>=-2000&&age<=180000);
+}
+function validPortfolioHistory(value,range){
+  const nullableStamp=v=>v===null||validTimestamp(v),amount=v=>v===null||aggregateAmount(v),finite=v=>typeof v==='number'&&Number.isFinite(v);
+  if(!value||value.schemaVersion!==1||value.range!==range||value.canExecute!==false||!validTimestamp(value.checkedAt)||Date.parse(value.checkedAt)>Date.now()+2000
+    ||value.provider?.name!=='Alpaca'||value.provider.currency!=='USD'||!['available','partial','unavailable'].includes(value.status)
+    ||!(value.reason===null||typeof value.reason==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(value.reason))||!boundedText(value.note,2000))return false;
+  const w=value.window,o=value.observed,p=value.performance,c=value.coverage;
+  const baselineLookback=!INTRADAY_RANGES.includes(range)&&o?.baselineSource==='available_history'?BASELINE_DAILY_LOOKBACK_MS:BASELINE_MINUTE_TOLERANCE_MS;
+  if(!w||!validTimestamp(w.start)||!validTimestamp(w.end)||Date.parse(w.start)>=Date.parse(w.end)||Date.parse(w.end)>Date.parse(value.checkedAt)+2000
+    ||w.timeZone!=='America/New_York'||!boundedText(w.label,100)||!o||!nullableStamp(o.start)||!nullableStamp(o.end)
+    ||o.timeframe!==portfolioFrames[range]||!['minute_history','session_open','available_history',null].includes(o.baselineSource)||!['account_snapshot','regular_close'].includes(o.endSource)||!validDisplaySession(value.displaySession)
+    ||(o.endSource==='regular_close'&&(value.displaySession?.basis!=='regular_close'||value.displaySession.asOf!==w.end||o.end!==w.end))
+    ||(o.start===null)!==(o.baselineSource===null)||(o.start!==null&&(o.end===null||Date.parse(o.start)>Date.parse(o.end)||Date.parse(o.start)<Date.parse(w.start)-baselineLookback))
+    ||(o.end!==null&&Date.parse(o.end)>Date.parse(value.checkedAt)+2000)||!p
+    ||!['startEquity','endEquity','equityChange','netExternalFlow','pnl'].every(k=>amount(p[k]))
+    ||['startEquity','endEquity'].some(k=>p[k]!==null&&Number(p[k])<0)
+    ||!(p.returnPercent===null||finite(p.returnPercent))||p.method!=='equity_change_less_verified_external_flows'
+    ||!['simple_no_external_flows','unavailable'].includes(p.returnMethod)||typeof p.flowsVerified!=='boolean'
+    ||!Number.isInteger(p.externalFlowCount)||p.externalFlowCount<0||p.externalFlowCount>400
+    ||(p.returnPercent===null)!==(p.returnMethod==='unavailable')
+    ||(!p.flowsVerified&&(p.pnl!==null||p.returnPercent!==null))
+    ||(p.returnPercent!==null&&(!p.flowsVerified||p.externalFlowCount!==0||p.netExternalFlow===null||Number(p.netExternalFlow)!==0||p.startEquity===null||Number(p.startEquity)<=0||p.pnl===null))
+    ||!c||!['complete','partial','unavailable'].includes(c.history)||!['complete','partial','unavailable'].includes(c.transfers)||!['minute','session_open','partial','missing'].includes(c.baseline)
+    ||!Array.isArray(value.points)||value.points.length>300)return false;
+  let previous=-Infinity;
+  for(const [index,point] of value.points.entries()){
+    const at=Date.parse(point?.timestamp);
+    if(!validTimestamp(point?.timestamp)||!finite(point.equity)||point.equity<0||point.equity>1e15||!['history','account_snapshot'].includes(point.source)
+      ||at<=previous||at>Date.parse(value.checkedAt)+2000||at<Date.parse(w.start)-baselineLookback||(o.start!==null&&at<Date.parse(o.start))
+      ||(point.source==='account_snapshot'&&(index!==value.points.length-1||o.endSource==='regular_close'))||at>Date.parse(w.end)+2000)return false;
+    previous=at;
+  }
+  if(value.points.length&&o.end!==null&&value.points.at(-1).timestamp!==o.end)return false;
+  if(o.start===null&&(p.startEquity!==null||p.pnl!==null||p.returnPercent!==null))return false;
+  return true;
+}
+// Charts compress closed time away: points only exist inside regular sessions,
+// so spacing them evenly by index removes overnight, weekend and holiday dead
+// space entirely. Sessions are split on the New York calendar date and drawn as
+// separate polylines, so no line is ever painted across a market closure.
+const sessionDateFormatter=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'});
+function sessionDateOf(timestamp){return sessionDateFormatter.format(new Date(timestamp));}
+function sessionSegments(points,intraday){
+  if(!intraday)return [points.map((point,index)=>({point,index}))];
+  const segments=[];let date=null;
+  for(let index=0;index<points.length;index++){
+    const day=sessionDateOf(points[index].timestamp);
+    if(day!==date){segments.push([]);date=day;}
+    segments.at(-1).push({point:points[index],index});
+  }
+  return segments.filter(segment=>segment.length);
+}
+// Derived from the contract: a frame is intraday when some intraday range
+// resolves to it, so adding a range cannot leave this list behind.
+const intradayFrames=new Set(INTRADAY_RANGES.flatMap(range=>[PORTFOLIO_FRAMES[range],HOLDING_FRAMES[range]]));
+function intradayFrame(timeframe){return intradayFrames.has(timeframe);}
+function portfolioDate(value){return new Date(value).toLocaleString(undefined,{month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit',timeZone:'America/New_York',timeZoneName:'short'});}
+// Period return minus the chosen index proxy's return over its own observed
+// window, in percentage points. Returns null whenever either side is unverified
+// rather than implying a comparison the data cannot support.
+function benchmarkComparison(data){
+ const choice=benchmarkCatalogue.find(b=>b.symbol===state.compareIndex)??benchmarkCatalogue[0];
+ const row=holdingHistoryEntry()?.data?.benchmarks?.find(r=>r.symbol===choice.symbol)??null;
+ const mine=data?.performance?.returnPercent;
+ const theirs=row&&row.status!=='unavailable'?row.priceChangePercent:null;
+ const usable=typeof mine==='number'&&Number.isFinite(mine)&&typeof theirs==='number'&&Number.isFinite(theirs);
+ return {choice,row,theirs,excess:usable?mine-theirs:null,
+  reason:typeof mine!=='number'||!Number.isFinite(mine)?'RETURN_UNAVAILABLE':theirs===null?'BENCHMARK_UNAVAILABLE':null};
+}
+function compareIndexRow(onChange){
+ const row=element('div','compare-index-controls');row.setAttribute('role','group');row.setAttribute('aria-label','Compare period return against');
+ row.append(element('span','compare-index-caption','Compare to'));
+ for(const b of benchmarkCatalogue){
+  const on=state.compareIndex===b.symbol;
+  const button=element('button',`compare-index-option benchmark-${b.symbol}${on?' compare-index-on':''}`,b.symbol);button.type='button';
+  button.setAttribute('aria-pressed',String(on));button.setAttribute('title',b.label);
+  button.addEventListener('click',()=>{if(state.compareIndex===b.symbol)return;state.compareIndex=b.symbol;onChange();});
+  row.append(button);
+ }
+ return row;
+}
+// Percentage-point gap between an observed price move and the chosen index
+// proxy over the same window. Null whenever either side is missing.
+function pointsText(excess){return excess===null?'—':`${excess>=0?'+':'\u2212'}${Math.abs(excess).toFixed(2)} pts`;}
+function chosenBenchmark(){
+ const choice=benchmarkCatalogue.find(b=>b.symbol===state.compareIndex)??benchmarkCatalogue[0];
+ const row=holdingHistoryEntry()?.data?.benchmarks?.find(r=>r.symbol===choice.symbol)??null;
+ const value=row&&row.status!=='unavailable'?row.priceChangePercent:null;
+ return {choice,percent:typeof value==='number'&&Number.isFinite(value)?value:null};
+}
+function holdingVsIndex(row){
+ const {choice,percent:theirs}=chosenBenchmark(),mine=row?.priceChangePercent;
+ const usable=typeof mine==='number'&&Number.isFinite(mine)&&theirs!==null;
+ return {choice,theirs,excess:usable?mine-theirs:null};
+}
+function portfolioMetric(list,label,text,amount){
+  const cell=element('div');cell.append(element('dt','',label),element('dd',changeClass(amount),text));list.append(cell);
+}
+// Enabled benchmark rows that actually carry enough observations to draw.
+function activeBenchmarks(){
+  const rows=holdingHistoryEntry()?.data?.benchmarks;
+  if(!Array.isArray(rows))return [];
+  return benchmarkCatalogue.filter(b=>state.benchmarksOn[b.symbol])
+    .map(b=>({...b,row:rows.find(r=>r.symbol===b.symbol)}))
+    .filter(b=>b.row&&b.row.status!=='unavailable'&&b.row.points.length>=2);
+}
+// Percent change from a series' own first observation in the window.
+const percentSeries=(values,base)=>values.map(v=>(v/base-1)*100);
+// Benchmark bars and account observations use different frames, so overlays are
+// positioned by timestamp against the account's own compressed index axis.
+function timeToIndex(times,at){
+  if(at<=times[0])return 0;
+  if(at>=times[times.length-1])return times.length-1;
+  let low=0,high=times.length-1;
+  while(high-low>1){const mid=(low+high)>>1;if(times[mid]<=at)low=mid;else high=mid;}
+  const span=times[high]-times[low];
+  return span>0?low+(at-times[low])/span:low;
+}
+function benchmarkToggleRow(onChange){
+  const row=element('div','benchmark-toggles');row.setAttribute('role','group');row.setAttribute('aria-label','Index proxy overlays');
+  for(const b of benchmarkCatalogue){
+    const on=Boolean(state.benchmarksOn[b.symbol]);
+    const button=element('button',`benchmark-toggle benchmark-${b.symbol}${on?' benchmark-toggle-on':''}`,b.label);button.type='button';
+    button.setAttribute('aria-pressed',String(on));
+    button.addEventListener('click',()=>{state.benchmarksOn={...state.benchmarksOn,[b.symbol]:!state.benchmarksOn[b.symbol]};onChange();});
+    row.append(button);
+  }
+  return row;
+}
+function makePortfolioChart(data,entry){
+  const container=element('div','portfolio-chart-area'),points=data.points;
+  if(points.length<2){container.append(element('p','tiny-note',points.length?'Only one account observation is available. A performance line cannot be drawn.':'No account history is available for this period.'));return container;}
+  const width=800,height=230,pad=16;
+  // With an overlay on, every series is rebased to percent change from its own
+  // first observation; that is the only basis on which they are comparable.
+  // External cash flows make an equity percentage meaningless as a return, and
+  // the server already refuses to publish one. Never plot the raw percent as a
+  // comparison in that case: stay in dollars and say why.
+  const selected=activeBenchmarks(),returnUsable=typeof data.performance?.returnPercent==='number'&&Number.isFinite(data.performance.returnPercent);
+  const overlays=returnUsable?selected:[],comparing=overlays.length>0;
+  const times=points.map(p=>Date.parse(p.timestamp));
+  const equityPercent=percentSeries(points.map(p=>p.equity),points[0].equity);
+  const overlaySeries=overlays.map(b=>{
+    const inWindow=b.row.points.filter(point=>{const at=Date.parse(point.timestamp);return at>=times[0]&&at<=times[times.length-1];});
+    const used=inWindow.length>=2?inWindow:b.row.points;
+    return {...b,values:percentSeries(used.map(point=>point.price),used[0].price),at:used.map(point=>Date.parse(point.timestamp))};
+  });
+  const plotted=comparing?equityPercent:points.map(p=>p.equity);
+  const all=comparing?[...plotted,...overlaySeries.flatMap(b=>b.values)]:plotted;
+  const low=Math.min(...all),high=Math.max(...all),span=high-low;
+  // Even index spacing: closed hours occupy no width at all.
+  const last=points.length-1,xAt=index=>pad+(last?index/last:0.5)*(width-pad*2);
+  const yValue=value=>span?height-pad-(value-low)/span*(height-pad*2):height/2;
+  const y=point=>yValue(comparing?equityPercent[points.indexOf(point)]:point.equity);
+  const yAtIndex=index=>yValue(plotted[index]);
+  const intraday=intradayFrame(data.observed?.timeframe),segments=sessionSegments(points,intraday);
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox',`0 0 ${width} ${height}`);svg.setAttribute('preserveAspectRatio','none');svg.setAttribute('class',`portfolio-chart ${changeClass(data.performance.equityChange===null?null:Number(data.performance.equityChange))}`);svg.setAttribute('role','img');svg.setAttribute('aria-label',`${data.range} observed account equity history`);
+  const base=document.createElementNS('http://www.w3.org/2000/svg','line');for(const[k,v]of Object.entries({x1:pad,x2:width-pad,y1:y(points[0]),y2:y(points[0]),class:'portfolio-baseline'}))base.setAttribute(k,v);svg.append(base);
+  // One polyline per session, so a closure is a visible break rather than a
+  // straight line drawn through hours the market was shut.
+  for(const segment of segments){
+    if(segment.length===1){
+      const dot=document.createElementNS('http://www.w3.org/2000/svg','circle');
+      dot.setAttribute('cx',xAt(segment[0].index).toFixed(2));dot.setAttribute('cy',yAtIndex(segment[0].index).toFixed(2));dot.setAttribute('r','1.5');dot.setAttribute('fill','currentColor');svg.append(dot);continue;
+    }
+    const line=document.createElementNS('http://www.w3.org/2000/svg','polyline');
+    line.setAttribute('points',segment.map(s=>`${xAt(s.index).toFixed(2)},${yAtIndex(s.index).toFixed(2)}`).join(' '));
+    line.setAttribute('fill','none');line.setAttribute('stroke','currentColor');line.setAttribute('stroke-width','2');line.setAttribute('vector-effect','non-scaling-stroke');svg.append(line);
+  }
+  // Thin overlays sit behind the account line's weight, mapped onto the same
+  // compressed axis by timestamp and broken at the same session boundaries.
+  for(const b of overlaySeries){
+    let run=[];
+    const flush=()=>{
+      if(run.length>1){
+        const line=document.createElementNS('http://www.w3.org/2000/svg','polyline');
+        line.setAttribute('points',run.join(' '));line.setAttribute('fill','none');line.setAttribute('stroke',b.color);
+        line.setAttribute('stroke-width','1');line.setAttribute('vector-effect','non-scaling-stroke');line.setAttribute('class','portfolio-benchmark-line');svg.append(line);
+      }
+      run=[];
+    };
+    let day=null;
+    for(let i=0;i<b.values.length;i++){
+      const date=intraday?sessionDateOf(b.at[i]):null;
+      if(intraday&&date!==day){flush();day=date;}
+      run.push(`${xAt(timeToIndex(times,b.at[i])).toFixed(2)},${yValue(b.values[i]).toFixed(2)}`);
+    }
+    flush();
+  }
+  for(let i=1;i<segments.length;i++){
+    const divider=document.createElementNS('http://www.w3.org/2000/svg','line'),at=(xAt(segments[i-1].at(-1).index)+xAt(segments[i][0].index))/2;
+    for(const[k,v]of Object.entries({x1:at.toFixed(2),x2:at.toFixed(2),y1:pad,y2:height-pad,class:'portfolio-session-break'}))divider.setAttribute(k,v);
+    svg.append(divider);
+  }
+  const cursor=document.createElementNS('http://www.w3.org/2000/svg','line');cursor.setAttribute('class','portfolio-cursor');cursor.setAttribute('y1',pad);cursor.setAttribute('y2',height-pad);svg.append(cursor);
+  const dot=document.createElementNS('http://www.w3.org/2000/svg','circle');dot.setAttribute('r','4');dot.setAttribute('class','portfolio-point');svg.append(dot);
+  const readout=element('p','portfolio-point-readout'),slider=element('input','portfolio-point-slider');slider.type='range';slider.min='0';slider.max=String(points.length-1);slider.step='1';slider.setAttribute('aria-label','Inspect account history');
+  const update=index=>{
+    if(!state.auth?.authenticated||portfolioHistoryEntry()!==entry)return;
+    const i=Math.max(0,Math.min(points.length-1,Number.isInteger(index)?index:points.length-1)),point=points[i];entry.inspectedIndex=i;slider.value=String(i);
+    const label=`${portfolioDate(point.timestamp)} · ${usdTotal(String(point.equity))}${comparing?` · ${percent(equityPercent[i])}`:''}${point.source==='account_snapshot'?' · Current account observation':''}`;
+    readout.textContent=label;slider.setAttribute('aria-valuetext',label);cursor.setAttribute('x1',xAt(i));cursor.setAttribute('x2',xAt(i));dot.setAttribute('cx',xAt(i));dot.setAttribute('cy',yAtIndex(i));
+  };
+  const inspect=event=>{
+    if(!Number.isFinite(event.clientX)||!svg.getBoundingClientRect)return;
+    const rect=svg.getBoundingClientRect();if(!(rect.width>0))return;
+    const fraction=Math.max(0,Math.min(1,((event.clientX-rect.left)/rect.width*width-pad)/(width-pad*2)));
+    update(Math.round(fraction*last));
+  };
+  svg.addEventListener('pointermove',inspect);svg.addEventListener('pointerdown',inspect);slider.addEventListener('input',()=>update(Number(slider.value)));
+  const axis=element('div','portfolio-chart-axis');axis.append(element('span','',portfolioDate(points[0].timestamp)),element('span','',portfolioDate(points.at(-1).timestamp)));
+  const caption=element('p','portfolio-chart-caption',comparing?'Percent change from the start of this period · Account vs index proxies':'Account value · USD');
+  container.append(caption,readout,svg,axis,slider,benchmarkToggleRow(renderHoldings));
+  if(comparing){
+    const legend=element('div','benchmark-legend');
+    legend.append(element('span','benchmark-key benchmark-key-account','Account'));
+    for(const b of overlaySeries)legend.append(element('span',`benchmark-key benchmark-${b.symbol}`,`${b.label} (${b.symbol})`));
+    container.append(legend,element('p','tiny-note','Index overlays are the tradeable ETF proxies SPY, QQQ, DIA and IWM, not the indexes themselves; they track closely but not exactly. Account percent is the verified period return.'));
+  }
+  if(!returnUsable&&benchmarkCatalogue.some(b=>state.benchmarksOn[b.symbol])){
+    container.append(element('p','tiny-note','Index comparison is unavailable for this period because a verified percentage return is not available; external cash flows or incomplete transfer coverage would distort it.'));
+  }else{
+    const missing=benchmarkCatalogue.filter(b=>state.benchmarksOn[b.symbol]&&!overlaySeries.some(o=>o.symbol===b.symbol));
+    if(missing.length)container.append(element('p','tiny-note',`No comparable observations for ${missing.map(b=>b.symbol).join(', ')} in this period.`));
+  }
+  container.append(element('p','portfolio-chart-help','Touch or move over the chart, or use the slider to inspect an observation.'));
+  update(entry.inspectedIndex??points.length-1);return container;
+}
+function renderPortfolioPerformance(){
+  const target=$('portfolio-performance');target.replaceChildren();if(!state.auth?.authenticated)return;
+  const entry=portfolioHistoryEntry(),data=entry?.data;
+  const title=element('div','portfolio-heading');title.append(element('h2','','Portfolio performance'),element('span','portfolio-period-label',data?.window.label??state.holdingRange));target.append(title);
+  const stats=element('dl','portfolio-period-metrics'),p=data?.performance;
+  portfolioMetric(stats,'Period P&L',usdTotal(p?.pnl),p?.pnl==null?null:Number(p.pnl));portfolioMetric(stats,'Period return',percent(p?.returnPercent),p?.returnPercent);
+  const comparison=data?benchmarkComparison(data):null;
+  if(comparison){
+    portfolioMetric(stats,`vs ${comparison.choice.label}`,comparison.excess===null?'Unavailable':pointsText(comparison.excess),comparison.excess);
+  }
+  target.append(stats);
+  if(data){
+    target.append(compareIndexRow(renderHoldings));
+    const note=comparison.excess!==null
+      ?`Your period return ${percent(p?.returnPercent)} against ${comparison.choice.symbol} ${percent(comparison.theirs)} over its own observed window. ${comparison.choice.symbol} is a tradeable ETF proxy for the ${comparison.choice.label}, not the index itself.`
+      :comparison.reason==='RETURN_UNAVAILABLE'
+        ?'A comparison needs a verified percentage return, which is unavailable for this period.'
+        :`No comparable ${comparison.choice.symbol} observations for this period.`;
+    target.append(element('p','tiny-note compare-index-note',note));
+  }
+  const status=element('p','tiny-note portfolio-performance-status');status.setAttribute('role','status');
+  const stale=Boolean(state.offline||!accountHistoryCurrent()||entry?.error||entry&&Date.now()-entry.requestedAt>portfolioHistoryTTL||data&&Date.now()-Date.parse(data.checkedAt)>180000);
+  status.textContent=state.offline?'Offline · Saved account performance may be stale.':entry?.loading?`Refreshing account performance…${data?` Saved observations as of ${portfolioDate(data.checkedAt)}.`:''}`:entry?.error?'Account performance is unavailable. Saved observations may be stale.':!data?'Account performance is unavailable until history is checked.':`${data.status==='partial'?'Limited coverage · ':data.status==='unavailable'?'Performance unavailable · ':''}As of ${portfolioDate(data.checkedAt)}${stale?' · Saved values may be stale':''}`;target.append(status);
+  if(!data)return;
+  const closeLabel=regularCloseLabel(data.displaySession);if(closeLabel)target.append(element('p','tiny-note',`${closeLabel}. This view resumes at the next regular session.`));
+  target.append(makePortfolioChart(data,entry));
+  target.append(element('p','portfolio-period-window',`Requested: ${portfolioDate(data.window.start)} → ${portfolioDate(data.window.end)}`));
+  if(data.observed.start)target.append(element('p','portfolio-observed-window',`Observed: ${portfolioDate(data.observed.start)} → ${portfolioDate(data.observed.end)}${data.coverage.baseline==='partial'?' · Actual history coverage':''}`));
+  const details=element('details','portfolio-method');details.append(element('summary','','Dates and calculation'));
+  details.append(element('p','tiny-note',data.observed.start?`The calculation covers the observed dates${data.coverage.baseline==='partial'?', which differ from the requested period':''}.`:'A verified starting observation is unavailable.'));
+  const observations=element('dl','portfolio-observations');detail(observations,'Starting equity',usdTotal(p.startEquity));detail(observations,'Latest equity',usdTotal(p.endEquity));detail(observations,'Equity change',usdTotal(p.equityChange));detail(observations,'Net external funding',usdTotal(p.netExternalFlow));details.append(observations);
+  details.append(element('p','tiny-note','Period P&L uses the whole account, including cash and positions since sold: end equity minus start equity minus verified external funding. The percentage uses starting equity only when there were no external cash flows. This is separate from current-holding unrealized P&L, the lifetime starting-balance comparison and stock-price charts.'),element('p','tiny-note',data.note));
+  if(p.returnPercent===null&&p.externalFlowCount>0)details.append(element('p','tiny-note','A percentage return is unavailable because external funding occurred in this period.'));
+  target.append(details);
+}
+async function loadPortfolioHistory(){
+  if(state.activeTab!=='holdings'||document.visibilityState!=='visible'||!accountHistoryCurrent())return;
+  const range=state.holdingRange,key=portfolioHistoryKey(range),old=state.portfolioHistoryCache[key];
+  if(old?.loading||old&&Date.now()-old.requestedAt<portfolioHistoryTTL)return;
+  const generation=connectivityGeneration,epoch=state.portfolioHistoryEpoch,entry={loading:true,requestedAt:Date.now(),data:old?.data??null,error:false,inspectedIndex:old?.inspectedIndex};state.portfolioHistoryCache[key]=entry;renderPortfolioPerformance();
+  try{
+    const data=await api('/api/portfolio/history?range='+range);
+    if(generation!==connectivityGeneration||epoch!==state.portfolioHistoryEpoch||state.portfolioHistoryCache[key]!==entry||!state.auth?.authenticated||state.offline||!accountHistoryCurrent())return;
+    if(!validPortfolioHistory(data,range))throw new Error('Unverified account history');entry.data=data;
+  }catch{
+    if(generation===connectivityGeneration&&epoch===state.portfolioHistoryEpoch&&state.portfolioHistoryCache[key]===entry&&state.auth?.authenticated&&!state.offline)entry.error=true;
+  }finally{
+    entry.loading=false;
+    if(state.portfolioHistoryCache[key]===entry&&(generation!==connectivityGeneration||epoch!==state.portfolioHistoryEpoch))delete state.portfolioHistoryCache[key];
+    if(state.auth?.authenticated&&generation===connectivityGeneration&&key===portfolioHistoryKey())renderPortfolioPerformance();
+  }
+}
+
+const holdingDetailsTTL=60000;
+const holdingNewsReasons=new Set([null,'NO_NEWS','ACCESS_DENIED','RATE_LIMITED','PROVIDER_UNAVAILABLE','REDIRECT_BLOCKED','TIMEOUT','TRANSPORT_ERROR','INVALID_RESPONSE']);
+const dateText=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(Date.parse(value));
+const nullableTime=value=>value===null||validTimestamp(value);
+function validHoldingDetails(value,symbol){
+  if(!value||value.schemaVersion!==1||value.symbol!==symbol||value.canExecute!==false||!validTimestamp(value.checkedAt)||Date.parse(value.checkedAt)>Date.now()+2000)return false;
+  const d=value.dividends,n=value.news,e=value.evaluations;
+  if(!d||!['available','partial','unavailable'].includes(d.status)||d.currency!=='USD'||!validTimestamp(d.windowStart)||!validTimestamp(d.windowEnd)||Date.parse(d.windowStart)>Date.parse(d.windowEnd)||d.windowBasis!=='activity_created_at'||typeof d.coverageComplete!=='boolean'||!Number.isInteger(d.pagesRead)||d.pagesRead<0||d.pagesRead>10||!nullableAmount(d.totalNetAmount)||![null,'DIVIDENDS_UNAVAILABLE','DIVIDENDS_INCOMPLETE'].includes(d.reason)||!boundedText(d.note,2000)||!Array.isArray(d.records)||d.records.length>200||!d.records.every(r=>r&&(dateText(r.date)||validTimestamp(r.date))&&displayAmount(r.netAmount)&&nullableAmount(r.qty)&&nullableAmount(r.perShareAmount)))return false;
+  if(!n||n.requested!==true||!['available','unavailable'].includes(n.status)||!holdingNewsReasons.has(n.reason)||!validTimestamp(n.retrievedAt)||!validTimestamp(n.queryThrough)||n.possibleDelayMinutes!==15||!boundedText(n.coverage,1000)||typeof n.moreAvailable!=='boolean'||!Array.isArray(n.articles)||n.articles.length>10||!n.articles.every(r=>r&&boundedText(r.headline,1000)&&boundedText(r.source,200)&&safeSourceURL(r.url)&&validTimestamp(r.publishedAt)&&validTimestamp(r.updatedAt)&&validTimestamp(r.retrievedAt)&&Array.isArray(r.symbols)&&r.symbols.length<=50&&r.symbols.includes(symbol)&&r.symbols.every(s=>typeof s==='string'&&/^[A-Z][A-Z0-9.-]{0,14}$/.test(s))))return false;
+  if(!e||!['available','unavailable'].includes(e.status)||![null,'EVALUATIONS_UNAVAILABLE'].includes(e.reason)||!boundedText(e.note,2000)||!Array.isArray(e.proposals)||e.proposals.length>5||!e.proposals.every(r=>r&&uuid.test(r.id)&&validTimestamp(r.createdAt)&&tradeStates.has(r.state)&&['buy','sell'].includes(r.side)&&tradeQuantity(r.qty)&&tradePrice(r.limitPrice)&&boundedText(r.rationale,4000)&&boundedText(r.risk,2000)))return false;
+  if(e.snapshot!==null){const x=e.snapshot,p=x?.position;
+    if(!x||!uuid.test(x.id)||!validTimestamp(x.asOf)||!validTimestamp(x.validUntil)||Date.parse(x.validUntil)<=Date.parse(x.asOf)||!boundedText(x.source?.title,160)||!safeSourceURL(x.source?.url)||p?.symbol!==symbol||typeof p.usableForExitReview!=='boolean')return false;
+    for(const key of ['1d','5d','20d'])if(!(p.returns?.[key]?.valuePercent===null||typeof p.returns?.[key]?.valuePercent==='number'&&Number.isFinite(p.returns[key].valuePercent))||!(p.relativeToSPY?.[key]?.excessPercentagePoints===null||typeof p.relativeToSPY?.[key]?.excessPercentagePoints==='number'&&Number.isFinite(p.relativeToSPY[key].excessPercentagePoints)))return false;
+  }
+  return true;
+}
+function showHoldingProposal(id){
+  const intent=state.intents.find(row=>row.id===id);
+  if(!intent){selectTab('proposals',true);notify('That saved proposal is outside the current list. Refresh to check the latest available proposals.');return;}
+  const active=!['FILLED','DECLINED','CANCELED','EXPIRED','REJECTED'].includes(tradeStatus(intent));
+  selectTab(active?'proposals':'holdings',true);
+  const card=document.getElementById('trade-'+id);if(card){if(card.tagName==='DETAILS')card.open=true;card.focus();card.scrollIntoView?.({block:'nearest'});}
+}
+function renderHoldingDetailBody(body,position){
+  body.replaceChildren();renderExpandedHoldingChart(body,position);const totals=element('dl','holding-metrics');
+  detail(totals,'Purchase cost',usdTotal(position.costBasis));detail(totals,'Current worth',usdTotal(position.marketValue));detail(totals,'Shares',position.qty);detail(totals,'Unrealized P&L',usdTotal(position.unrealizedPl));detail(totals,'Percent change',percent(position.unrealizedPlPercent));detail(totals,'Today P&L (%)',percent(position.dayUnrealizedPlPercent));detail(totals,'Today P&L',usdTotal(position.dayUnrealizedPl??null));
+  const gap=holdingVsIndex(holdingHistoryRow(position.symbol));
+  detail(totals,`${state.holdingRange} vs ${gap.choice.symbol}`,pointsText(gap.excess));
+  detail(totals,'Time held','Unknown');body.append(totals);
+  body.append(element('p','tiny-note',gap.excess===null
+    ?`No comparable ${gap.choice.symbol} observations for this period.`
+    :`${state.holdingRange} price move against ${gap.choice.symbol} ${percent(gap.theirs)} over the same window. ${gap.choice.symbol} is a tradeable ETF proxy for the ${gap.choice.label}; both figures are price-only and exclude dividends.`));const prices=element('dl','holding-detail-prices');
+  detail(prices,'Average purchase price per share',usd(position.avgEntryPrice));detail(prices,'Current price per share',usd(position.currentPrice));detail(prices,'Previous close per share',usd(position.previousClosePrice??null));detail(prices,'Today price change',percent(position.dayPriceChangePercent));body.append(prices);
+  body.append(element('p','tiny-note',`Purchase cost is Alpaca’s cost basis for the remaining shares, not all-time gross purchases. Unrealized P&L covers the unsold holding and is not realized profit. Acquisition time is unavailable. ${position.markSource==='alpaca_regular_close_iex'?`Regular-session close ${position.markTimestamp?readableTime(position.markTimestamp):'unavailable'} · IEX mark for current shares. `:''}Position mark retrieved ${readableTime(position.markObservedAt)}; not an executable quote.`));
+  const entry=state.holdingDetails[position.symbol],data=entry?.data;
+  if(state.offline)body.append(element('p','tiny-note','Offline · Additional details cannot refresh and saved information may be stale.'));
+  if(entry?.loading)body.append(element('p','tiny-note','Loading dividends, news and recent evaluations…'));
+  if(entry?.error)body.append(element('p','message message-error',entry.error));
+  if(data){
+    body.append(element('p','tiny-note',`Details checked ${readableTime(data.checkedAt)}${Date.now()-Date.parse(data.checkedAt)>holdingDetailsTTL||state.offline?' · May be stale':''}.`));
+    const d=data.dividends;body.append(element('h4','','Cash dividends'));
+    if(d.status==='unavailable')body.append(element('p','tiny-note','Dividend activity is unavailable. No zero-income conclusion can be drawn.'));
+    else{
+      body.append(element('p','detail-value',`${d.status==='partial'?'Partial net cash dividends':'Net cash dividends'}: ${usdTotal(d.totalNetAmount)}`));
+      body.append(element('p','tiny-note',`Activity-created window ${d.windowStart.slice(0,10)} through ${d.windowEnd.slice(0,10)}. ${d.coverageComplete?'Returned window complete.':'Coverage incomplete; this amount may omit activity.'}`));
+      if(d.records.length){const records=element('details','holding-records');records.append(element('summary','',`${d.records.length} returned cash-dividend records`));for(const r of d.records)records.append(element('p','tiny-note',`${r.date.slice(0,10)} · ${usdTotal(r.netAmount)}${r.perShareAmount!==null?` · ${usd(r.perShareAmount)} per share`:''}`));body.append(records);}
+    }
+    body.append(element('p','tiny-note',d.note));
+    const n=data.news;body.append(element('h4','','Related news'),element('p','tiny-note','Provider news may be delayed 15 minutes or longer; coverage is not exhaustive. Headlines are not a verified investment thesis.'));
+    if(n.status==='unavailable')body.append(element('p','tiny-note','Related news is unavailable.'));
+    else if(!n.articles.length)body.append(element('p','tiny-note','No headlines were returned for this request. This does not establish that no news exists.'));
+    else for(const article of n.articles){const row=element('div','holding-news');const link=element('a','',article.headline);link.href=safeSourceURL(article.url);link.target='_blank';link.rel='noopener noreferrer';row.append(link,element('p','tiny-note',`${article.source} · Published ${readableTime(article.publishedAt)} · Retrieved ${readableTime(article.retrievedAt)}`));body.append(row);}
+    if(n.moreAvailable)body.append(element('p','tiny-note','More provider headlines exist beyond this bounded result.'));
+    const e=data.evaluations;body.append(element('h4','','Recent evaluations'));
+    if(e.status==='unavailable')body.append(element('p','tiny-note','Saved evaluation observations are unavailable.'));
+    else if(e.snapshot){const x=e.snapshot;body.append(element('p','tiny-note',`Recorded portfolio observations ${readableTime(x.asOf)}. ${Date.parse(x.validUntil)<=Date.now()?'This research snapshot has expired.':'This is dated research, not an executable quote.'}`));
+      const metrics=element('dl','holding-detail-prices');for(const key of ['1d','5d','20d']){detail(metrics,`${key} completed-session return`,percent(x.position.returns[key].valuePercent));const relative=x.position.relativeToSPY[key].excessPercentagePoints;detail(metrics,`${key} versus SPY`,relative===null?'Unavailable':`${relative>0?'+':''}${relative.toFixed(2)} percentage points`);}body.append(metrics);
+    }else body.append(element('p','tiny-note','No recorded portfolio observations were found for this holding.'));
+    body.append(element('p','tiny-note',e.note));
+    for(const proposal of e.proposals){const section=element('div','holding-evaluation');section.append(element('p','',`${proposal.side==='buy'?'Buy':'Sell'} ${proposal.qty} shares · Limit ${usd(proposal.limitPrice)} · ${proposal.state.replaceAll('_',' ')}`),element('p','tiny-note',`Saved ${readableTime(proposal.createdAt)}`),reviewText('Saved rationale',proposal.rationale));const more=element('details','holding-records');more.append(element('summary','','Saved risk'),element('p','tiny-note',proposal.risk));section.append(more);const open=element('button','button button-quiet','Open saved proposal');open.type='button';open.addEventListener('click',()=>showHoldingProposal(proposal.id));section.append(open);body.append(section);}
+  }else if(!entry?.loading&&!entry?.error&&!state.offline)body.append(element('p','tiny-note','Expand this holding to load additional details.'));
+  const refresh=element('button','button button-quiet',entry?.loading?'Loading details…':'Refresh details');refresh.type='button';refresh.dataset.refreshHolding=position.symbol;
+  refresh.disabled=Boolean(entry?.loading||state.offline||!state.ready||!state.auth?.authenticated);refresh.addEventListener('click',()=>void loadHoldingDetails(position.symbol,true));body.append(refresh);
+}
+async function loadHoldingDetails(symbol,force=false){
+  const view=state.holdingViews[symbol],old=state.holdingDetails[symbol];
+  if(!view||state.expandedHolding!==symbol||!state.auth?.authenticated||!state.ready||state.offline||old?.loading||(!force&&old&&Date.now()-old.requestedAt<holdingDetailsTTL))return;
+  const generation=connectivityGeneration,entry={loading:true,data:old?.data??null,error:'',requestedAt:Date.now()};state.holdingDetails[symbol]=entry;renderHoldingDetailBody(view.body,view.position);
+  try{
+    const data=await api(`/api/holdings/${encodeURIComponent(symbol)}/details`);
+    if(generation!==connectivityGeneration||state.holdingDetails[symbol]!==entry||!state.auth?.authenticated||state.offline||state.expandedHolding!==symbol||!state.broker?.positions?.some(p=>p.symbol===symbol))return;
+    if(!validHoldingDetails(data,symbol))throw new Error('unverified');entry.data=data;entry.error='';
+  }catch{
+    if(state.holdingDetails[symbol]===entry&&state.auth?.authenticated&&generation===connectivityGeneration&&!state.offline)entry.error='Additional holding details could not be verified. The position values above remain separate. Try Refresh details.';
+  }finally{
+    entry.loading=false;
+    if(state.holdingDetails[symbol]===entry&&(state.expandedHolding!==symbol||generation!==connectivityGeneration))delete state.holdingDetails[symbol];
+    if(state.holdingDetails[symbol]===entry&&state.auth?.authenticated){const current=state.holdingViews[symbol];if(current)renderHoldingDetailBody(current.body,current.position);}
+  }
+}
+function toggleHolding(symbol){
+  disposeExpandedChart();
+  const open=state.expandedHolding!==symbol;state.expandedHolding=open?symbol:null;
+  for(const [name,view]of Object.entries(state.holdingViews)){view.body.hidden=state.expandedHolding!==name;view.button.setAttribute('aria-expanded',String(!view.body.hidden));}
+  if(open){void loadHoldingDetails(symbol);void syncExpandedChart();}
+}
+function renderHoldings(){
+  disposeExpandedChart();
+  const list=$('holdings-list');list.replaceChildren();state.holdingViews={};renderHoldingTotals();renderHoldingHistoryStatus();renderPortfolioPerformance();
+  $('holdings-search').value=state.holdingSearch;$('holdings-sort').value=state.holdingSort;$('holdings-direction').value=state.holdingDirection;
+  const current=holdingsCurrent(),rows=state.broker?.positions;
+  $('holdings-sync').textContent=state.offline?'Offline · Values may be stale':!current?'Holdings unavailable or stale':`${regularCloseLabel(state.broker.displaySession)??'Regular-session values'} · Checked ${readableTime(state.broker.checkedAt)}`;
+  if(!state.auth?.authenticated)return;
+  if(!Array.isArray(rows)){list.append(element('p','trade-empty','Current holdings are unavailable. Refresh to try again.'));return;}
+  const symbols=new Set(rows.map(row=>row.symbol));for(const name of Object.keys(state.holdingDetails))if(!symbols.has(name))delete state.holdingDetails[name];
+  if(!symbols.has(state.expandedHolding))state.expandedHolding=null;
+  if(!rows.length){list.append(element('p','trade-empty','No current holdings.'));return;}
+  const shown=visibleHoldings(rows);
+  if(state.holdingSearch)$('holdings-sync').textContent+=` · ${shown.length} of ${rows.length} shown`;
+  if(!shown.length)list.append(element('p','trade-empty','No holdings match this symbol search.'));
+  for(const position of shown){
+    const card=element('article','holding-card'),heading=element('h3','holding-heading'),toggle=element('button','holding-toggle');
+    toggle.type='button';toggle.dataset.holdingSymbol=position.symbol;toggle.setAttribute('aria-expanded',String(state.expandedHolding===position.symbol));toggle.setAttribute('aria-controls','holding-details-'+position.symbol);
+    const identity=element('span','holding-identity');identity.append(element('span','holding-symbol',position.symbol),element('span','holding-shares',`${position.qty} shares`));
+    const row=holdingHistoryRow(position.symbol),spark=element('span','holding-spark');spark.append(makeHoldingChart(row));
+    const value=element('span','holding-row-value'),gap=holdingVsIndex(row);
+    value.append(element('span','holding-value-label','Current worth'),element('span','holding-worth',usdTotal(position.marketValue)),
+      element('span',`holding-period-badge ${changeClass(row?.priceChangePercent)}`,`${state.holdingRange} price ${row?.priceChangePercent==null?'—':percent(row.priceChangePercent)}${row?.status==='partial'?' · Partial':''}`),
+      element('span',`holding-index-badge ${changeClass(gap.excess)}`,`vs ${gap.choice.symbol} ${pointsText(gap.excess)}`),
+      element('span',`holding-open-pl ${changeClass(position.unrealizedPlPercent===null?null:Number(position.unrealizedPlPercent))}`,`Open P&L ${percent(position.unrealizedPlPercent)} · ${usdTotal(position.unrealizedPl)}`));
+    toggle.append(identity,spark,value);toggle.addEventListener('click',()=>toggleHolding(position.symbol));heading.append(toggle);card.append(heading);
+    const body=element('div','holding-detail-body');body.id='holding-details-'+position.symbol;body.hidden=state.expandedHolding!==position.symbol;
+    state.holdingViews[position.symbol]={body,button:toggle,position};renderHoldingDetailBody(body,position);card.append(body);
+    const footer=element('div','holding-footer');footer.append(element('p','tiny-note',`Available to sell: ${position.qtyAvailable===null?'Unavailable':position.qtyAvailable+' shares'}${current?'':' · Values may be stale'}`));
+    const sell=element('button','button button-secondary','Sell');sell.type='button';sell.dataset.sellSymbol=position.symbol;sell.disabled=!current||!position.canPrepareSell||!tradeAvailable()||state.busy||state.loading||state.authBusy;
+    sell.addEventListener('click',()=>void prepareHoldingSell(position.symbol));footer.append(sell);card.append(footer);
+    if(position.sellBlockers.length)card.append(element('p','tiny-note','Some shares may be reserved or this holding is not eligible for a new sell review. Current order checks still apply.'));
+    list.append(card);
+  }
+}
+async function prepareHoldingSell(symbol){
+  if(!holdingsCurrent()||!tradeAvailable()||state.busy||state.loading||state.authBusy)return;
+  if(tradeFields.some(field=>$('trade-'+field).value.trim())){selectTab('proposals',true);$('trade-ticket').open=true;notify('Your unsaved ticket is still here. Clear it before preparing a different order.',true);return;}
+  const generation=connectivityGeneration;
+  state.busy=true;notify('');notify('',true);updateControls();
+  try {
+    let snapshot;try{snapshot=await api('/api/broker');}catch{throw new Error('Holdings could not be refreshed. No sell ticket was prepared.');}
+    if(generation!==connectivityGeneration||!state.auth?.authenticated||state.offline)throw new Error('Connection or sign-in changed. Refresh before preparing a sell.');
+    if(!validBrokerSnapshot(snapshot)||!Array.isArray(snapshot.positions))throw new Error('Holdings could not be verified. No sell ticket was prepared.');
+    state.broker=snapshot;state.brokerError='';const position=snapshot.positions.find(p=>p.symbol===symbol);
+    if(!holdingsCurrent()||!position?.canPrepareSell||!tradeQuantity(position.qtyAvailable))throw new Error('Available shares could not be verified for this sell. Refresh and check existing orders.');
+    if(tradeFields.some(field=>$('trade-'+field).value.trim()))throw new Error('Your ticket changed while holdings refreshed. Its contents were preserved.');
+    $('trade-symbol').value=symbol;$('trade-side').value='sell';$('trade-qty').value=position.qtyAvailable;
+    selectTab('proposals',true);$('trade-ticket').open=true;$('trade-limit').focus();
+    notify('Sell ticket prepared from current available shares. Enter your minimum sale price and review the terms. No order has been sent.');
+  } catch(error) { notify(error.message,true); }
+  finally { state.busy=false;render(); }
+}
+function prepareManualBuy(){
+  if(!tradeAvailable()||state.busy||state.loading||state.authBusy)return;
+  selectTab('proposals',true);$('trade-ticket').open=true;
+  if(tradeFields.some(field=>$('trade-'+field).value.trim())){notify('Your unsaved ticket is still here. Clear it before preparing a different order.',true);return;}
+  $('trade-side').value='buy';$('trade-symbol').focus();
+}
+$('manual-buy').addEventListener('click',prepareManualBuy);
+
+function renderBroker() {
+  const target = $('broker-snapshot');
+  target.replaceChildren();
+  if (!state.auth?.authenticated) return;
+  if (state.brokerError) {
+    target.append(element('p', 'broker-unavailable', state.brokerError));
+    return;
+  }
+  const snapshot = state.broker;
+  if (!snapshot?.configured) {
+    target.append(element('p', 'broker-unavailable', snapshot?.configured === false ? 'No brokerage account is connected.' : 'Account snapshot has not been verified.'));
+    return;
+  }
+  const account = snapshot.account;
+  target.append(element('p', 'broker-account-status', `${snapshot.mode === 'live' ? 'Live' : 'Paper'} account · ${account.status.replaceAll('_', ' ')}`));
+  const balances = element('dl', 'broker-balances');
+  const money = (value) => new Intl.NumberFormat(undefined, { style: 'currency', currency: account.currency, currencyDisplay: 'code' }).format(Number(value));
+  detail(balances, 'Cash', money(account.cash));
+  const shownEquity=Object.hasOwn(account,'displayEquity')?account.displayEquity:account.equity;
+  detail(balances, 'Equity', displayAmount(shownEquity)?money(shownEquity):'Unavailable');
+  detail(balances, 'Holdings', String(snapshot.positionsCount));
+  detail(balances, 'Open orders', String(snapshot.openOrdersCount));
+  target.append(balances);
+  if (account.accountBlocked || account.tradingBlocked) {
+    target.append(element('p', 'broker-restriction', account.accountBlocked ? 'Broker reports this account is blocked.' : 'Broker reports trading is blocked.'));
+  }
+  target.append(element('p', 'broker-asof', `As of ${readableTime(snapshot.checkedAt)} · Market ${snapshot.marketOpen ? 'open' : 'closed'}${state.offline ? ' · Offline snapshot' : ''}`));
+}
+
+function researchCard(report, open = false) {
+  const card = element('details', 'research-report' + (requestedResearchId === report.id ? ' highlight' : ''));
+  card.id = `research-${report.id}`;
+  card.open = open || requestedResearchId === report.id;
+  const summary = element('summary', 'research-summary');
+  summary.append(element('span', 'research-title', report.title), element('span', 'research-asof', `As of ${readableTime(report.asOf)}`));
+  const sourceGap=researchSourceGap(report);
+  if(sourceGap)summary.append(element('span','tiny-note','Limited source coverage'));
+  const body = element('div', 'research-content');
+  body.append(element('p', 'research-readonly', 'Research note · No trade requested'));
+  if(sourceGap)body.append(element('p','broker-restriction',sourceGap));
+  body.append(element('p','tiny-note','Source access and claims are model-reported, not independently verified.'),element('p', 'research-body', report.report));
+  if (report.sources.length) {
+    const sources = element('ul', 'research-sources');
+    body.append(element('h3', 'research-sources-heading', 'Sources'));
+    for (const source of report.sources) {
+      const row = element('li');
+      const href = safeSourceURL(source.url);
+      if (href) {
+        const link = element('a', '', source.title);
+        link.href = href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        row.append(link);
+      } else row.append(element('span', '', `${source.title} — source link unavailable`));
+      if (source.publishedAt && Number.isFinite(Date.parse(source.publishedAt))) row.append(element('span', 'source-published', `Publication time supplied, unverified: ${readableTime(source.publishedAt)}`));
+      sources.append(row);
+    }
+    body.append(sources);
+  } else body.append(element('p', 'tiny-note', 'No source links were supplied with this report.'));
+  body.append(element('p', 'research-received', `Received ${readableTime(report.createdAt)}`));
+  if (state.trading?.configured) {
+    const prepare = element('button', 'button button-secondary', 'Start a trade ticket from this note');
+    prepare.type = 'button';
+    prepare.addEventListener('click', () => prefillTrade(report));
+    body.append(prepare);
+  }
+  card.append(summary, body);
+  return card;
+}
+
+function updateResearchStatus() {
+  $('research-sync').textContent = state.offline ? 'Offline · read-only'
+    : state.researchError ? 'Refresh unavailable'
+      : state.researchUpdatedAt ? `Updated ${new Date(state.researchUpdatedAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`
+        : state.loading ? 'Syncing…' : 'Awaiting setup';
+}
+
+function renderResearch() {
+  const target = $('research-reports');
+  target.replaceChildren();
+  const error = $('research-error');
+  error.hidden = !state.researchError;
+  error.textContent = state.researchError;
+  const reports = [...state.reports].sort((a, b) => a.id === requestedResearchId ? -1 : b.id === requestedResearchId ? 1 : 0);
+  reports.forEach((report, index) => target.append(researchCard(report, index === 0)));
+  if (!reports.length) {
+    const empty = element('div', 'research-empty');
+    empty.append(element('p', 'research-empty-title', state.researchError ? 'Research could not be loaded.' : 'Claude connection awaiting setup.'),
+      element('p', '', state.researchError ? 'Refresh when the service is available. No research action has been taken.' : 'Research notes will appear here after the connection is configured. They will not place trades.'));
+    target.append(empty);
+  }
+  if (requestedResearchId && state.researchUpdatedAt && (!uuid.test(requestedResearchId) || !state.reports.some((report) => report.id === requestedResearchId))) {
+    error.hidden = false;
+    error.textContent = state.researchError || 'This linked research note is unavailable. Your current research inbox is shown below.';
+  }
+  updateResearchStatus();
+}
+
+const tradeFields = ['symbol', 'side', 'qty', 'limit', 'stop', 'analysis-reason', 'analysis-risk', 'analysis-source-title', 'analysis-source-url'];
+const tradeStates = new Set(['PENDING', 'DECLINED', 'APPROVED', 'SUBMITTING', 'UNKNOWN', 'ACKNOWLEDGED', 'PARTIALLY_FILLED', 'FILLED', 'CANCELED', 'EXPIRED', 'REJECTED']);
+const boundedText = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value);
+const tradeQuantity = (value) => typeof value === 'string' && /^(?:0|[1-9]\d{0,8})(?:\.\d{1,9})?$/.test(value) && Number(value) > 0 && Number(value) <= 999999999;
+const tradePrice = (value) => typeof value === 'string' && /^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/.test(value) && Number(value) > 0 && (Number(value) < 1 || (value.split('.')[1]?.length || 0) <= 2);
+const validTimestamp = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
+const canonicalTimestamp = value => validTimestamp(value) && new Date(Date.parse(value)).toISOString() === value;
+function validTradeEvidence(e) {
+  if (!e || Object.keys(e).sort().join(',') !== 'contextHash,contextReceiptId,createBefore,issuedAt,quotesAsOf,sourceVerification,symbols,validUntil,version'
+    || e.version !== 1 || e.sourceVerification !== 'unverified' || typeof e.contextReceiptId !== 'string' || !uuid.test(e.contextReceiptId)
+    || typeof e.contextHash !== 'string' || !/^[a-f0-9]{64}$/.test(e.contextHash)
+    || ![e.issuedAt,e.createBefore,e.validUntil].every(canonicalTimestamp)) return false;
+  const issued = Date.parse(e.issuedAt);
+  // The window rules come from the shared contract, so this cannot drift from
+  // the server again.
+  return supportedCreateWindow(Date.parse(e.createBefore) - issued) && supportedLiveReviewDuration(Date.parse(e.validUntil)-issued)
+    && Array.isArray(e.symbols) && e.symbols.length <= 5 && new Set(e.symbols).size === e.symbols.length
+    && e.symbols.every(s => typeof s === 'string' && /^[A-Z][A-Z0-9.-]{0,14}$/.test(s))
+    && Array.isArray(e.quotesAsOf) && e.quotesAsOf.length === e.symbols.length
+    && e.quotesAsOf.every((q,i) => q && Object.keys(q).sort().join(',') === 'symbol,timestamp' && q.symbol === e.symbols[i]
+      // IEX quotes are routinely minutes old for thinner names; the server binds
+      // them with the same budget, so a hard-coded 10s here hid valid cards.
+      && validTimestamp(q.timestamp) && Date.parse(q.timestamp) >= issued-QUOTE_MAX_AGE_MS && Date.parse(q.timestamp) <= issued+FUTURE_SKEW_MS);
+}
+function currentTradeEvidence(intent) {
+  const e = intent.evidence;
+  return validTradeEvidence(e) && e.symbols.includes(intent.payload.order.symbol)
+    && Date.parse(e.issuedAt) <= Date.now() && Date.now() < Date.parse(e.validUntil) && Date.now() < Date.parse(intent.expiresAt);
+}
+function sameTradeEvidence(left, right) {
+  if (left == null || right == null) return left == null && right == null;
+  return validTradeEvidence(left) && validTradeEvidence(right)
+    && ['version','contextReceiptId','contextHash','issuedAt','createBefore','validUntil','sourceVerification'].every(key => left[key] === right[key])
+    && left.symbols.length === right.symbols.length && left.symbols.every((s,i) => s === right.symbols[i]
+      && left.quotesAsOf[i].symbol === right.quotesAsOf[i].symbol && left.quotesAsOf[i].timestamp === right.quotesAsOf[i].timestamp);
+}
+function tradeDeadline(intent) {
+  const deadlines=[intent.expiresAt];
+  if(validTradeEvidence(intent.evidence))deadlines.push(intent.evidence.validUntil);
+  if(state.trading?.transition&&intent.policyVersion===state.trading.policyVersion)deadlines.push(state.trading.transition.expiresAt);
+  return deadlines.reduce((a,b)=>Date.parse(a)<Date.parse(b)?a:b);
+}
+
+const healthComponents = {cron:'Scheduled checks',broker:'Broker',quotes:'Market quotes',calendar:'Trading calendar',research:'Claude research',order:'Order status',reconciliation:'Order reconciliation',requests:'Service requests',push:'Notifications',backup:'Backup monitor',protection:'Protective stops'};
+const healthCodes = {OK:'Check passed',UNSPECIFIED:'Check needs attention',CRON_FAILED:'Scheduled check failed',BROKER_UNAVAILABLE:'Broker unavailable',ACCOUNT_BLOCKED:'Broker account is not ready for trading',STALE_CLOCK:'Broker clock is stale',STALE_QUOTE:'Market quote is stale',MARKET_CLOSED:'Market closed; quotes not checked',CALENDAR_UNAVAILABLE:'Trading calendar unavailable',RESEARCH_MISSING:'Research completion missing',RESEARCH_FAILED:'Research run failed',ORDER_UNCERTAIN:'Order outcome is uncertain',ORDER_SUBMITTING_STUCK:'Order submission needs review',RECONCILIATION_FAILED:'Order status could not be reconciled',REQUEST_FAILED:'Service request failed',PUSH_FAILED:'Notification request failed',PUSH_UNAVAILABLE:'Notification service unavailable',NO_SUBSCRIPTIONS:'No notification subscription',BACKUP_MISSING:'Backup monitor heartbeat missing'};
+const researchOutcomes = {report_created:'Report saved',no_material_change:'No material change',market_closed:'Market closed',failed:'Run failed'};
+Object.assign(healthCodes,{QUOTE_PROVIDER_UNAVAILABLE:'Quote provider unavailable',MONITOR_CAPACITY:'Monitoring storage needs attention',BACKUP_NOT_READY:'Backup notification configuration is not ready',READINESS_BLOCKED:'Required account configuration is blocked',UNVERIFIED:'Previous condition has not been reverified',PROTECTION_UNRESOLVED:'Protective coverage requires attention',PROTECTION_UNAVAILABLE:'Protective stop monitoring is unavailable'});
+Object.assign(healthCodes,{RESEARCH_NOT_STARTED:'Scheduled research has not started',CONNECTOR_INPUT_REJECTED:'Claude tool request was invalid'});
+function healthAction(code) {
+  if(['RESEARCH_MISSING','RESEARCH_NOT_STARTED','RESEARCH_FAILED','CONNECTOR_INPUT_REJECTED'].includes(code)) return 'Check the latest run in Claude Scheduled tasks. If Trade Review tools are missing, use Refresh tools list in the connector settings, verify its research permissions, then start a new run of that scheduled task. This app cannot repair Claude permissions or its scheduler.';
+  if(['ORDER_UNCERTAIN','ORDER_SUBMITTING_STUCK','RECONCILIATION_FAILED'].includes(code)) return 'Refresh the existing order and check Alpaca before taking another action. Do not create a replacement trade while the original outcome is uncertain.';
+  if(['PUSH_FAILED','PUSH_UNAVAILABLE','NO_SUBSCRIPTIONS'].includes(code)) return 'Reopen the Home Screen app, reconnect notifications, and send a test. Check the phone for the alert; provider acceptance alone does not confirm delivery.';
+  if(['PROTECTION_UNRESOLVED','PROTECTION_UNAVAILABLE'].includes(code)) return 'Review Protective stops and the existing orders in Alpaca. Shares may be unprotected. Removing a stop does not sell the shares.';
+  if(['STALE_QUOTE','QUOTE_PROVIDER_UNAVAILABLE'].includes(code)) return 'Wait for a fresh quote and refresh the card. A stale or unavailable quote cannot authorize an order.';
+  return null;
+}
+const healthCount = value => Number.isSafeInteger(value) && value >= 0 && value <= 1000000;
+const optionalTime = value => value === null || validTimestamp(value);
+function validHealth(value) {
+  return value && validTimestamp(value.checkedAt) && optionalTime(value.monitoringStartedAt) && typeof value.healthy === 'boolean' && optionalTime(value.lastCronAt)
+    && Array.isArray(value.observations) && value.observations.length <= 512 && value.observations.every(row => row && Object.hasOwn(healthComponents,row.component)
+      && typeof row.ok === 'boolean' && Object.hasOwn(healthCodes,row.code) && validTimestamp(row.lastAttemptAt) && optionalTime(row.lastSuccessAt) && healthCount(row.consecutiveFailures))
+    && Array.isArray(value.incidents) && value.incidents.length <= 256 && value.incidents.every(row => row && typeof row.id === 'string' && uuid.test(row.id)
+      && Object.hasOwn(healthComponents,row.kind) && Object.hasOwn(healthCodes,row.code) && validTimestamp(row.firstSeenAt) && validTimestamp(row.lastSeenAt)
+      && optionalTime(row.resolvedAt) && healthCount(row.notification?.accepted) && healthCount(row.notification?.failed) && row.notification.deliveryConfirmed === false)
+    && Array.isArray(value.researchRuns) && value.researchRuns.length <= 100 && value.researchRuns.every(row => row && ['STARTED','COMPLETED','FAILED'].includes(row.status)
+      && (row.outcome === null || Object.hasOwn(researchOutcomes,row.outcome)) && validTimestamp(row.startedAt) && optionalTime(row.finishedAt))
+    && (value.lastPush === null || (healthCount(value.lastPush?.accepted) && healthCount(value.lastPush.failed) && healthCount(value.lastPush.removed)
+      && Object.hasOwn(healthCodes,value.lastPush.code) && validTimestamp(value.lastPush.attemptedAt) && value.lastPush.deliveryConfirmed === false));
+}
+function updateHealthStatus() {
+  const h = state.health, age = h ? Date.now()-Date.parse(h.checkedAt) : Infinity;
+  const current = state.ready && state.auth?.authenticated && !state.offline && !state.healthError && h && age >= -2000 && age <= 180000;
+  const cronCurrent = h?.lastCronAt && Date.now()-Date.parse(h.lastCronAt) >= -2000 && Date.now()-Date.parse(h.lastCronAt) <= 180000;
+  $('health-summary').textContent = !state.auth?.authenticated ? 'Sign in to view operational health.' : state.offline ? 'Offline · Health cannot be checked.'
+    : !h || state.healthError || !state.ready ? 'Health status unavailable. Refresh to check again.' : !current ? 'Stale health status. Refresh to check again.'
+    : h.healthy && cronCurrent && !h.incidents.some(i => i.resolvedAt === null) ? 'Operational checks current · No active incident recorded.' : 'Operational checks need attention.';
+  $('health-sync').textContent = h ? `Last checked ${readableTime(h.checkedAt)}${current ? '' : ' · May be stale'}` : 'Not checked';
+}
+function readinessIsFresh() {
+  const checkedAt=state.health?.readiness?.checkedAt,age=Date.now()-Date.parse(checkedAt);
+  return Boolean(validTimestamp(checkedAt)&&age>=-2000&&age<=180000);
+}
+function renderHealth() {
+  updateHealthStatus();
+  state.renderedReadinessFresh=readinessIsFresh();
+  const target = $('health-details'); target.replaceChildren();
+  const h = state.health;
+  if (!state.auth?.authenticated || !h) return;
+  if (requestedHealthId && uuid.test(requestedHealthId)) $('health-history').open = true;
+  target.append(element('p','tiny-note',`Status retrieved ${h.checkedAt}. Last scheduled check completed ${h.lastCronAt || 'not recorded'}.`));
+  // Only incidents that still need attention are listed. A blip that resolved
+  // itself is not news; showing it buried the items that do need action. A
+  // deep-linked incident stays visible even once resolved so tapping its
+  // notification never lands on an empty panel.
+  const active = h.incidents.filter(row => row.resolvedAt === null || row.id === requestedHealthId);
+  const incidents = [...active].sort((a,b) => a.id === requestedHealthId ? -1 : b.id === requestedHealthId ? 1 : Number(a.resolvedAt !== null)-Number(b.resolvedAt !== null));
+  for (const row of incidents.slice(0,10)) {
+    const item = element('div','health-incident'+(row.id === requestedHealthId ? ' highlight' : ''));
+    item.append(element('p','',`${healthComponents[row.kind]} · ${healthCodes[row.code]} · ${row.resolvedAt ? 'Recovered' : 'Needs attention'}`),
+      element('p','tiny-note',`First recorded ${readableTime(row.firstSeenAt)} · Last observed ${readableTime(row.lastSeenAt)}${row.resolvedAt ? ` · Recovery recorded ${readableTime(row.resolvedAt)}` : ''}.`));
+    const action=healthAction(row.code);if(!row.resolvedAt&&action)item.append(element('p','tiny-note',action));
+    target.append(item);
+  }
+  if (incidents.length > 10) target.append(element('p','tiny-note',`${incidents.length-10} additional incident records are not shown.`));
+  else if (!incidents.length) target.append(element('p','tiny-note','No incident needs attention. Self-recovered checks are not listed.'));
+  if (requestedHealthId && (!uuid.test(requestedHealthId) || !h.incidents.some(row => row.id === requestedHealthId))) target.append(element('p','tiny-note','This linked alert is unavailable. Current saved health status is shown.'));
+  const observations = element('ul','health-observations');
+  for (const component of Object.keys(healthComponents)) {
+    const row = h.observations.filter(row => row.component === component).sort((a,b) => Number(a.ok)-Number(b.ok)||Date.parse(b.lastAttemptAt)-Date.parse(a.lastAttemptAt))[0];
+    if (row) observations.append(element('li','',`${healthComponents[component]}: ${healthCodes[row.code]} · Last attempt ${readableTime(row.lastAttemptAt)} · Last success ${row.lastSuccessAt ? readableTime(row.lastSuccessAt) : 'not recorded'}.`));
+  }
+  target.append(observations);
+  if (h.researchRuns.length) {
+    target.append(element('h3','health-subheading','Recent research receipts'));
+    for (const row of h.researchRuns.slice(0,5)) target.append(element('p','tiny-note',`${row.outcome ? researchOutcomes[row.outcome] : 'Started; completion not recorded'} · Started ${readableTime(row.startedAt)}${row.finishedAt ? ` · Finished ${readableTime(row.finishedAt)}` : ''}.`));
+  }
+  if (h.lastPush) target.append(element('p','tiny-note',`Last push attempt ${readableTime(h.lastPush.attemptedAt)}: ${healthCodes[h.lastPush.code]}; accepted ${h.lastPush.accepted}, failed ${h.lastPush.failed}, removed ${h.lastPush.removed}. Device delivery unconfirmed.`));
+  else target.append(element('p','tiny-note','No push attempt recorded. Device delivery unconfirmed.'));
+  if(h.observationsTruncated===true)target.append(element('p','tiny-note','Showing a bounded selection of checks, with failures first. Older successful checks are omitted.'));
+  if(h.readiness&&typeof h.readiness==='object'){
+    const readinessFresh=state.renderedReadinessFresh;
+    if(!readinessFresh)target.append(element('p','tiny-note','Account configuration has not been verified recently. Refreshing this page alone does not reverify it.'));
+    for(const [key,label] of readinessFresh?[['accountEligible','Broker account'],['cashOnlyConfiguration','Cash-only settings'],['ownerActivated','Owner activation'],['claudeDraftsEnabled','Claude draft access'],['executionConfigured','Execution configuration']]:[]){
+      const value=h.readiness[key];if(typeof value==='boolean')target.append(element('p','tiny-note',`${label}: ${value?'ready':'not ready'}.`));
+    }
+    target.append(element('p','tiny-note','Claude schedule and tool-permission settings live outside this service. Missing research completion is monitored; infrastructure health alone does not verify those settings.'));
+  }
+}
+
+function validTransition(value){
+  return value&&value.active===true&&boundedText(value.id,100)&&typeof value.inventoryHash==='string'&&/^[a-f0-9]{64}$/.test(value.inventoryHash)
+    &&canonicalTimestamp(value.activatedAt)&&canonicalTimestamp(value.expiresAt)&&Date.parse(value.activatedAt)<Date.parse(value.expiresAt);
+}
+function currentTradingPolicy(){return !state.trading?.transition||Date.now()<Date.parse(state.trading.transition.expiresAt);}
+
+function validTrading(value) {
+  return value && typeof value.configured === 'boolean' && typeof value.enabled === 'boolean' && value.mode === 'live'
+    && boundedText(value.accountLabel, 120) && boundedText(value.policyVersion, 100)
+    && (value.transition===undefined||(validTransition(value.transition)&&['dailyTurnoverPercent','slicePercent','minIntervalMinutes'].every(k=>Number.isFinite(value.limits?.[k]))))
+    && (value.limits?.dailyTurnoverPercent===undefined||(Number.isFinite(value.limits.dailyTurnoverPercent)&&value.limits.dailyTurnoverPercent>0&&value.limits.dailyTurnoverPercent<=120))
+    && ['slicePercent','minIntervalMinutes'].every(k=>value.limits?.[k]===undefined||(Number.isFinite(value.limits[k])&&(k==='minIntervalMinutes'?value.limits[k]>=0:value.limits[k]>0)&&value.limits[k]<=100))
+    && typeof value.requiresCashOnlyActivation === 'boolean'
+    && (value.claudeDraftsEnabled === undefined || typeof value.claudeDraftsEnabled === 'boolean')
+    && ['paused','monitoringReady','executionDiscrepancy','protectionReady'].every(key=>value[key]===undefined||typeof value[key]==='boolean')
+    && (value.unresolvedProtection===undefined||healthCount(value.unresolvedProtection))
+    && (!value.enabled || (value.configured && !value.requiresCashOnlyActivation))
+    && Array.isArray(value.blockReasons) && value.blockReasons.length <= 20 && value.blockReasons.every(reason => boundedText(reason, 300))
+    && typeof value.checkedAt === 'string' && Number.isFinite(Date.parse(value.checkedAt))
+    && ['grossPercent', 'namePercent', 'sectorPercent'].every(key => Number.isFinite(value.limits?.[key]) && value.limits[key] > 0 && value.limits[key] <= 100);
+}
+
+function validTradePayload(payload) {
+  const order = payload?.order;
+  return order && typeof order.symbol === 'string' && /^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol)
+    && ['buy', 'sell'].includes(order.side) && tradeQuantity(order.qty) && tradePrice(order.limitPrice) && order.timeInForce === 'day'
+    && (payload.protection === undefined || validTradeProtection(payload))
+    && boundedText(payload.rationale, 4000) && boundedText(payload.risk, 2000)
+    && Array.isArray(payload.sources) && payload.sources.length >= 1 && payload.sources.length <= 12
+    && payload.sources.every(source => source && boundedText(source.title, 160) && boundedText(source.url, 2048) && safeSourceURL(source.url)
+      && (source.publishedAt === undefined || validTimestamp(source.publishedAt)));
+}
+
+function validTradeProtection(payload) {
+  const p=payload?.protection;
+  return payload?.order?.side==='buy' && /^[1-9]\d*$/.test(payload.order.qty)
+    && p && Object.keys(p).length===4 && p.type==='stop' && p.timeInForce==='gtc' && p.extendedHours===false
+    && tradePrice(p.stopPrice) && Number(p.stopPrice)<Number(payload.order.limitPrice);
+}
+function validManualPayload(payload){
+ const order=payload?.order;
+ return order&&typeof order.symbol==='string'&&/^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol)
+  && ['buy','sell'].includes(order.side)&&tradeQuantity(order.qty)&&tradePrice(order.limitPrice)&&order.timeInForce==='day'
+  && (order.side==='buy'?validTradeProtection(payload):payload.protection===undefined);
+}
+function approvedProtectionTerms(intent){return intent.payload.order.side!=='buy'||validTradeProtection(intent.payload);}
+
+// Why Approve is unavailable, in the owner's words. A silently greyed button
+// with no stated cause is indistinguishable from a broken app.
+function approveBlockReason(intent){
+ if(!state.ready)return 'The app is still loading.';
+ if(state.offline)return 'You are offline.';
+ if(state.tradeError)return state.tradeError;
+ if(state.busy||state.loading||state.authBusy)return 'Another action is still in progress.';
+ if(!state.trading?.configured)return 'Live trading is not configured.';
+ if(!currentTradingPolicy())return 'The temporary trading policy has expired.';
+ if(intent.policyVersion!==state.trading.policyVersion)return 'Trading rules changed after this card was created, so it can only be declined.';
+ if(!state.trading.enabled)return state.trading.blockReasons?.length?`Live submissions are blocked: ${state.trading.blockReasons.join(' ')}`:'Live submissions are blocked.';
+ if(!approvedProtectionTerms(intent))return 'The reviewed protective stop terms are not valid for this buy.';
+ if(!currentTradeEvidence(intent)){
+  const e=intent.evidence;
+  if(!e)return 'This card has no market-context proof, so it cannot be approved.';
+  if(!validTradeEvidence(e))return 'The market-context proof on this card could not be verified by this app version.';
+  if(!e.symbols.includes(intent.payload.order.symbol))return 'The market-context proof does not cover this symbol.';
+  return 'The market context backing this card has expired.';
+ }
+ return null;
+}
+function validTradeIntent(intent) {
+  return intent && typeof intent.id === 'string' && uuid.test(intent.id) && intent.mode === 'live' && tradeStates.has(intent.state)
+    && typeof intent.payloadHash === 'string' && /^[a-f\d]{64}$/i.test(intent.payloadHash) && boundedText(intent.policyVersion, 100)
+    && ['createdAt', 'expiresAt', 'updatedAt'].every(key => typeof intent[key] === 'string' && Number.isFinite(Date.parse(intent[key])))
+    && validTradePayload(intent.payload) && (intent.evidence == null || validTradeEvidence(intent.evidence)) && Number.isFinite(intent.filledQty) && intent.filledQty >= 0
+    && intent.filledQty <= Number(intent.payload.order.qty)
+    && (intent.state !== 'FILLED' || intent.filledQty === Number(intent.payload.order.qty));
+}
+
+function sameTradePayload(left, right) {
+  return sameManualOrder(left,right)
+    && left.rationale === right.rationale && left.risk === right.risk && left.sources.length === right.sources.length
+    && left.sources.every((source, index) => ['title', 'url', 'publishedAt'].every(key => source[key] === right.sources[index][key]));
+}
+function sameManualOrder(left,right){
+ return ['symbol','side','qty','limitPrice','timeInForce'].every(key=>left.order[key]===right.order[key])
+  && ['type','stopPrice','timeInForce','extendedHours'].every(key=>left.protection?.[key]===right.protection?.[key]);
+}
+
+function tradeStatus(intent) {
+  return intent.state === 'PENDING' && Date.parse(tradeDeadline(intent)) <= Date.now() ? 'EXPIRED' : intent.state;
+}
+
+function missingOrderAudit(audit) {
+  const observation = audit?.observation;
+  return audit?.discrepancy === true && observation?.kind === 'missing' && observation.code === 'ORDER_NOT_FOUND'
+    && Object.keys(observation).sort().join(',') === 'code,kind';
+}
+
+// A locally blocked card is closed and immutable. Retrying means preparing a
+// NEW review from the same terms with fresh quote data; it never resubmits the
+// old order and never skips a fresh approval. The previous limit is carried
+// over as a starting point and the cursor lands on it, because the quote that
+// moved is usually near it — but it is the one field most likely to need
+// changing, and the fresh quote check still applies on approval.
+function retryBlockedTrade(intent){
+  if(!tradeAvailable()||state.busy||state.loading||state.authBusy)return;
+  selectTab('proposals',true);$('trade-ticket').open=true;
+  if(tradeFields.some(field=>$('trade-'+field).value.trim())){notify('Your unsaved ticket is still here. Clear it before preparing a different order.',true);return;}
+  const order=intent.payload.order,source=intent.payload.sources?.[0];
+  $('trade-symbol').value=order.symbol;$('trade-side').value=order.side;$('trade-qty').value=order.qty;
+  $('trade-limit').value=order.limitPrice;
+  $('trade-stop').value=order.side==='buy'?(intent.payload.protection?.stopPrice??''):'';
+  $('trade-analysis-reason').value=intent.payload.rationale??'';
+  $('trade-analysis-risk').value=intent.payload.risk??'';
+  if(source){$('trade-analysis-source-title').value=source.title??'';$('trade-analysis-source-url').value=source.url??'';}
+  $('trade-limit').focus();$('trade-limit').select?.();
+  notify(`Fresh ${order.side} review prepared for ${order.qty} ${order.symbol} at ${order.limitPrice}. ${intent.reason==='PRICE_MOVED'?'The quote moved past that limit last time, so adjust it for the current market. ':''}Check the limit, then create the review. Nothing has been sent, and the new card still needs your approval.`);
+}
+function localPreflightRecord(intent) {
+  return intent.state === 'REJECTED' && ['WIDE_QUOTE','PRICE_MOVED','STALE_DATA'].includes(intent.reason)
+    && intent.dispatchStartedAt === null && intent.brokerOrderId === null && intent.brokerStatus === null
+    && intent.filledQty === 0 && intent.remainingQty === 0 && intent.reservedCash === 0;
+}
+
+function verifiedNoSubmissionAudit(audit) {
+  const observation = audit?.observation;
+  return audit?.discrepancy === false && canonicalTimestamp(audit.checkedAt)
+    && observation?.kind === 'not_submitted' && observation.code === 'LOCAL_PREFLIGHT_REJECTED'
+    && ['WIDE_QUOTE','PRICE_MOVED','STALE_DATA'].includes(observation.reason)
+    && Object.keys(observation).sort().join(',') === 'code,kind,reason';
+}
+
+function canAcknowledgeNoSubmission(intent) {
+  const proof = state.noSubmissionProofs?.[intent.id];
+  const age = Date.now() - Date.parse(proof?.audit?.checkedAt);
+  return localPreflightRecord(intent) && missingOrderAudit(state.orderAudits?.[intent.id])
+    && proof?.payloadHash === intent.payloadHash && verifiedNoSubmissionAudit(proof.audit)
+    && proof.audit.observation.reason === intent.reason && age >= 0 && age <= 60_000;
+}
+
+function localQuoteRejection(intent) {
+  // A client order ID is allocated before validation; only the dispatch marker
+  // and broker observations distinguish this local block from an attempted send.
+  const audit = state.orderAudits?.[intent.id];
+  // A lookup finding no order is compatible with the explicit no-dispatch
+  // record. Unknown, invalid or actual-order observations are not that proof.
+  return intent.state === 'REJECTED' && ['WIDE_QUOTE','PRICE_MOVED','STALE_DATA'].includes(intent.reason) && intent.dispatchStartedAt === null
+    && intent.brokerOrderId === null && intent.brokerStatus === null && intent.filledQty === 0
+    && (audit?.discrepancy !== true || missingOrderAudit(audit));
+}
+
+function savedApprovalTime(intent) {
+  const approval = intent.approval;
+  if (['PENDING', 'DECLINED'].includes(intent.state) || approval?.decision !== 'approve' || approval.reviewerId !== 'owner'
+    || approval.payloadHash !== intent.payloadHash || !canonicalTimestamp(approval.approvedAt)) return null;
+  const at = Date.parse(approval.approvedAt);
+  return at >= Date.parse(intent.createdAt) && at < Date.parse(intent.expiresAt) && at <= Date.parse(intent.updatedAt) && at <= Date.now()
+    ? approval.approvedAt : null;
+}
+
+function tradeStatusText(intent) {
+  const approved = savedApprovalTime(intent);
+  if (localQuoteRejection(intent)) return approved
+    ? 'You approved · Submission blocked. Trade Review blocked this order before submission. No order was sent to Alpaca.'
+    : 'Blocked by Trade Review before submission. No order was sent to Alpaca.';
+  if (intent.state === 'REJECTED' && approved) return 'You approved · Order rejected. Check the saved order status before taking another action.';
+  return {
+    PENDING:'Awaiting your approval. No order has been sent.',
+    DECLINED:'Declined. No order was sent.',
+    APPROVED:'Approval recorded; order not submitted. Refresh checks status only and will not send it.',
+    SUBMITTING:'Submission in progress. Do not submit this trade again.',
+    UNKNOWN:'Submission outcome is unknown. Do not resubmit. Refresh to check the existing order.',
+    ACKNOWLEDGED:'Accepted by Alpaca. This is not a confirmed fill.',
+    PARTIALLY_FILLED:`Partially filled: ${intent.filledQty} of ${intent.payload.order.qty} shares.`,
+    FILLED:`Filled: ${intent.filledQty} shares.`,
+    CANCELED:`Canceled. Filled quantity: ${intent.filledQty} shares.`,
+    EXPIRED:`Expired. Recorded filled quantity: ${intent.filledQty} shares.`,
+    REJECTED:'Rejected. Review the saved status before preparing another trade.'
+  }[tradeStatus(intent)];
+}
+
+function tradeAvailable() {
+  return state.ready && state.auth?.authenticated && !state.offline && !state.tradeError && Boolean(state.trading?.configured);
+}
+
+function updateTradeControls() {
+  const idle = !state.busy && !state.loading && !state.authBusy;
+  const canEdit = tradeAvailable() && idle;
+  $('trade-create').disabled = !canEdit || !state.trading.enabled || !currentTradingPolicy();
+  $('trade-clear').disabled = !idle;
+  $('manual-buy').disabled=!canEdit;
+  for(const button of document.querySelectorAll('[data-sell-symbol]')){const p=state.broker?.positions?.find(p=>p.symbol===button.dataset.sellSymbol);button.disabled=!canEdit||!holdingsCurrent()||!p?.canPrepareSell;}
+  for (const field of tradeFields) $('trade-' + field).disabled = !canEdit;
+  $('trading-activate').disabled = !canEdit || !state.trading.requiresCashOnlyActivation;
+  $('claude-drafts-enable').disabled = !canEdit || !state.trading.enabled || state.trading.claudeDraftsEnabled === true;
+  $('claude-drafts-disable').disabled = !canEdit || state.trading.claudeDraftsEnabled !== true;
+  $('trading-pause').disabled = !canEdit;
+  document.querySelectorAll('.trade-actions button').forEach(button => {
+    const intent = state.intents.find(item => item.id === button.dataset.intentId);
+    button.disabled = !canEdit || !intent || tradeStatus(intent) !== 'PENDING'
+      || (button.dataset.decision === 'approve' && (!currentTradingPolicy() || !state.trading.enabled || intent.policyVersion !== state.trading.policyVersion || !currentTradeEvidence(intent) || !approvedProtectionTerms(intent)));
+  });
+  document.querySelectorAll('.order-controls button').forEach(button=>{
+    const intent=state.intents.find(item=>item.id===button.dataset.intentId);
+    button.disabled=!canEdit || (button.dataset.action==='acknowledge_discrepancy'
+      && missingOrderAudit(state.orderAudits?.[button.dataset.intentId]) && (!intent || !canAcknowledgeNoSubmission(intent)));
+  });
+  document.querySelectorAll('.protection-actions button').forEach(button=>{button.disabled=!canEdit;});
+}
+
+function clearTradeTicket() {
+  for (const field of tradeFields) $('trade-' + field).value = '';
+}
+
+function prefillTrade(report) {
+  if (!tradeAvailable() || state.busy || state.loading || state.authBusy) return;
+  if (tradeFields.some(field => $('trade-' + field).value.trim())) {
+    notify('Your ticket has unsaved entries. Clear the ticket before starting from this note.', true);
+    return;
+  }
+  selectTab('proposals',true);
+  $('trade-ticket').open = true;
+  $('trade-symbol').focus();
+  notify('Manual ticket opened. Choose the exact order terms and a protective stop for a buy. The research note remains in Research. No trade was requested.');
+}
+
+function tradeCard(intent) {
+  const order = intent.payload.order;
+  const manual=intent.origin==='manual';
+  const attached=manual&&intent.payload.rationale.startsWith('Attached analysis: ');
+  const hasResearch=!manual||attached;
+  const card = element('article', 'proposal trade-card' + (intent.id === requestedTradeId ? ' highlight' : ''));
+  card.id = `trade-${intent.id}`;
+  card.setAttribute('tabindex', '-1');
+  const top = element('div', 'proposal-top');
+  top.append(element('span', 'proposal-label live-label', 'LIVE ACCOUNT · REAL ORDER'), element('span', 'status', localQuoteRejection(intent) ? 'SUBMISSION BLOCKED' : tradeStatus(intent).replaceAll('_', ' ')));
+  card.append(top, element('h3', 'trade-order-title', `${order.side === 'buy' ? 'Buy' : 'Sell'} ${order.symbol}`));
+  const approvedAt = savedApprovalTime(intent);
+  if (approvedAt) card.append(element('p', 'tiny-note', `You approved ${readableTime(approvedAt)} (${approvedAt}).`));
+  const details = element('dl', 'order-details');
+  detail(details, 'Account', state.trading?.accountLabel || 'Existing Alpaca live account');
+  detail(details, 'Quantity', `${order.qty} shares`);
+  detail(details, 'Limit price', `USD ${order.limitPrice}`);
+  detail(details, 'Order terms', 'DAY limit · Regular session');
+  if(validTradeProtection(intent.payload)){
+    detail(details,'Approved protective trigger',`USD ${intent.payload.protection.stopPrice} · GTC sell stop`);
+    detail(details,'Protective quantity','Confirmed purchased whole shares only');
+  }
+  card.append(details);
+  if(hasResearch)card.append(reviewText(attached?'Attached analysis':'Why this trade',intent.payload.rationale));
+  else card.append(element('p','tiny-note','Owner-entered manual order. Review the exact terms before sending.'));
+  const supporting=element('details','trade-supporting');supporting.append(element('summary','',hasResearch?'Risks, sources and checks':'Order checks'));
+  if(hasResearch)supporting.append(reviewText('Risks',intent.payload.risk,true));
+  if(validTradeProtection(intent.payload))card.append(element('p','proposal-disclaimer','Your approval also authorizes separate GTC sell stop orders at this exact trigger after confirmed whole-share fills. Protection is not active during the delay before Alpaca accepts the stop. Stops trigger during regular hours and become market orders; the sale price can be worse than the trigger. Broker expiry limits apply. An earlier discretionary exit requires another approval.'));
+  else if(order.side==='buy')card.append(element('p','proposal-disclaimer','A protective stop was not approved in this older review. Decline and request a new protected buy review.'));
+  const sources = element('ul', 'research-sources');
+  for (const source of hasResearch?intent.payload.sources:[]) {
+    const row = element('li');
+    const link = element('a', '', source.title);
+    link.href = safeSourceURL(source.url); link.target = '_blank'; link.rel = 'noopener noreferrer';
+    row.append(link, element('span', 'source-published', source.publishedAt ? `Publication time supplied, unverified: ${readableTime(source.publishedAt)}` : 'Publication time not supplied.')); sources.append(row);
+  }
+  if(hasResearch)supporting.append(element('h4','research-sources-heading','Sources'),sources);
+  card.append(element('p','trade-result',tradeStatusText(intent)));
+  const proof = element('div', 'trade-evidence');
+  if (validTradeEvidence(intent.evidence)) {
+    proof.append(element('p', '', `Account context checked ${readableTime(intent.evidence.issuedAt)} (${intent.evidence.issuedAt}).`));
+    for (const quote of intent.evidence.quotesAsOf) proof.append(element('p', 'tiny-note', `${quote.symbol} IEX quote observed ${quote.timestamp}.`));
+    proof.append(element('p', 'tiny-note', `Review deadline ${readableTime(tradeDeadline(intent))} (${tradeDeadline(intent)}). Broker and risk checks run again on approval.`));
+    if (intent.state === 'PENDING' && !currentTradeEvidence(intent)) proof.append(element('p', 'tiny-note', 'Current account context could not be verified for this order. Approval is unavailable.'));
+  } else proof.append(element('p', '', 'This older review has no account-context proof. It can be declined but cannot be approved.'));
+  if(hasResearch)proof.append(element('p', 'tiny-note', 'Source publication times are supplied and unverified. Account context does not verify the thesis or source content.'));
+  supporting.append(proof);card.append(supporting);
+  if (intent.state === 'REJECTED' && ['WIDE_QUOTE','PRICE_MOVED','STALE_DATA'].includes(intent.reason)) {
+    if (approvedAt && localQuoteRejection(intent)) card.append(element('p', 'tiny-note', intent.reason === 'STALE_DATA'
+      ? 'Blocked by the quote or account-data checks in effect when you approved.'
+      : 'Blocked by the quote checks in effect when you approved.'));
+    const explanation = {
+      WIDE_QUOTE:'The IEX quote failed the spread check: the bid and ask were too far apart, or the bid was above the ask.',
+      PRICE_MOVED:'The available quote was outside the approved price bounds.',
+      STALE_DATA:'The quote or account data was too old to pass the approval-time checks.'
+    }[intent.reason];
+    card.append(element('p', 'tiny-note', explanation));
+    card.append(element('p', 'tiny-note', intent.reason === 'WIDE_QUOTE'
+      ? 'This saved result does not show whether a fresh quote would pass current checks.'
+      : 'This saved result does not show whether fresh quote and account data would pass current checks.'));
+    card.append(element('p', 'tiny-note', localQuoteRejection(intent)
+      ? 'This card is closed. If you still want to consider this trade, request a new review with fresh quote data. It requires a separate approval and may still be blocked.'
+      : 'Check the saved order status with Alpaca before taking another action.'));
+  } else if (typeof intent.reason === 'string' && /^[A-Z_]{1,80}$/.test(intent.reason)) card.append(element('p', 'tiny-note', `Status reason: ${intent.reason.toLowerCase().replaceAll('_', ' ')}.`));
+  card.append(element('p', 'tiny-note', `Status checked ${readableTime(intent.updatedAt)}${!state.ready || state.offline || state.tradeError ? ' · May be stale' : ''}`));
+  if (tradeStatus(intent) === 'PENDING') {
+    const expiry = element('div', 'proposal-expiry');
+    const time = element('time'); time.dateTime = tradeDeadline(intent); time.dataset.tradeExpires = tradeDeadline(intent);
+    expiry.append(element('span', '', 'Approval window'), time); card.append(expiry);
+    const blocked = approveBlockReason(intent);
+    if (blocked) card.append(element('p', 'tiny-note approve-blocked', `Approve unavailable — ${blocked}`));
+    const actions = element('div', 'trade-actions');
+    for (const [decision, label] of [['decline', 'Decline'], ['approve', 'Approve & send to Alpaca']]) {
+      const button = element('button', 'button ' + (decision === 'approve' ? 'button-primary' : 'button-secondary'), label);
+      button.type = 'button'; button.dataset.intentId = intent.id; button.dataset.decision = decision;
+      button.addEventListener('click', () => void decideTrade(intent, decision)); actions.append(button);
+    }
+    card.append(actions, element('p', 'proposal-disclaimer', 'Approval immediately attempts this exact order on your live account, subject to current checks.'));
+  }
+  if(['SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED'].includes(intent.state)){
+    const actions=element('div','order-controls');
+    const add=(action,label)=>{const button=element('button','button button-quiet',label);button.type='button';button.dataset.intentId=intent.id;button.dataset.action=action;button.addEventListener('click',()=>void controlTrade(intent,action));actions.append(button);};
+    add('reconcile','Check this order with Alpaca');
+    if(['SUBMITTING','UNKNOWN'].includes(intent.state))add('confirm_not_submitted','Resolve only if submission never started');
+    if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(intent.state))add('cancel','Request cancellation of the unfilled remainder');
+    if(localPreflightRecord(intent)){
+      const retry=element('button','button button-secondary','Retry with fresh data');
+      retry.type='button';retry.dataset.intentId=intent.id;retry.dataset.retryBlocked='1';
+      retry.disabled=!tradeAvailable()||state.busy||state.loading||state.authBusy;
+      retry.addEventListener('click',()=>retryBlockedTrade(intent));actions.append(retry);
+    }
+    const audit=state.orderAudits?.[intent.id];
+    if(audit?.discrepancy){
+      if(localPreflightRecord(intent)&&missingOrderAudit(audit)){
+        card.append(element('p','tiny-note','The broker lookup found no order. A historical discrepancy remains recorded. Check this order with Alpaca, then explicitly acknowledge the verified no-submission record. Acknowledgment does not send an order.'));
+        if(canAcknowledgeNoSubmission(intent))add('acknowledge_discrepancy','Acknowledge verified no-submission record');
+      }else{
+        card.append(element('p','tiny-note',`Broker reconciliation differs from the original record. Checked ${readableTime(audit.observedAt)}. Original: ${intent.state}, ${intent.filledQty} shares. Latest broker: ${audit.observation.state || 'unavailable'}, ${audit.observation.filledQty ?? 'unknown'} shares. New orders remain blocked until resolved.`));
+        if(['FILLED','CANCELED','EXPIRED','REJECTED'].includes(audit.observation.state))add('acknowledge_discrepancy','Acknowledge this verified broker correction');
+      }
+    }
+    card.append(actions);
+  }
+  return card;
+}
+
+function validValuation(v){
+  return v&&validTimestamp(v.checkedAt)&&nullableAmount(v.fillAveragePrice)&&nullableAmount(v.currentPrice)
+    &&['verified','unavailable'].includes(v.fillTimeStatus)&&(v.filledAt===null||validTimestamp(v.filledAt))
+    &&(v.fillTimeStatus!=='verified'||v.filledAt!==null)&&(v.markSource===null||v.markSource==='alpaca_position')
+    &&(v.markObservedAt===null||validTimestamp(v.markObservedAt))&&v.markTimestamp===null&&v.markIsExecutable===false
+    &&(v.priceChangeSinceFillPercent===null||(typeof v.priceChangeSinceFillPercent==='number'&&Number.isFinite(v.priceChangeSinceFillPercent)))
+    &&v.attributableUnrealizedPl===null&&v.timeHeldSeconds===null;
+}
+function elapsedLabel(value){
+  if(!validTimestamp(value))return 'Unknown';const seconds=Math.floor((Date.now()-Date.parse(value))/1000);if(seconds<0)return 'Unknown';
+  if(seconds<60)return 'Less than a minute';if(seconds<3600)return `${Math.floor(seconds/60)} min`;if(seconds<86400)return `${Math.floor(seconds/3600)} hr`;return `${Math.floor(seconds/86400)} days`;
+}
+function tradeHistory(intent){
+  const row=element('details','trade-history');row.id=`trade-${intent.id}`;row.open=intent.id===requestedTradeId;
+  const summary=element('summary','trade-history-summary'),order=intent.payload.order;
+  summary.append(element('span','history-symbol',`${order.symbol} · ${order.side==='buy'?'Buy':'Sell'} ${order.qty}`),element('span','status',localQuoteRejection(intent)?'SUBMISSION BLOCKED':tradeStatus(intent).replaceAll('_',' ')));
+  const metrics=element('dl','history-metrics'),v=validValuation(intent.valuation)?intent.valuation:null;
+  if(intent.filledQty>0){
+    detail(metrics,'Fill price',usd(v?.fillAveragePrice??intent.filledAveragePrice??null));detail(metrics,'Current price',usd(v?.currentPrice??null));
+    detail(metrics,'Price change since fill',percent(v?.priceChangeSinceFillPercent));detail(metrics,'Since fill',v?.fillTimeStatus==='verified'?elapsedLabel(v.filledAt):'Unknown');
+    if(v?.markObservedAt)summary.append(element('span','history-mark tiny-note',`Position mark retrieved ${readableTime(v.markObservedAt)}${!state.ready||state.offline||state.tradeError?' · May be stale':''}`));
+  }else summary.append(element('span','tiny-note',tradeStatusText(intent)));
+  summary.append(metrics);row.append(summary);
+  if(intent.filledQty>0)row.append(element('p','tiny-note','Price change compares this fill with the current account position mark. It is not realized profit or attributable trade P&L; Holdings shows broker-reported unrealized P&L. “Since fill” is not the age of every share still held.'));
+  const card=tradeCard(intent);card.id='';row.append(card);return row;
+}
+
+function renderTrades() {
+  const status = $('trading-status'); status.replaceChildren();
+  const target = $('trade-intents'); target.replaceChildren();
+  const proposals=$('claude-intents');proposals.replaceChildren();
+  const trading = state.trading;
+  const verified = state.ready && state.auth?.authenticated === true && !state.offline && !state.tradeError && Boolean(trading);
+  const enabled = verified && trading.enabled;
+  $('trading-activation').hidden = !state.auth?.authenticated || !trading?.configured || !trading.requiresCashOnlyActivation;
+  $('trading-activate').hidden = $('trading-activation').hidden;
+  $('claude-drafts-access').hidden = !state.auth?.authenticated || !trading?.configured;
+  $('claude-drafts-enable').hidden = trading?.claudeDraftsEnabled === true;
+  $('claude-drafts-disable').hidden = trading?.claudeDraftsEnabled !== true;
+  $('trading-pause').hidden=!state.auth?.authenticated || !trading?.configured;
+  $('trading-pause').textContent=trading?.paused?'Resume new orders':'Pause new orders';
+  $('claude-drafts-status').textContent = !verified
+    ? 'Claude access status could not be verified. Refresh to check its saved status.'
+    : trading?.claudeDraftsEnabled === true
+    ? 'Claude trade drafts are allowed. Every order still needs your explicit approval.'
+    : trading?.enabled ? 'Not allowed. Trade tools cannot read account data until you grant this access.'
+      : 'Not allowed. Enable cash-only trading before granting this separate access.';
+  $('trade-error').textContent = state.tradeError || state.tradeWarning; $('trade-error').hidden = !(state.tradeError || state.tradeWarning);
+  $('trade-mode').textContent = enabled ? 'Live trading' : 'Review desk';
+  $('trade-notice').textContent = enabled
+    ? 'Live trading is enabled. “Approve & send to Alpaca” attempts a real order.'
+    : 'Real orders require verified trading availability and your explicit approval.';
+  $('trade-sync').textContent = state.offline ? 'Offline · Actions disabled' : state.tradeError || (trading && !verified) ? 'Status unavailable' : trading ? `Checked ${readableTime(trading.checkedAt)}` : 'Not verified';
+  if (!state.auth?.authenticated) return;
+  status.append(element('p', '', !verified ? 'Trading availability could not be verified. Refresh before taking action.' : !trading.configured ? 'Live trading is not configured.' : enabled ? `${trading.accountLabel} · Cash-only trading enabled` : 'Live trading is blocked.'));
+  if (verified && trading.configured) {
+    for (const reason of trading.blockReasons) status.append(element('p', 'tiny-note', reason));
+    status.append(element('p', 'tiny-note', `Exposure limits: ${trading.limits.grossPercent}% total, ${trading.limits.namePercent}% per name, ${trading.limits.sectorPercent}% per sector. Each submission is checked again.`));
+    if(trading.transition){
+      const l=trading.limits;
+      status.append(element('p','message',`Temporary transition · ${l.dailyTurnoverPercent}% daily gross turnover · ${l.slicePercent}% per order · ${l.minIntervalMinutes===0?'No timed delay between approvals':`${l.minIntervalMinutes+1} minutes between approvals`} · ends ${readableTime(trading.transition.expiresAt)} (${trading.transition.expiresAt}, UTC). Each order needs your approval.`));
+      if(!currentTradingPolicy())status.append(element('p','message message-error','The temporary policy ended. Refresh to load the normal limits; these transition cards cannot be sent.'));
+    }
+
+    if(trading.monitoringReady===false)status.append(element('p','tiny-note','Order reconciliation is not current. New orders are blocked; monitoring or a read-only order check can restore readiness.'));
+    if(trading.protectionReady===false)status.append(element('p','tiny-note','New buys are blocked until protective-stop monitoring and coverage are verified. Existing approved stops can still execute.'));
+  }
+  const protection=$('protection-coverage');protection.replaceChildren();
+  if(verified&&state.protection){
+    protection.append(element('p','tiny-note','Protection coverage is based on broker orders. A buy approval authorizes only its exact reviewed stop after confirmed whole-share fills. Stops have gaps, regular-session triggers, and broker expiry limits; they do not guarantee a sale price.'));
+    for(const p of state.protection.positions)protection.append(element('p','tiny-note',`${p.symbol}: ${p.coverage} coverage; held ${p.heldQty}, protected ${p.protectedQty??'unknown'}, unprotected ${p.unprotectedQty??'unknown'} shares.`));
+    if(state.protection.unresolvedProtection)protection.append(element('p','message message-error',`${state.protection.unresolvedProtection} reviewed purchase(s) have unresolved protection. Check saved stop status before adding exposure.`));
+    for(const child of state.protection.reviewedChildren??[]){
+      const row=element('div','protective-order');
+      row.append(element('p','tiny-note',`${child.symbol}: reviewed stop USD ${child.stopPrice} for ${child.qty} shares · ${child.state.replaceAll('_',' ')} · ${child.filledQty} sold.`));
+      if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)){
+        const review=element('details','protection-actions');
+        review.append(element('summary','','Review removal of this protective stop'));
+        review.append(element('p','proposal-disclaimer','Removing this stop leaves its remaining shares unprotected. It does not sell them. An earlier discretionary sale needs a separate trade approval. A cancellation request is not confirmation; the stop may fill first.'));
+        const button=element('button','button button-secondary','Approve cancellation of this exact stop');button.type='button';button.dataset.protectionId=child.id;
+        button.addEventListener('click',()=>void cancelReviewedProtection(child));review.append(button);row.append(review);
+      }
+      protection.append(row);
+    }
+  }
+  const intents = [...state.intents].sort((a, b) => a.id === requestedTradeId ? -1 : b.id === requestedTradeId ? 1 : 0);
+  const terminal=new Set(['FILLED','DECLINED','CANCELED','EXPIRED','REJECTED']);
+  let proposalCount=0,manualCount=0;
+  for(const intent of intents){
+    if(terminal.has(tradeStatus(intent))){target.append(tradeHistory(intent));manualCount++;}
+    else {proposals.append(tradeCard(intent));proposalCount++;}
+  }
+  $('claude-proposals-count').textContent=`${proposalCount} active`;
+  if(!proposalCount)proposals.append(element('p','trade-empty','No active proposals. Saved trade requests from every source appear here for your approval.'));
+  if(!manualCount)target.append(element('p','trade-empty','No order history. Buy or Sell prepares a review in Proposals before any order can be sent.'));
+  if(!state.userSelectedTab&&requestedTradeId){const linked=intents.find(i=>i.id===requestedTradeId);if(linked)selectTab(!terminal.has(tradeStatus(linked))?'proposals':'holdings');}
+
+}
+
+async function createTrade() {
+  if (!tradeAvailable() || !currentTradingPolicy() || !state.trading.enabled || state.busy || state.loading || state.authBusy) return;
+  const value = field => $('trade-' + field).value.trim();
+  const payload = {order:{symbol:value('symbol').toUpperCase(),side:value('side'),qty:value('qty'),limitPrice:value('limit'),timeInForce:'day'}};
+  if(payload.order.side==='buy'){
+    if(!/^[1-9]\d*$/.test(payload.order.qty)){notify('New buys require a positive whole-share quantity for GTC protection.',true);return;}
+    payload.protection={type:'stop',stopPrice:value('stop'),timeInForce:'gtc',extendedHours:false};
+    if(!validTradeProtection(payload)){notify('Enter the exact protective stop price below the buy limit. No stop price is chosen automatically.',true);return;}
+  }
+  if (!tradeQuantity(payload.order.qty)) { notify('Enter a positive share quantity with up to 9 decimal places.', true); $('error').focus(); return; }
+  if (!validManualPayload(payload)) { notify('Check the symbol, side, shares and decimal limit price before review.', true); $('error').focus(); return; }
+  const notes=['analysis-reason','analysis-risk','analysis-source-title','analysis-source-url'].map(value);
+  if(notes.some(Boolean)){
+    payload.rationale='Attached analysis: '+notes[0];payload.risk=notes[1];payload.sources=[{title:notes[2],url:notes[3]}];
+    if(!notes.every(Boolean)||!validTradePayload(payload)){notify('Complete all optional analysis fields with a valid source URL, or clear them to use a simple ticket.',true);return;}
+  }
+  let createdId = null;
+  await perform(async () => {
+    try {
+      const result = await api('/api/trade-intents', payload);
+      if (!validTradeIntent(result.intent) || result.intent.origin!=='manual' || result.intent.state !== 'PENDING' || !sameManualOrder(result.intent.payload, payload) || (payload.rationale!==undefined&&!sameTradePayload(result.intent.payload,payload)) || !validTrading(result.trading)) throw new Error('Unverified response');
+      state.trading = result.trading;
+      state.intents = [result.intent, ...state.intents.filter(intent => intent.id !== result.intent.id)];
+      createdId = result.intent.id;
+      clearTradeTicket(); $('trade-ticket').open = false;
+      notify('Trade saved for review. No order was sent. Read the saved details before approving.');
+    } catch (error) {
+      // The server names the exact reason (WIDE_QUOTE, PRICE_MOVED, a limit).
+      // Swallowing it left the owner with an unactionable message, so pass a
+      // bounded server message through and keep the generic text otherwise.
+      const reason = typeof error?.message === 'string' && error.status >= 400 && error.status < 500 && error.message.length <= 300 ? ` ${error.message}` : '';
+      throw new Error(`Trade creation could not be confirmed.${reason} Refresh and check saved trades before resubmitting. Your ticket has been kept.`);
+    }
+  });
+  if (createdId && state.auth?.authenticated) {selectTab('proposals',true);document.getElementById('trade-' + createdId)?.focus();}
+  else if (!$('error').hidden) $('error').focus();
+}
+
+async function decideTrade(intent, decision) {
+  if (!tradeAvailable() || state.busy || state.loading || state.authBusy || !['approve', 'decline'].includes(decision) || tradeStatus(intent) !== 'PENDING') return;
+  const current = state.intents.find(item => item.id === intent.id);
+  if (!current || current.payloadHash !== intent.payloadHash || tradeStatus(current) !== 'PENDING' || !sameTradePayload(current.payload, intent.payload) || !sameTradeEvidence(current.evidence, intent.evidence)) return;
+  if (decision === 'approve' && (!currentTradingPolicy() || !state.trading.enabled || intent.policyVersion !== state.trading.policyVersion || !currentTradeEvidence(intent) || !currentTradeEvidence(current) || !approvedProtectionTerms(current))) return;
+  await perform(async () => {
+    try {
+      const result = await api(`/api/trade-intents/${encodeURIComponent(intent.id)}/decision`, {decision,payloadHash:intent.payloadHash});
+      if (!validTradeIntent(result.intent) || result.intent.id !== intent.id || result.intent.payloadHash !== intent.payloadHash
+        || !sameTradePayload(result.intent.payload, intent.payload) || !sameTradeEvidence(result.intent.evidence, intent.evidence) || !validTrading(result.trading)
+        || (decision === 'decline' ? result.intent.state !== 'DECLINED' : ['PENDING', 'DECLINED'].includes(result.intent.state))) throw new Error('Unverified response');
+      state.trading = result.trading;
+      state.intents = state.intents.map(item => item.id === intent.id ? result.intent : item);
+      notify(tradeStatusText(result.intent));
+    } catch { throw new Error('The trade decision could not be confirmed. Refresh to check the saved order status before taking another action. Do not resubmit an uncertain order.'); }
+  });
+  if (!$('error').hidden) $('error').focus();
+  else if (state.auth?.authenticated) document.getElementById('trade-' + intent.id)?.focus();
+}
+
+async function activateTrading() {
+  if (!tradeAvailable() || state.busy || state.loading || state.authBusy || !state.trading.requiresCashOnlyActivation) return;
+  await perform(async () => {
+    try {
+      const result = await api('/api/trading/activate', {});
+      if (!validTrading(result.trading)) throw new Error('Unverified response');
+      state.trading = result.trading;
+      notify(result.trading.enabled ? 'Cash-only trading enabled. No order was sent.' : 'Account settings checked. Trading remains blocked; review the status above. No order was sent.');
+    } catch (error) {
+      const details = [], diagnostic = safeActivationDiagnostic(error?.activationDiagnostic);
+      if (diagnostic) details.push(`${diagnostic.stage} / ${diagnostic.code}`);
+      if (errorHTTPStatus(error?.status)) details.push(`HTTP ${error.status}`);
+      if (diagnostic && diagnostic.brokerStatus !== null) details.push(`broker HTTP ${diagnostic.brokerStatus}`);
+      throw new Error('Account setting changes could not be confirmed. Refresh to check trading availability before trying again.'
+        + (details.length ? ` Diagnostic: ${details.join('; ')}.` : ''));
+    }
+  });
+  if (!$('error').hidden) $('error').focus();
+  else if (!$('message').hidden) $('message').focus();
+}
+
+async function allowClaudeDrafts(enabled = true) {
+  if (!tradeAvailable() || state.busy || state.loading || state.authBusy || (enabled && !state.trading.enabled) || state.trading.claudeDraftsEnabled === enabled) return;
+  await perform(async () => {
+    try {
+      const result = await api('/api/trading/claude-access', {enabled});
+      if (!validTrading(result.trading) || result.trading.claudeDraftsEnabled !== enabled) throw new Error('Unverified response');
+      state.trading = result.trading;
+      notify(enabled ? 'Claude trade drafts are allowed. No order was sent. Only your explicit trade approval can submit an order.' : 'Claude account access and new trade drafts are disabled. Existing reviews and broker orders are unchanged.');
+    } catch (error) {
+      throw new Error('Claude access could not be confirmed. Refresh to check its saved status before trying again.'
+        + (errorHTTPStatus(error?.status) ? ` Diagnostic: HTTP ${error.status}.` : ''));
+    }
+  });
+  if (!$('error').hidden) $('error').focus();
+  else if (!$('message').hidden) $('message').focus();
+}
+
+function validProtection(value){
+  const number=value=>typeof value==='string'&&/^\d+(?:\.\d+)?$/.test(value)&&value.length<=50;
+  return value&&typeof value.automaticNewPositionProtection==='boolean'&&value.guaranteedFill===false&&Array.isArray(value.positions)&&value.positions.length<=500
+    &&value.positions.every(p=>p&&/^[A-Z][A-Z0-9.-]{0,14}$/.test(p.symbol)&&['none','partial','full','unknown'].includes(p.coverage)&&number(p.heldQty)&&[p.protectedQty,p.unprotectedQty].every(v=>v===null||number(v)))
+    &&(value.reviewedChildren===undefined||Array.isArray(value.reviewedChildren)&&value.reviewedChildren.length<=250&&value.reviewedChildren.every(validProtectiveChild))
+    &&(value.unresolvedProtection===undefined||healthCount(value.unresolvedProtection));
+}
+function validProtectiveChild(c){
+  return c&&uuid.test(c.id??'')&&uuid.test(c.parentId??'')&&typeof c.parentPayloadHash==='string'&&/^[a-f0-9]{64}$/i.test(c.parentPayloadHash)
+    &&typeof c.symbol==='string'&&/^[A-Z][A-Z0-9.-]{0,14}$/.test(c.symbol)&&tradePrice(c.stopPrice)
+    &&Number.isSafeInteger(c.qty)&&c.qty>0&&c.qty<=999999999&&Number.isFinite(c.filledQty)&&c.filledQty>=0&&c.filledQty<=c.qty
+    &&['CLAIMED','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED'].includes(c.state);
+}
+async function cancelReviewedProtection(child){
+  if(!tradeAvailable()||state.busy||state.loading||state.authBusy||!validProtectiveChild(child))return;
+  const current=state.protection?.reviewedChildren?.find(c=>c.id===child.id);
+  if(!current||current.parentPayloadHash!==child.parentPayloadHash||!['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(current.state))return;
+  await perform(async()=>{
+    const result=await api(`/api/trade-intents/${encodeURIComponent(child.parentId)}/cancel-protection`,{payloadHash:child.parentPayloadHash,protectionId:child.id});
+    if(!validTradeIntent(result.intent)||result.intent.id!==child.parentId||result.intent.payloadHash!==child.parentPayloadHash||!validProtectiveChild(result.protection)||result.protection.id!==child.id||result.protection.stopPrice!==child.stopPrice||!validTrading(result.trading))throw new Error('Stop cancellation could not be verified. Refresh before taking another action.');
+    state.trading=result.trading;state.protection.reviewedChildren=state.protection.reviewedChildren.map(c=>c.id===child.id?result.protection:c);
+    notify(result.cancel?.confirmed===true&&result.protection.state==='CANCELED'?'Alpaca confirmed this protective stop was canceled. Its unsold shares are now unprotected.':'Cancellation was requested but is not confirmed. The stop may still be active or have filled; refresh to check.');
+    state.nextRefreshAt=Date.now();
+  });
+}
+async function pauseTrading(){
+  if(!tradeAvailable()||state.busy||state.loading||state.authBusy)return;
+  const paused=state.trading.paused!==true;
+  await perform(async()=>{
+    const result=await api('/api/trading/pause',{paused,reason:paused?'Owner paused new orders in Trade Review.':'Owner resumed new orders in Trade Review.'});
+    if(!validTrading(result.trading)||result.trading.paused!==paused)throw new Error('Pause status could not be confirmed. Refresh before taking another action.');
+    state.trading=result.trading;notify(paused?'New order submission is paused. Existing broker orders remain active.':'Pause removed. Every new order still needs your approval and current checks.');
+  });
+}
+async function controlTrade(intent,action){
+  if(!tradeAvailable()||state.busy||state.loading||state.authBusy)return;
+  const current=state.intents.find(i=>i.id===intent.id);
+  if(!current||current.payloadHash!==intent.payloadHash)return;
+  const recovering=['confirm_not_submitted','acknowledge_discrepancy'].includes(action),route=recovering?'recover':action;
+  if(!['recover','reconcile','cancel'].includes(route))return;
+  const body={payloadHash:intent.payloadHash};
+  if(recovering){body.action=action;body.note='Owner requested the verified recovery action in Trade Review.';}
+  if(action==='acknowledge_discrepancy'){
+    const audit=state.orderAudits?.[intent.id];if(!audit?.discrepancy||(missingOrderAudit(audit)&&!canAcknowledgeNoSubmission(current)))return;body.auditId=audit.id;
+  }
+  if(action==='reconcile'&&state.noSubmissionProofs)delete state.noSubmissionProofs[intent.id];
+  await perform(async()=>{
+    const result=await api(`/api/trade-intents/${encodeURIComponent(intent.id)}/${route}`,body);
+    if(!validTradeIntent(result.intent)||result.intent.id!==intent.id||result.intent.payloadHash!==intent.payloadHash||!sameTradePayload(result.intent.payload,intent.payload)||!validTrading(result.trading))throw new Error('The order action could not be verified. Refresh and check Alpaca before taking another action.');
+    state.trading=result.trading;state.intents=state.intents.map(i=>i.id===intent.id?result.intent:i);
+    if(result.audit){
+      const a=result.audit,o=a.observation;
+      const noSubmission=verifiedNoSubmissionAudit(a);
+      if(!uuid.test(a.id)||!validTimestamp(a.observedAt)||typeof a.discrepancy!=='boolean'||!o||(!['order','missing','invalid'].includes(o.kind)&&!noSubmission)||(o.state!==undefined&&!tradeStates.has(o.state))||(o.filledQty!==undefined&&(!Number.isFinite(Number(o.filledQty))||Number(o.filledQty)<0)))throw new Error('Reconciliation evidence could not be verified. No discrepancy was acknowledged.');
+      if(noSubmission){state.noSubmissionProofs??={};state.noSubmissionProofs[intent.id]={audit:a,payloadHash:result.intent.payloadHash};}
+      else {state.orderAudits??={};state.orderAudits[intent.id]=a;}
+    }
+    notify(action==='cancel'&&result.intent.state!=='CANCELED'?'Cancellation requested or awaiting verification. Fills may still occur; refresh to check the broker result.':tradeStatusText(result.intent));
+  });
+}
+
+function detail(list, title, value) {
+  const cell = element('div');
+  cell.append(element('dt', '', title), element('dd', '', value));
+  list.append(cell);
+}
+
+function reviewText(title, text, risk = false) {
+  const section = element('div', risk ? 'review-text review-risk' : 'review-text');
+  section.append(element('h4', '', title), element('p', '', text));
+  return section;
+}
+
+function render() {
+  renderAuth();
+  selectTab(state.activeTab);
+  renderHealth();
+  renderBroker();
+  renderHoldings();
+  renderResearch();
+  renderTrades();
+  updateControls();
+  updateClocks();
+}
+
+function updateControls() {
+  $('refresh').disabled = state.loading || state.busy || state.authBusy;
+  updateNotificationState();
+  updateAuthControls();
+  updateTradeControls();
+  renderSecurity();
+}
+
+function updateClocks() {
+  updateHealthStatus();
+  if(state.renderedReadinessFresh!==readinessIsFresh())renderHealth();
+  document.querySelectorAll('time[data-trade-expires]').forEach((clock) => {
+    const remaining = Math.max(0, Math.floor((Date.parse(clock.dataset.tradeExpires) - Date.now()) / 1000));
+    clock.textContent = remaining > 0 ? `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')} remaining` : 'Review expired';
+  });
+  updateTradeControls();
+  if (document.visibilityState === 'visible' && state.auth?.authenticated && !state.offline && !state.loading && !state.busy && !state.authBusy
+      && Date.now() >= (state.nextRefreshAt ?? Infinity)) void load();
+}
+
+async function load() {
+  if (state.loading || state.authBusy) return;
+  const generation=connectivityGeneration;
+  const connectionChanged=()=>generation!==connectivityGeneration||state.offline||navigator.onLine===false;
+  state.loading = true;
+  state.nextRefreshAt = Date.now() + 30_000;
+  $('trade-intents').setAttribute('aria-busy', 'true');
+  updateControls();
+  try {
+    const auth = await api('/api/auth/status');
+    if(connectionChanged()){state.ready=false;return;}
+    if (typeof auth.enrolled !== 'boolean' || typeof auth.authenticated !== 'boolean') throw new Error('Sign-in status could not be verified. Please refresh.');
+    state.auth = auth;
+    if (!auth.authenticated) {
+      clearPrivateState();
+      notify('', true);
+      return;
+    }
+    const [session, research, broker, trades, health] = await Promise.all([
+      api('/api/session'),
+      api('/api/research').then((data) => ({ data })).catch((error) => ({ error })),
+      api('/api/broker').then((data) => ({ data })).catch((error) => ({ error })),
+      api('/api/trade-intents').then((data) => ({ data })).catch((error) => ({ error })),
+      api('/api/health').then((data) => ({ data })).catch(() => ({ error: true })),
+    ]);
+    if(connectionChanged()){state.ready=false;return;}
+    // A research- or broker-only 401 may arrive while other reads succeed. Never
+    // restore private data after api() has revoked the local session state.
+    if (!state.auth?.authenticated) throw new Error('Your session expired. Sign in again to view your inbox.');
+    if (!session || typeof session.user?.name !== 'string' || !session.user.name.trim() || session.user.name.length > 100
+      || !(session.vapidPublicKey === null || (typeof session.vapidPublicKey === 'string' && session.vapidPublicKey.length <= 256))) {
+      throw new Error('The service returned an unverified session. Review is disabled until it can be verified.');
+    }
+    state.session = session;
+    state.healthError = Boolean(health.error || !validHealth(health.data));
+    if (!state.healthError) state.health = health.data;
+    if (trades.error || !validTrading(trades.data?.trading) || !Array.isArray(trades.data?.intents)) {
+      state.trading = null;
+      state.tradeError = 'Trade status could not be verified. Saved details may be stale. Refresh before taking action.';
+      state.tradeWarning = '';
+    } else {
+      state.trading = trades.data.trading;
+      // Show every card that verifies. Dropping the whole list because one row
+      // failed made real pending proposals invisible with no explanation.
+      const verified = trades.data.intents.filter(validTradeIntent), hidden = trades.data.intents.length - verified.length;
+      state.intents = verified;
+      state.hiddenIntents = hidden;
+      state.protection = validProtection(trades.data.protection) ? trades.data.protection : null;
+      if(Array.isArray(trades.data.executionAudits)){
+        state.orderAudits={};
+        for(const a of trades.data.executionAudits.slice(0,25))if(a&&uuid.test(a.id)&&uuid.test(a.intentId)&&validTimestamp(a.observedAt)&&a.discrepancy===true&&a.observation&&['order','missing','invalid'].includes(a.observation.kind)&&(a.observation.state===undefined||tradeStates.has(a.observation.state))&&(a.observation.filledQty===undefined||(/^\d+(?:\.\d+)?$/.test(a.observation.filledQty)&&a.observation.filledQty.length<=50))){
+          const previous=state.orderAudits[a.intentId];
+          // A missing-order lookup must never hide a separate unresolved broker
+          // order or invalid observation, regardless of the response ordering.
+          if(!previous||(missingOrderAudit(previous)&&!missingOrderAudit(a)))state.orderAudits[a.intentId]=a;
+        }
+      }
+      state.tradeError = '';
+      state.tradeWarning = hidden ? `${hidden} saved trade${hidden===1?'':'s'} could not be verified and ${hidden===1?'is':'are'} hidden. The trades shown below are unaffected and can still be approved.` : '';
+    }
+    if (research.error) state.researchError = `Research could not be refreshed: ${research.error.message} Previously loaded notes may be stale.`;
+    else if (!Array.isArray(research.data?.reports) || !research.data.reports.every(validResearchReport)) state.researchError = 'The research response could not be verified. Previously loaded notes may be stale.';
+    else {
+      state.reports = research.data.reports;
+      state.researchError = '';
+      state.researchUpdatedAt = Date.now();
+    }
+    // Never display broker error bodies or retain balances after a failed read.
+    if (broker.error || !validBrokerSnapshot(broker.data)) {
+      state.broker = null;
+      state.brokerError = 'Account snapshot is unavailable. Refresh to try again.';
+      clearPortfolioHistory();
+    } else {
+      const previousSession=state.broker?.displaySession,nextSession=broker.data.displaySession;
+      if(previousSession&&nextSession&&(previousSession.basis!==nextSession.basis||nextSession.basis==='regular_close'&&previousSession.asOf!==nextSession.asOf)){
+        clearPortfolioHistory();state.holdingHistoryCache={};
+      }
+      state.broker = broker.data;
+      state.brokerError = '';
+    }
+    state.ready = true;
+    state.offline = false;
+    void prepareServiceWorker();
+    notify('', true);
+  } catch (error) {
+    if(connectionChanged()){state.ready=false;return;}
+    state.ready = false;
+    if (state.auth?.authenticated) state.tradeError = 'Trade status could not be verified. Saved details may be stale. Refresh before taking action.';
+    notify(error.message, true);
+  } finally {
+    const failed = !state.ready || state.healthError || state.tradeError || state.brokerError || state.researchError;
+    state.refreshFailures = failed ? Math.min(4, (state.refreshFailures ?? 0) + 1) : 0;
+    state.nextRefreshAt = Date.now() + Math.min(300_000, 30_000 * 2 ** state.refreshFailures);
+    state.loading = false;
+    $('trade-intents').setAttribute('aria-busy', 'false');
+    render();
+    if(state.expandedHolding)void loadHoldingDetails(state.expandedHolding);
+    void loadHoldingHistory();
+    void loadPortfolioHistory();
+    if(generation!==connectivityGeneration&&!state.offline&&!state.busy&&!state.authBusy)void load();
+  }
+}
+
+async function perform(action) {
+  if (!state.ready || state.busy || state.loading || state.authBusy) return;
+  state.busy = true;
+  notify('');
+  notify('', true);
+  updateControls();
+  let failure = '';
+  try { await action(); } catch (error) { failure = error.message; }
+  finally {
+    await load();
+    state.busy = false;
+    updateControls();
+    if (failure) notify(failure, true);
+  }
+}
+
+function validPushCounts(result) {
+  return result && Number.isInteger(result.accepted) && result.accepted >= 0 && Number.isInteger(result.failed) && result.failed >= 0;
+}
+
+function pushFailureDetails(result) {
+  if (!Array.isArray(result?.failures)) return '';
+  // Match the server's finite diagnostic vocabulary. Never reflect a provider
+  // body, URL, arbitrary exception name or other unverified server text.
+  const providerCodes = new Set(['BadTtl','BadUrgency','BadWebPushRequest','BadWebPushTopic','VapidPkHashMismatch','IdleTimeout','BadAuthorizationHeader','BadJwtToken','BadVapidPublicKey','BadPath','MethodNotAllowed','PayloadTooLarge','TooManyRequests','InternalServerError','ServiceUnavailable','Shutdown','Unregistered','BadWebPushToken','Unspecified']);
+  const runtimeCodes = new Set(['OperationError','DataError','TypeError','TimeoutError','AbortError','InvalidAccessError','NotSupportedError','Unspecified']);
+  const details = [];
+  for (const failure of result.failures.slice(0, 5)) {
+    if (failure?.stage === 'push' && Number.isInteger(failure.status) && failure.status >= 300 && failure.status <= 599 && providerCodes.has(failure.code)) {
+      details.push(`push: HTTP ${failure.status} ${failure.code}`);
+    } else if (['prepare', 'transport'].includes(failure?.stage) && failure.status === null && runtimeCodes.has(failure.code)) {
+      details.push(`${failure.stage}: ${failure.code}`);
+    }
+  }
+  return details.length ? ` Details: ${details.join('; ')}.` : '';
+}
+
+function pushOutcome(result) {
+  if (result?.unavailable) return 'Notifications are not configured yet. No push was sent.';
+  if (!validPushCounts(result)) return 'Push status is unknown. Check your phone before trying again.';
+  if (result.accepted > 0) return `Accepted by the push service for ${result.accepted} device${result.accepted === 1 ? '' : 's'}. Check your phone to confirm receipt.${result.failed ? ' Some notification attempts failed.' + pushFailureDetails(result) : ''}`;
+  if (result.failed > 0) return 'The notification attempt failed. No phone delivery is confirmed.' + pushFailureDetails(result);
+  return 'No notification subscriptions are available. Open this app from your Home Screen and enable notifications first.';
+}
+
+function standalone() {
+  return window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+}
+
+function pushSupported() {
+  return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
+}
+
+function setPushStage(stage) {
+  state.pushStage = stage;
+  updateNotificationState();
+}
+
+function pushFailure(stage, error) {
+  // Browser and server error messages can contain device URLs. Only expose a
+  // known error category, never a raw message, endpoint or encryption key.
+  const names = ['NotAllowedError', 'SecurityError', 'NotSupportedError', 'AbortError', 'InvalidStateError', 'NetworkError', 'TypeError'];
+  const name = names.includes(error?.name) ? ` (${error.name})` : '';
+  const message = `${stage} failed${name}. No phone delivery is confirmed.`;
+  setPushStage(message);
+  return new Error(message);
+}
+
+function updateNotificationState() {
+  let message = 'Checking notification setup…';
+  let enabled = false;
+  const configured = typeof state.session?.vapidPublicKey === 'string' && state.session.vapidPublicKey.length > 0;
+  if (!state.ready) message = 'Sign-in and a connection are needed to set up alerts.';
+  else if (!configured) message = 'Notifications are not configured yet. You can still review saved trades here.';
+  else if (!pushSupported()) message = 'Push is unavailable in this browser. Use Safari and add this app to your Home Screen.';
+  else if (!standalone()) message = 'Open Trade Review from your Home Screen to enable alerts.';
+  else if (Notification.permission === 'denied') message = 'Notifications are blocked. Allow Trade Review notifications in iPhone Settings, then reopen the app.';
+  else if (state.pushError) message = state.pushError;
+  else if (!state.registration) message = 'Preparing notifications. If this persists, reload the app.';
+  else if (state.subscription && state.pushSyncedAt>0 && Notification.permission === 'granted') {
+    message = 'This browser has a saved notification subscription. Send a test to check phone delivery.';
+    enabled = true;
+  } else message = 'Ready to ask your permission. Tap Enable notifications below.';
+  $('notification-status').textContent = message;
+  $('notification-dot').classList.toggle('ready', enabled);
+  $('enable-notifications').textContent = state.subscription ? 'Reconnect notifications' : 'Enable notifications';
+  $('enable-notifications').disabled = !state.ready || state.busy || state.loading || state.authBusy || state.preparingPush || !configured || !pushSupported() || !standalone() || !state.registration || Notification.permission === 'denied';
+  $('send-test').disabled = !state.ready || state.busy || state.loading || state.authBusy || state.preparingPush || !configured || !enabled;
+  const permission = 'Notification' in window && ['default', 'granted', 'denied'].includes(Notification.permission) ? Notification.permission : 'unavailable';
+  const worker = state.registration?.active ? 'ready' : state.preparingPush ? 'pending' : 'unavailable';
+  $('notification-diagnostics').textContent = `Home Screen: ${standalone() ? 'yes' : 'no'}. Permission: ${permission}. Worker: ${worker}. Local subscription: ${state.subscription ? 'yes' : 'no'}. Last action: ${state.pushStage}.`;
+}
+
+function applicationServerKey(value) {
+  const bytes = atob(value.replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(bytes, (character) => character.charCodeAt(0));
+}
+function matchingPushKey(subscription) {
+  try {
+    const expected=applicationServerKey(state.session.vapidPublicKey);
+    const actual=new Uint8Array(subscription?.options?.applicationServerKey||[]);
+    return actual.length===expected.length&&actual.every((byte,i)=>byte===expected[i]);
+  } catch { return false; }
+}
+
+async function prepareServiceWorker() {
+  if (!state.auth?.authenticated || !state.ready || state.offline || !pushSupported() || state.preparingPush || Date.now()-state.pushCheckedAt<60000) return;
+  state.pushCheckedAt=Date.now();
+  state.preparingPush = true;
+  let stage = 'Preparing worker';
+  try {
+    if(!state.registration){
+      setPushStage(stage);
+      await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      let timer;
+      try {state.registration=await Promise.race([navigator.serviceWorker.ready,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Worker unavailable')),12000);})]);}
+      finally{clearTimeout(timer);}
+    }
+    if(!state.auth?.authenticated||!state.ready||state.offline)return;
+    stage = 'Checking local subscription';
+    state.subscription = await state.registration.pushManager.getSubscription();
+    if(!state.auth?.authenticated||!state.ready||state.offline)return;
+    if(state.subscription&&Notification.permission==='granted'&&standalone()){
+      state.pushSyncedAt=0;
+      if(!matchingPushKey(state.subscription)){
+        state.pushError='Notification keys changed or could not be verified. Tap Reconnect notifications to repair this device.';
+        setPushStage('Reconnect notifications required; no alert sent');
+        return;
+      }
+      stage='Saving subscription';
+      const saved=await api('/api/subscriptions',state.subscription.toJSON());
+      if(saved?.ok!==true)throw new Error('Subscription not confirmed');
+      if(!state.auth?.authenticated||!state.ready||state.offline)return;
+      const recovering=Boolean(state.pushError)||!state.pushStage.includes('delivery unconfirmed');
+      state.pushSyncedAt=Date.now();state.pushError='';
+      if(recovering)setPushStage('Subscription saved; delivery unconfirmed');
+    }else{
+      state.pushSyncedAt=0;state.pushError='';
+      setPushStage('Setup checked; no alert sent');
+    }
+  } catch (error) {
+    state.pushSyncedAt=0;
+    pushFailure(stage, error);
+    state.pushError = 'Notification setup is unavailable. Reload after checking your connection and sign-in.';
+  } finally {
+    state.preparingPush = false;
+    updateNotificationState();
+  }
+}
+
+$('refresh').addEventListener('click', () => void load());
+$('trade-create').addEventListener('click', () => void createTrade());
+$('trade-clear').addEventListener('click', () => { if (!state.busy && !state.loading && !state.authBusy) clearTradeTicket(); });
+$('trading-activate').addEventListener('click', () => void activateTrading());
+$('claude-drafts-enable').addEventListener('click', () => void allowClaudeDrafts());
+$('claude-drafts-disable').addEventListener('click', () => void allowClaudeDrafts(false));
+$('trading-pause').addEventListener('click', () => void pauseTrading());
+$('sign-in').addEventListener('click', () => void authenticate(false));
+$('create-passkey').addEventListener('click', () => void authenticate(true));
+$('sign-out').addEventListener('click', () => void signOut());
+$('security-refresh').addEventListener('click', () => void loadSecurity());
+$('security-add').addEventListener('click', () => void securityAction('add'));
+$('security-recovery-create').addEventListener('click', () => void securityAction('recovery'));
+$('security-logout-all').addEventListener('click', () => void signOut(true));
+$('recover-passkey').addEventListener('click', () => void recoverPasskey());
+$('setup-code').addEventListener('input', updateAuthControls);
+$('setup-code').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') { event.preventDefault(); void authenticate(true); }
+});
+$('send-test').addEventListener('click', () => void perform(async () => {
+  setPushStage('Sending test');
+  try {
+    const result = await api('/api/notifications/test', {});
+    const valid = validPushCounts(result);
+    const outcome = !valid || result.unavailable ? 'Push result unavailable; delivery unconfirmed' : result.accepted > 0 ? 'Accepted by push service; delivery unconfirmed' : result.failed > 0 ? 'Push attempt failed; delivery unconfirmed' : 'No saved subscriptions; no alert sent';
+    setPushStage(outcome + (valid && !result.unavailable && result.failed > 0 ? pushFailureDetails(result) : ''));
+    notify(pushOutcome(result));
+  } catch (error) { throw pushFailure('Sending test', error); }
+}));
+$('enable-notifications').addEventListener('click', () => {
+  if (!state.ready || state.busy || state.loading || state.authBusy || !pushSupported() || !standalone() || !state.registration) return;
+  // Request in the click handler, before any network call, to retain user activation.
+  let permission;
+  let stage = 'Requesting permission';
+  setPushStage(stage);
+  try { permission = Notification.requestPermission(); }
+  catch (error) { notify(pushFailure(stage, error).message, true); return; }
+  void perform(async () => {
+    try {
+      if (await permission !== 'granted') {
+        setPushStage('Permission not granted; no alert sent');
+        notify('Notifications were not enabled. Allow them in Settings before trying again.', true);
+        return;
+      }
+      stage = 'Checking local subscription';
+      setPushStage(stage);
+      let subscription = await state.registration.pushManager.getSubscription();
+      if(subscription&&!matchingPushKey(subscription)){
+        stage='Reconnecting subscription';setPushStage(stage);
+        if(!await subscription.unsubscribe())throw new Error('Subscription reset was not confirmed');
+        subscription=null;state.subscription=null;state.pushSyncedAt=0;
+      }
+      if (!subscription) {
+        stage = 'Subscribing';
+        setPushStage(stage);
+        subscription = await state.registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: applicationServerKey(state.session.vapidPublicKey) });
+      }
+      state.subscription = subscription;
+      stage = 'Saving subscription';
+      setPushStage(stage);
+      state.pushCheckedAt=Date.now();state.pushSyncedAt=0;
+      if((await api('/api/subscriptions', subscription.toJSON()))?.ok!==true)throw new Error('Subscription not confirmed');
+      state.pushSyncedAt=Date.now();
+      state.pushError = '';
+      setPushStage('Subscription saved; delivery unconfirmed');
+      notify('Notification subscription saved. Send a test and check your iPhone to confirm it arrives.');
+    } catch (error) { throw pushFailure(stage, error); }
+  });
+});
+document.addEventListener('visibilitychange', () => {
+  if(document.visibilityState!=='visible')disposeExpandedChart();
+  if (document.visibilityState === 'visible' && !state.busy && !state.authBusy) void load();
+});
+navigator.serviceWorker?.addEventListener?.('message', event => {
+  if (event.data?.type !== 'trade-review-refresh') return;
+  state.nextRefreshAt = Date.now();
+  if (document.visibilityState === 'visible' && state.auth?.authenticated && !state.offline && !state.loading && !state.busy && !state.authBusy) void load();
+});
+window.addEventListener('online', () => {
+  state.offline = false;
+  if (!state.busy && !state.authBusy) void load();
+});
+window.addEventListener('offline', () => {
+  connectivityGeneration++;
+  for(const [symbol,entry]of Object.entries(state.holdingDetails))if(entry.loading)delete state.holdingDetails[symbol];
+  for(const [key,entry]of Object.entries(state.holdingHistoryCache))if(entry.loading)delete state.holdingHistoryCache[key];
+  for(const [key,entry]of Object.entries(state.portfolioHistoryCache))if(entry.loading)delete state.portfolioHistoryCache[key];
+  state.ready = false;
+  state.offline = true;
+  notify('You are offline. Decisions are disabled until the saved status can be refreshed.', true);
+  updateResearchStatus();
+  renderBroker();
+  renderHoldings();
+  renderTrades();
+  renderHealth();
+  updateControls();
+});
+setInterval(updateClocks, 1000);
+void load();

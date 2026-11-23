@@ -1,0 +1,929 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { database } from './db.mjs';
+import { createLiveTradingService } from '../src/live-trading.mjs';
+import { createTradeIntentStore, hashTradeIntent, hashTradeProposalPayload, tradeClientOrderIdFor, tradeOrderAmounts } from '../src/trade-intents.mjs';
+import { LIVE_POLICY,CASH_ONLY_ACTIVATION_VERSION } from '../src/live-risk.mjs';
+import {effectiveLivePolicy} from '../src/transition-policy.mjs';
+import { AlpacaError } from '../src/alpaca.mjs';
+
+const NOW=Date.parse('2026-11-16T17:00:00.000Z');
+const copy=value=>structuredClone(value);
+const payload=()=>({order:{symbol:'AAPL',side:'buy',qty:'1',limitPrice:'100.00',timeInForce:'day'},protection:{type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false},
+ rationale:'Synthetic reviewed test.',risk:'No performance guarantee.',sources:[{title:'SEC',url:'https://www.sec.gov/'}]});
+function harness(changes={}){
+ const db=database(),calls=[];
+ db.prepare("INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES('protection','',1,'OK',?,?,0)").bind(changes.now??NOW,changes.now??NOW).run();
+ const state={now:NOW,account:{id:'live-account',status:'ACTIVE',currency:'USD',cash:'10000',equity:'10000',non_marginable_buying_power:'10000',short_market_value:'0',multiplier:'4',trading_blocked:false,account_blocked:false,trade_suspended_by_user:false},
+  config:{max_margin_multiplier:'4',no_shorting:false,max_options_trading_level:2},positions:[],orders:[],sent:new Map(),accountReads:0,...changes};
+ const env={DB:db,ALPACA_READ_KEY:'fixture-key',ALPACA_READ_SECRET:'fixture-secret',ALPACA_READ_MODE:'live',ALPACA_EXPECTED_ACCOUNT_ID:'live-account',LIVE_TRADING_ENABLED:'true',LEGACY_WRITER_STOPPED_AT:'2026-11-16T14:00:00.000Z'};
+ const clientFactory=options=>{
+  const record=method=>calls.push({method,privileged:options.allowLiveSubmission===true});
+  return {mode:options.mode,accountId:options.expectedAccountId,
+   async getAccount(){record('account');state.accountReads++;state.onAccount?.();return copy(state.account);},
+   async getAccountConfiguration(){record('configuration');state.onConfiguration?.();return copy(state.config);},
+   async setCashOnlyConfiguration(){record('PATCH');assert.equal(options.allowLiveSubmission,true);if(state.patchError)throw state.patchError;state.config={...state.config,max_margin_multiplier:'1',no_shorting:true,max_options_trading_level:0};state.account.multiplier='1';return copy(state.config);},
+   async getPositions(){record('positions');return copy(state.positions);},
+   async getOrders(options={}){if(options.status==='closed'){record('closed-orders');if(state.closedError)throw state.closedError;return copy(state.closedOrders??[]);}record('orders');state.onOrders?.();return copy(state.orders);},
+   async getAsset(symbol){record('asset');return {symbol,class:'us_equity',exchange:'NASDAQ',status:'active',tradable:true,fractionable:true};},
+   async getLatestQuotes(symbols){record('quotes');const quoteTime=state.quoteSequence?.length?state.quoteSequence.shift():state.quoteTimestamp??new Date(state.now-(state.quoteAgeMs??0)).toISOString();return Object.fromEntries(symbols.map(symbol=>{const price=state.quotePrice?.[symbol]??100;return [symbol,{bp:price-.01,ap:price,t:quoteTime,...state.quoteValues?.[symbol]}];}));},
+   async getClock(){record('clock');return {is_open:state.isOpen??true,timestamp:state.clockTimestamp??new Date(state.now).toISOString(),next_close:state.nextClose??'2026-11-16T21:00:00.000Z',next_open:'2026-11-17T14:30:00.000Z'};},
+   async submitLimitOrder(order){record('POST');assert.equal(options.allowLiveSubmission,true);const response={...order,id:'broker-'+state.sent.size,filled_qty:'0',status:'new',asset_class:'us_equity',order_class:'simple'};state.sent.set(order.client_order_id,response);if(state.submitError)throw state.submitError;return copy(response);},
+   async submitProtectiveStop(order){record('STOP');const response={...order,id:'stop-'+state.sent.size,filled_qty:'0',filled_avg_price:null,status:'new',asset_class:'us_equity',order_class:'simple',limit_price:null};state.sent.set(order.client_order_id,response);state.orders.push(response);return copy(response);},
+   async getOrderByClientId(id){record('lookup');return copy(state.sent.get(id)??null);},
+   async cancelOrder(id){record('DELETE');assert.equal(options.allowLiveSubmission,true);assert.ok([...state.sent.values()].some(order=>order.id===id));return {accepted:true};}
+  };
+ };
+ const service=()=>createLiveTradingService(env,{now:()=>state.now,clientFactory});
+ return {db,env,state,calls,service,close:()=>db.close(),writes:()=>calls.filter(c=>['POST','PATCH'].includes(c.method))};
+}
+
+// The turnover allowance paces Claude's orders only, so a test that exercises
+// it must mark its intents as Claude-drafted the way the MCP path does.
+async function markClaude(h,intent){
+ await h.db.prepare("INSERT OR IGNORE INTO claude_trade_receipts(owner,account_id,mode,request_key,payload_hash,intent_id) VALUES('owner','live-account','live',?,?,?)")
+  .bind('req-'+intent.id.slice(0,20),intent.payloadHash,intent.id).run();
+ return intent;
+}
+const TRANSITION_START=Date.parse('2026-11-18T14:45:00.000Z'),TRANSITION_END=Date.parse('2026-11-18T17:00:00.000Z');
+function installTransition(h){h.env.LIVE_TRANSITION_CONFIG=JSON.stringify({id:'transition-20261118-noon-v1',accountId:'live-account',activatedAt:'2026-11-18T14:45:00.000Z',startsAt:'2026-11-18T14:45:00.000Z',expiresAt:'2026-11-18T17:00:00.000Z',inventoryHash:'a'.repeat(64),snapshotAt:'2026-11-18T14:44:59.000Z',inventory:[{symbol:'ARCC',maxQty:'20'}]});}
+async function transitionHarness(at=TRANSITION_START){const h=harness({now:at,nextClose:'2026-11-18T21:00:00.000Z'});await h.service().activate();installTransition(h);return h;}
+test('operator transition reuses base activation and binds status, contexts and cards to selected limits',async()=>{
+ const h=await transitionHarness();try{
+  h.state.positions=[{symbol:'ARCC',qty:'20',qty_available:'20',market_value:'2000'}];
+  const status=await h.service().status(),policy=effectiveLivePolicy(h.env,h.state.now);assert.equal(status.enabled,true);assert.equal(status.requiresCashOnlyActivation,false);assert.equal(status.policyVersion,policy.version);
+  assert.equal(status.limits.namePercent,10);assert.equal(status.limits.dailyTurnoverPercent,120);assert.equal(status.limits.slicePercent,10);assert.equal(status.limits.minIntervalMinutes,0);
+  assert.deepEqual(status.transition,{id:'transition-20261118-noon-v1',active:true,activatedAt:'2026-11-18T14:45:00.000Z',expiresAt:'2026-11-18T17:00:00.000Z',inventoryHash:'a'.repeat(64)});
+  assert.doesNotMatch(JSON.stringify(status),/live-account|maxQty|"inventory"/);
+  const context=await h.service().context(['AAPL','ARCC']);assert.equal(context.limits.dailyTurnoverPercent,120);assert.equal(context.drafting.turnover.released,'12000.00');assert.equal(context.drafting.turnover.sliceMaximum,'1000.00');
+  assert.equal(context.drafting.symbols[0].buyMaximumNotional,'1000.00');assert.equal(context.drafting.symbols[0].sellAvailableQty,'0');assert.deepEqual(context.drafting.symbols[0].sellBlockers,['TRANSITION_INVENTORY']);
+  assert.ok(context.drafting.symbols[1].blockers.includes('TRANSITION_ORIGINAL_BUY'));assert.equal(context.drafting.symbols[1].sellAvailableQty,'20');
+  const data=payload();data.order.qty='9';const saved=await h.service().create(data);assert.equal(saved.intent.policyVersion,policy.version);
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});assert.equal(result.intent.state,'ACKNOWLEDGED');assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
+  assert.equal((await h.db.prepare('SELECT policy_version FROM live_trading_activation').first()).policy_version,CASH_ONLY_ACTIVATION_VERSION);
+ }finally{h.close();}
+});
+test('old base pending cards cannot inherit transition allowances',async()=>{
+ const h=harness({now:TRANSITION_START,nextClose:'2026-11-18T21:00:00.000Z'});try{
+  await h.service().activate();const saved=await h.service().create(payload());installTransition(h);
+  await assert.rejects(h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash}));assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+test('exact noon rejects cached transition approval and restores base limits without reactivation',async()=>{
+ const h=await transitionHarness(TRANSITION_END-1000);try{
+  const saved=await h.service().create(payload());h.state.now=TRANSITION_END;await h.service().reconcileAll();
+  await assert.rejects(h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash}));const status=await h.service().status();
+  assert.equal(status.policyVersion,LIVE_POLICY.version);assert.equal(status.enabled,true);assert.equal(status.requiresCashOnlyActivation,false);assert.equal(status.transition,undefined);assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+test('policy crossing noon during broker reads rejects dispatch before any POST',async()=>{
+ const h=await transitionHarness(TRANSITION_END-1000);try{
+  const saved=await h.service().create(payload());let reads=0;h.state.onOrders=()=>{if(++reads===2)h.state.now=TRANSITION_END;};
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});assert.equal(result.intent.state,'REJECTED');assert.equal(result.intent.reason,'POLICY_CHANGED');assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+test('context crossing transition boundary fails instead of mixing selected policy versions',async()=>{
+ const h=await transitionHarness(TRANSITION_END-1);try{
+  h.state.onOrders=()=>{h.state.now=TRANSITION_END;};await assert.rejects(h.service().context(['AAPL']),error=>error.code==='POLICY_CHANGED');assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+test('turnover spent during transition carries into base daily pacing after noon',async()=>{
+ const h=await transitionHarness();try{
+  const data=payload();data.order.qty='10';const saved=await h.service().create(data);await markClaude(h,saved.intent);const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});assert.equal(result.intent.state,'ACKNOWLEDGED');
+  const order=[...h.state.sent.values()][0];Object.assign(order,{status:'canceled'});h.state.now=TRANSITION_END;await h.service().reconcileAll();await h.service().maintainProtection();
+  const context=await h.service().context(['MSFT']);assert.equal(context.limits.dailyTurnoverPercent,20);assert.equal(context.drafting.turnover.spent,'1000.00');assert.equal(context.drafting.turnover.remaining,'1000.00');assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
+ }finally{h.close();}
+});
+test('draft transition inventory checks preserve nine-decimal broker quantities',async()=>{
+ const h=await transitionHarness();try{
+  const c=JSON.parse(h.env.LIVE_TRANSITION_CONFIG);c.inventory=[{symbol:'ARCC',maxQty:'200000000.000000001'}];h.env.LIVE_TRANSITION_CONFIG=JSON.stringify(c);h.state.positions=[{symbol:'ARCC',qty:'200000000.000000002',qty_available:'1',market_value:'100'}];
+  const context=await h.service().context(['ARCC']);assert.equal(context.drafting.symbols[0].sellAvailableQty,'0');assert.deepEqual(context.drafting.symbols[0].sellBlockers,['TRANSITION_INVENTORY']);
+ }finally{h.close();}
+});
+test('journal work crossing exact noon cannot dispatch a previously validated transition order',async()=>{
+ const h=await transitionHarness(TRANSITION_END-1);try{
+  const saved=await h.service().create(payload()),prepare=h.db.prepare.bind(h.db);let crossed=false;
+  h.env.DB={...h.db,prepare(sql){const statement=prepare(sql);if(sql.startsWith('UPDATE trade_intents SET dispatch_started_at=')){const first=statement.first.bind(statement);statement.first=async()=>{const result=await first();crossed=true;h.state.now=TRANSITION_END;return result;};}return statement;}};
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});assert.equal(crossed,true);assert.equal(result.intent.state,'REJECTED');assert.equal(result.intent.reason,'STALE_DATA');assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+for(const temporary of [false,true])test(`journal work crossing the official close buffer cannot dispatch a validated ${temporary?'transition':'base'} order`,async()=>{
+ const boundary=Date.parse('2026-11-18T16:00:00.000Z'),h=temporary?await transitionHarness(boundary-1):harness({now:boundary-1,nextClose:'2026-11-18T16:30:00.000Z'});try{
+  if(!temporary)await h.service().activate();h.state.nextClose='2026-11-18T16:30:00.000Z';
+  const saved=await h.service().create(payload()),prepare=h.db.prepare.bind(h.db);let crossed=false;
+  h.env.DB={...h.db,prepare(sql){const statement=prepare(sql);if(sql.startsWith('UPDATE trade_intents SET dispatch_started_at=')){const first=statement.first.bind(statement);statement.first=async()=>{const result=await first();crossed=true;h.state.now=boundary;return result;};}return statement;}};
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});assert.equal(crossed,true);assert.equal(result.intent.state,'REJECTED');assert.equal(result.intent.reason,'STALE_DATA');assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+test('transition fills remain lookup-reconcilable and protected after expiry without transition configuration',async()=>{
+ const h=await transitionHarness(TRANSITION_END-1000);try{
+  const saved=await h.service().create(payload()),submitted=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];h.state.now=TRANSITION_END;delete h.env.LIVE_TRANSITION_CONFIG;
+  await h.service().reconcileAll();assert.ok(h.calls.filter(c=>c.method==='lookup').every(c=>!c.privileged));const maintained=await h.service().maintainProtection();assert.equal(maintained.healthy,true);assert.equal(maintained.protection.state,'ACKNOWLEDGED');
+  const stops=[...h.state.sent.values()].filter(order=>order.type==='stop');assert.equal(stops.length,1);assert.equal(stops[0].qty,'1');assert.equal(stops[0].stop_price,'95.00');assert.equal(stops[0].time_in_force,'gtc');assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
+  await h.service().maintainProtection();assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+ }finally{h.close();}
+});
+test('temporary turnover does not expand ten pending cards',async()=>{
+ const h=await transitionHarness();try{
+  for(let i=0;i<10;i++)await h.service().create({...payload(),rationale:`Distinct transition card ${i}.`});
+  await assert.rejects(h.service().create({...payload(),rationale:'Eleventh transition card.'}),error=>error.code==='PENDING_LIMIT');assert.equal((await h.db.prepare("SELECT COUNT(*) AS n FROM trade_intents WHERE state='PENDING'").first()).n,10);assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+
+test('missing configuration returns a safe disabled status without broker calls',async()=>{
+ const service=createLiveTradingService({}, {now:()=>NOW,clientFactory:()=>assert.fail('No broker client without credentials')});
+ const status=await service.status();
+ assert.equal(status.configured,false);assert.equal(status.enabled,false);assert.equal(status.mode,'live');
+ assert.ok(status.blockReasons.length);assert.equal(status.policyVersion,LIVE_POLICY.version);
+ assert.doesNotMatch(JSON.stringify(status),/fixture-secret|live-account/);
+});
+test('intent origin comes only from its durable machine receipt across create, list and owner decisions',async()=>{
+ const h=harness();try{
+  await h.service().activate();const manualPayload={...payload(),rationale:'Claude-like words are not provenance.'},manual=await h.service().create(manualPayload);
+  assert.equal(manual.intent.origin,'manual');
+  const data={...payload(),rationale:'Manual-looking words do not erase the machine receipt.'},context=await h.service().context(['AAPL']);
+  const machine=await h.service().create(data,{requestKey:'origin-fixture',contextReceiptId:context.contextReceipt.contextReceiptId,requestHash:await hashTradeProposalPayload(data,context.contextReceipt.contextReceiptId)});
+  assert.equal(machine.intent.origin,'claude');
+  const listed=await h.service().list();assert.equal(listed.intents.find(i=>i.id===manual.intent.id).origin,'manual');assert.equal(listed.intents.find(i=>i.id===machine.intent.id).origin,'claude');
+  const declined=await h.service().decide(machine.intent.id,{decision:'decline',payloadHash:machine.intent.payloadHash});assert.equal(declined.intent.origin,'claude');
+  assert.equal((await h.service().decide(machine.intent.id,{decision:'decline',payloadHash:machine.intent.payloadHash})).intent.origin,'claude');
+ }finally{h.close();}
+});
+test('list enriches exact fills using one optional closed-order read; failure preserves the journal and never submits',async()=>{
+ const h=harness();try{
+  await h.service().activate();const created=await h.service().create(payload());await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash});
+  const order=[...h.state.sent.values()][0];Object.assign(order,{status:'filled',filled_qty:'1',filled_avg_price:'100.00',filled_at:new Date(NOW+1000).toISOString()});h.state.closedOrders=[order];h.state.now=NOW+3000;
+  h.state.positions=[{symbol:'AAPL',qty:'1.5',qty_available:'1.5',market_value:'165',current_price:'110.00',avg_entry_price:'80'}];
+  const before=h.calls.filter(c=>c.method==='POST').length,listed=await h.service().list(),intent=listed.intents.find(i=>i.id===created.intent.id);
+  assert.equal(intent.state,'FILLED');assert.equal(intent.valuation.fillAveragePrice,'100.00');assert.equal(intent.valuation.filledAt,new Date(NOW+1000).toISOString());assert.equal(intent.valuation.priceChangeSinceFillPercent,10);
+  assert.equal(intent.valuation.attributableUnrealizedPl,null);assert.equal(h.calls.filter(c=>c.method==='closed-orders').length,1);
+  h.state.closedError=Error('private transport detail');const unavailable=await h.service().list();assert.equal(unavailable.intents[0].state,'FILLED');assert.equal(unavailable.intents[0].valuation.fillTimeStatus,'unavailable');
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,before);assert.doesNotMatch(JSON.stringify(unavailable),/private transport detail/);
+ }finally{h.close();}
+});
+test('an unavailable optional origin lookup cannot hide a durable approval result or cause another submission',async()=>{
+ const h=harness();try{
+  await h.service().activate();const created=await h.service().create(payload()),prepare=h.db.prepare.bind(h.db);
+  h.db.prepare=sql=>{if(sql.startsWith('SELECT intent_id FROM claude_trade_receipts'))throw Error('private origin lookup failure');return prepare(sql);};
+  const input={decision:'approve',payloadHash:created.intent.payloadHash},approved=await h.service().decide(created.intent.id,input);
+  assert.equal(approved.intent.state,'ACKNOWLEDGED');assert.equal(approved.intent.origin,null);assert.doesNotMatch(JSON.stringify(approved),/private origin lookup failure/);
+  const replay=await h.service().decide(created.intent.id,input);assert.equal(replay.intent.state,'ACKNOWLEDGED');assert.equal(replay.intent.origin,null);
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
+ }finally{h.close();}
+});
+test('human creation binds fresh context automatically and stale context cannot mint an actionable draft',async()=>{
+ const h=harness();try{
+  await h.service().activate();const result=await h.service().create(payload());
+  assert.deepEqual(result.intent.evidence.symbols,['AAPL']);assert.equal(result.intent.evidence.sourceVerification,'unverified');
+  h.state.quoteTimestamp=new Date(NOW-900001).toISOString();
+  await assert.rejects(h.service().context(['AAPL']));
+  await assert.rejects(h.service().create({...payload(),rationale:'new stale attempt'}));
+  h.state.isOpen=false;const portfolio=await h.service().context([]);
+  assert.deepEqual(portfolio.contextReceipt.symbols,[]);assert.equal(portfolio.clock.isOpen,false);
+  assert.equal(h.writes().filter(x=>x.method==='POST').length,0);
+ }finally{h.close();}
+});
+
+test('fresh context exposes a wide-spread blocker only for the affected symbol',async()=>{
+ const h=harness({quoteValues:{AAPL:{bp:99,ap:100}}});try{
+  await h.service().activate();const context=await h.service().context(['AAPL','MSFT']);
+  const wide=context.drafting.symbols.find(row=>row.symbol==='AAPL'),narrow=context.drafting.symbols.find(row=>row.symbol==='MSFT');
+  assert.ok(wide.blockers.includes('WIDE_QUOTE'));assert.equal(wide.buyMaximumNotional,'0.00');
+  assert.ok(!narrow.blockers.includes('WIDE_QUOTE'));assert.ok(Number(narrow.buyMaximumNotional)>0);
+  assert.deepEqual(context.contextReceipt.symbols,['AAPL','MSFT']);assert.equal(context.canExecute,false);
+ }finally{h.close();}
+});
+
+test('the wider approved spread cap is shared by HPE context, new card creation and final execution',async()=>{
+ const h=harness({quoteValues:{HPE:{bp:45.69,ap:46.09}}});try{
+  await h.service().activate();const context=await h.service().context(['HPE']);
+  assert.ok(!context.drafting.symbols[0].blockers.includes('WIDE_QUOTE'));assert.ok(Number(context.drafting.symbols[0].buyMaximumNotional)>0);
+  const input=payload();input.order.symbol='HPE';input.order.limitPrice='46.09';input.protection.stopPrice='44.00';
+  const contextReceiptId=context.contextReceipt.contextReceiptId,saved=await h.service().create(input,{requestKey:'hpe-spread',contextReceiptId,requestHash:await hashTradeProposalPayload(input,contextReceiptId)});
+  assert.equal(saved.created,true);const approved=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  assert.equal(approved.intent.state,'ACKNOWLEDGED');assert.deepEqual(approved.intent.payload,input);
+  assert.equal(h.writes().filter(row=>row.method==='POST').length,1);
+ }finally{h.close();}
+});
+
+test('manual drafting refuses a known-wide quote before storing a card or notification',async()=>{
+ const h=harness({quoteValues:{AAPL:{bp:99,ap:100}}});try{
+  await h.service().activate();
+  await assert.rejects(h.service().create(payload()),error=>error.code==='WIDE_QUOTE');
+  assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n,0);
+  assert.equal((await h.db.prepare("SELECT COUNT(*) AS n FROM notification_events WHERE kind='trade'").first()).n,0);
+  h.state.quoteValues.AAPL={bp:99.99,ap:100};assert.equal((await h.service().create(payload())).created,true);
+  assert.equal(h.writes().filter(row=>row.method==='POST').length,0);
+ }finally{h.close();}
+});
+
+test('new manual and machine cards share marketable-limit and current-stop checks before durable creation',async()=>{
+ for(const machine of [false,true])for(const scenario of ['buy-price','sell-price','stop']){
+  const h=harness();try{
+   await h.service().activate();const input=payload();
+   if(scenario==='sell-price'){input.order.side='sell';delete input.protection;h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];}
+   const context=machine?await h.service().context(['AAPL']):null;
+   const options=machine?{requestKey:'current-order-eligibility',contextReceiptId:context.contextReceipt.contextReceiptId,requestHash:await hashTradeProposalPayload(input,context.contextReceipt.contextReceiptId)}:{};
+   h.state.quoteValues={AAPL:scenario==='buy-price'?{bp:100,ap:100.01}:scenario==='sell-price'?{bp:99.99,ap:100}:{bp:95,ap:95.01}};
+   await assert.rejects(h.service().create(input,options),error=>error.code===(scenario==='stop'?'PROTECTION_PRICE':'PRICE_MOVED'));
+   for(const table of ['trade_intents','claude_trade_receipts'])assert.equal((await h.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first()).n,0);
+   assert.equal((await h.db.prepare("SELECT COUNT(*) AS n FROM notification_events WHERE kind='trade'").first()).n,0);
+   assert.equal(h.writes().filter(row=>row.method==='POST').length,0);
+  }finally{h.close();}
+ }
+});
+
+test('better buy and sell prices submit only the unchanged reviewed limit and quantity',async()=>{
+ for(const side of ['buy','sell']){
+  const h=harness();try{
+   await h.service().activate();const input=payload();input.order={...input.order,symbol:'HPE',side,qty:'2',limitPrice:'46.10'};
+   if(side==='buy')input.protection.stopPrice='45.31';else{delete input.protection;h.state.positions=[{symbol:'HPE',qty:'2',qty_available:'2',market_value:'92.20'}];}
+   h.state.quoteValues={HPE:side==='buy'?{bp:46.09,ap:46.10}:{bp:46.10,ap:46.11}};
+   const saved=await h.service().create(input);
+   h.state.quoteValues.HPE=side==='buy'?{bp:45.59,ap:45.60}:{bp:47,ap:47.01};
+   const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+   assert.equal(result.intent.state,'ACKNOWLEDGED');assert.deepEqual(result.intent.payload,input);
+   assert.equal(h.writes().filter(row=>row.method==='POST').length,1);
+   const sent=[...h.state.sent.values()][0];assert.equal(sent.limit_price,'46.10');assert.equal(sent.qty,'2');assert.equal(sent.side,side);
+  }finally{h.close();}
+ }
+});
+
+test('approval freshly rejects an adverse quote or breached stop and never resurrects that saved card',async()=>{
+ for(const scenario of ['price','stop']){
+  const h=harness();try{
+   await h.service().activate();const input=payload(),context=await h.service().context(['AAPL']),contextReceiptId=context.contextReceipt.contextReceiptId;
+   const options={requestKey:'immutable-quote-rejection',contextReceiptId,requestHash:await hashTradeProposalPayload(input,contextReceiptId)};
+   const saved=await h.service().create(input,options);
+   h.state.quoteValues={AAPL:scenario==='price'?{bp:100,ap:100.01}:{bp:95,ap:95.01}};
+   const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+   assert.equal(result.intent.state,'REJECTED');assert.equal(result.intent.reason,scenario==='price'?'PRICE_MOVED':'PROTECTION_PRICE');assert.equal(result.intent.dispatchStartedAt,null);
+   h.state.quoteValues.AAPL={bp:99.99,ap:100};const quotesBefore=h.calls.filter(row=>row.method==='quotes').length;
+   const replay=await h.service().create(input,options),approval=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+   assert.equal(replay.created,false);assert.deepEqual(replay.intent,result.intent);assert.deepEqual(approval.intent,result.intent);
+   assert.equal(h.calls.filter(row=>row.method==='quotes').length,quotesBefore);assert.equal(h.writes().filter(row=>row.method==='POST').length,0);
+  }finally{h.close();}
+ }
+});
+
+test('machine creation rechecks a widened quote, saves no failed receipt, and immutable replay never requalifies a saved card',async()=>{
+ const h=harness();try{
+  await h.service().activate();const context=await h.service().context(['AAPL']),input=payload();
+  const contextReceiptId=context.contextReceipt.contextReceiptId,options={requestKey:'quote-eligibility',contextReceiptId,requestHash:await hashTradeProposalPayload(input,contextReceiptId)};
+  h.state.quoteValues={AAPL:{bp:99,ap:100}};
+  await assert.rejects(h.service().create(input,options),error=>error.code==='WIDE_QUOTE');
+  for(const table of ['trade_intents','claude_trade_receipts','notification_events'])assert.equal((await h.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first()).n,0);
+  h.state.quoteValues.AAPL={bp:99.99,ap:100};h.state.quoteTimestamp=new Date(NOW-900001).toISOString();
+  await assert.rejects(h.service().create(input,options),error=>error.code==='STALE_DATA');
+  assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n,0);
+  h.state.quoteTimestamp=new Date(NOW).toISOString();const saved=await h.service().create(input,options);assert.equal(saved.created,true);
+  h.state.quoteValues.AAPL={bp:99,ap:100};const beforeQuotes=h.calls.filter(row=>row.method==='quotes').length;
+  const replay=await h.service().create(input,options);assert.equal(replay.created,false);assert.equal(replay.intent.id,saved.intent.id);assert.equal(replay.intent.payloadHash,saved.intent.payloadHash);assert.equal(replay.intent.expiresAt,saved.intent.expiresAt);
+  assert.equal(h.calls.filter(row=>row.method==='quotes').length,beforeQuotes);
+  const rejected=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  assert.equal(rejected.intent.state,'REJECTED');assert.equal(rejected.intent.reason,'WIDE_QUOTE');assert.equal(rejected.intent.payloadHash,saved.intent.payloadHash);
+  assert.equal(h.writes().filter(row=>row.method==='POST').length,0);
+ }finally{h.close();}
+});
+
+test('a previously wide context can create a card only after the new broker quote has narrowed',async()=>{
+ const h=harness({quoteValues:{AAPL:{bp:99,ap:100}}});try{
+  await h.service().activate();const context=await h.service().context(['AAPL']),input=payload(),contextReceiptId=context.contextReceipt.contextReceiptId;
+  assert.ok(context.drafting.symbols[0].blockers.includes('WIDE_QUOTE'));
+  h.state.quoteValues.AAPL={bp:99.99,ap:100};const saved=await h.service().create(input,{requestKey:'narrowed-quote',contextReceiptId,requestHash:await hashTradeProposalPayload(input,contextReceiptId)});
+  assert.equal(saved.created,true);assert.equal((await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash})).intent.state,'ACKNOWLEDGED');
+  assert.equal(h.writes().filter(row=>row.method==='POST').length,1);
+ }finally{h.close();}
+});
+
+test('activation is explicit and sends only fixed configuration change, then persists current policy',async()=>{
+ const h=harness();try{
+  assert.equal((await h.service().status()).enabled,false);assert.equal(h.writes().length,0);
+  assert.equal((await h.service().activate()).trading.enabled,true);
+  assert.deepEqual(h.writes().map(c=>c.method),['PATCH']);
+  const status=await h.service().status();assert.equal(status.enabled,true);assert.equal(status.requiresCashOnlyActivation,false);
+  assert.doesNotMatch(JSON.stringify(status),/fixture-key|fixture-secret|live-account|10000/);
+  assert.equal((await h.db.prepare('SELECT COUNT(*) AS total FROM live_trading_activation').first()).total,1);
+  await h.service().activate();assert.equal(h.writes().length,1);
+ }finally{h.close();}
+});
+
+test('deployment, writer, account and fresh configuration gates fail closed',async()=>{
+ for(const change of [{LIVE_TRADING_ENABLED:'false'},{LEGACY_WRITER_STOPPED_AT:'not-a-date'},{LEGACY_WRITER_STOPPED_AT:'2027-01-01T00:00:00.000Z'},{ALPACA_READ_MODE:'paper'}]){
+  const h=harness();try{Object.assign(h.env,change);assert.equal((await h.service().status()).enabled,false);await assert.rejects(h.service().activate());assert.equal(h.writes().length,0);}finally{h.close();}
+ }
+ const h=harness();try{
+  h.state.account.id='other-account';await assert.rejects(h.service().activate());assert.equal(h.writes().length,0);
+  h.state.account.id='live-account';await h.service().activate();h.state.config.no_shorting=false;
+  assert.equal((await h.service().status()).enabled,false);await assert.rejects(h.service().create(payload()));assert.equal(h.writes().length,1);
+ }finally{h.close();}
+});
+
+test('activation failures identify their phase without leaking messages or retrying a write',async()=>{
+ for(const stage of ['PREFLIGHT','CONFIGURATION_WRITE','VERIFY']){
+  const h=harness();try{
+   const error=new AlpacaError('BROKER_REJECTED',{status:422});error.message='PRIVATE_BROKER_BODY';
+   let reads=0;
+   if(stage==='CONFIGURATION_WRITE')h.state.patchError=error;
+   else h.state.onConfiguration=()=>{if(++reads===(stage==='PREFLIGHT'?1:2))throw error;};
+   await assert.rejects(h.service().activate(),failure=>{
+    assert.deepEqual(failure.activationDiagnostic,{stage,code:'BROKER_REJECTED',brokerStatus:422});
+    assert.doesNotMatch(JSON.stringify(failure)+failure.message,/PRIVATE_BROKER_BODY/);return true;
+   });
+   assert.equal(h.writes().length,stage==='PREFLIGHT'?0:1);
+   assert.equal((await h.db.prepare('SELECT COUNT(*) AS total FROM live_trading_activation').first()).total,0);
+  }finally{h.close();}
+ }
+ const h=harness({patchError:Object.assign(new Error('PRIVATE_DATABASE_OR_TRANSPORT'),{code:'PRIVATE_CODE',status:499})});try{
+  await assert.rejects(h.service().activate(),error=>{assert.deepEqual(error.activationDiagnostic,{stage:'CONFIGURATION_WRITE',code:'UNAVAILABLE',brokerStatus:null});assert.doesNotMatch(JSON.stringify(error)+error.message,/PRIVATE/);return true;});
+ }finally{h.close();}
+});
+
+test('creating and listing proposals never submits and exact pending retries deduplicate',async()=>{
+ const h=harness();try{
+  await h.service().activate();
+  const [one,two]=await Promise.all([h.service().create(payload()),h.service().create(payload())]);
+  assert.equal(one.intent.id,two.intent.id);assert.equal([one.created,two.created].filter(Boolean).length,1);
+  assert.equal(one.intent.state,'PENDING');
+  const list=await h.service().list();assert.equal(list.intents.length,1);assert.equal(list.trading.enabled,true);
+  assert.deepEqual(h.writes().map(c=>c.method),['PATCH']);
+ }finally{h.close();}
+});
+
+test('pending cap holds under concurrent distinct creation and does not count expired intents',async()=>{
+ const h=harness();try{
+  await h.service().activate();
+  const results=await Promise.allSettled(Array.from({length:12},(_,i)=>h.service().create({...payload(),rationale:'Synthetic '+i})));
+  assert.equal(results.filter(r=>r.status==='fulfilled').length,10);
+  assert.ok(results.filter(r=>r.status==='rejected').every(r=>r.reason.status===429));
+  h.state.now+=3600001;await h.service().reconcileAll();await h.service().maintainProtection();
+  assert.equal((await h.service().create(payload())).created,true);
+  assert.deepEqual(h.writes().map(c=>c.method),['PATCH']);
+ }finally{h.close();}
+});
+
+test('exact owner approval submits once and repeated or concurrent approval never refreshes authorization',async()=>{
+ const h=harness();try{
+  await h.service().activate();const created=await h.service().create(payload());
+  const decision={decision:'approve',payloadHash:created.intent.payloadHash};
+  const results=await Promise.all([h.service().decide(created.intent.id,decision),h.service().decide(created.intent.id,decision)]);
+  assert.ok(results.some(r=>r.intent.state==='ACKNOWLEDGED'));
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,1);
+  const reviewed=(await h.service().list()).intents[0];const at=reviewed.approval.approvedAt;
+  h.state.now+=1000;await h.service().decide(created.intent.id,decision);
+  assert.equal((await h.service().list()).intents[0].approval.approvedAt,at);
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,1);
+  await assert.rejects(h.service().decide(created.intent.id,{decision:'decline',payloadHash:created.intent.payloadHash}));
+  await assert.rejects(h.service().decide(created.intent.id,{...decision,quantity:'2'}));
+ }finally{h.close();}
+});
+
+test('material account changes during double-read collection reject before POST',async()=>{
+ const h=harness();try{
+  await h.service().activate();const created=await h.service().create(payload());
+  let orders=0;h.state.onOrders=()=>{orders++;if(orders===1)h.state.account.cash='9000';};
+  const result=await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash});
+  assert.equal(result.intent.state,'REJECTED');assert.equal(h.writes().filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+
+test('reconciliation remains lookup-only when deployment activation is disabled',async()=>{
+ const h=harness({submitError:Object.assign(new Error('timeout'),{outcome:'UNKNOWN'})});try{
+  await h.service().activate();const created=await h.service().create(payload());
+  const result=await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash});
+  assert.equal(result.intent.state,'UNKNOWN');h.env.LIVE_TRADING_ENABLED='false';
+  for(const value of h.state.sent.values())Object.assign(value,{status:'filled',filled_qty:value.qty,filled_avg_price:'100.00'});
+  await h.service().reconcileAll();const list=await h.service().list();assert.equal(list.intents[0].state,'FILLED');assert.equal(list.trading.enabled,false);
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,1);
+  assert.ok(h.calls.filter(c=>c.method==='lookup').every(c=>!c.privileged));
+ }finally{h.close();}
+});
+
+test('old-owner recovery is lookup-only after expiry and leaves human and other-account scopes unchanged',async()=>{
+ const h=harness();try{
+  h.env.LIVE_TRADING_ENABLED='false';
+  const oldScope={owner:'previous-owner',accountId:'live-account',mode:'live',policyVersion:'retired-policy'};
+  async function claimed(scope){
+   const journal=createTradeIntentStore(h.db,scope),intent={...scope,id:crypto.randomUUID(),payload:payload(),createdAt:new Date(NOW-1000).toISOString(),expiresAt:new Date(NOW+899000).toISOString()};
+   intent.payloadHash=await hashTradeIntent(intent);
+   const clientOrderId=await tradeClientOrderIdFor(intent),amounts=tradeOrderAmounts(intent.payload.order);
+   const approvedAt=new Date(NOW-1).toISOString(),approval=JSON.stringify({decision:'approve',payloadHash:intent.payloadHash,reviewerId:scope.owner,approvedAt});
+   await h.db.prepare("INSERT INTO trade_intents(id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,state,updated_at,approval,approved_at,client_order_id,reserved_cash,remaining_qty) VALUES(?,?,?,?,?,?,?,?,?,'SUBMITTING',?,?,?,?,?,?)").bind(intent.id,scope.owner,scope.accountId,scope.mode,scope.policyVersion,JSON.stringify(intent.payload),intent.payloadHash,intent.createdAt,intent.expiresAt,new Date(NOW).toISOString(),approval,approvedAt,clientOrderId,amounts.reservedCash,amounts.remainingQty).run();
+   return {journal,intent,clientOrderId};
+  }
+  const old=await claimed(oldScope),other=await claimed({...oldScope,accountId:'other-account'});
+  const order=old.intent.payload.order;
+  h.state.sent.set(old.clientOrderId,{id:'existing-old-order',client_order_id:old.clientOrderId,symbol:order.symbol,side:order.side,qty:order.qty,limit_price:order.limitPrice,type:'limit',time_in_force:'day',extended_hours:false,asset_class:'us_equity',order_class:'',status:'filled',filled_qty:order.qty,filled_avg_price:'100'});
+  h.state.now=NOW+900001;
+  const result=await h.service().reconcileAll();
+  assert.equal(result.intents.length,1);assert.equal(result.intents[0].state,'FILLED');assert.equal(result.intents[0].owner,oldScope.owner);
+  assert.equal((await old.journal.getIntent(old.intent.id,{now:h.state.now})).state,'FILLED');
+  assert.equal((await other.journal.getIntent(other.intent.id,{now:h.state.now})).state,'SUBMITTING');
+  await assert.rejects(h.service().decide(old.intent.id,{decision:'approve',payloadHash:old.intent.payloadHash}),error=>error.code==='NOT_FOUND');
+  assert.deepEqual((await h.service().list()).intents,[]);
+  const lookups=h.calls.filter(call=>call.method==='lookup');assert.equal(lookups.length,2);assert.ok(lookups.every(call=>call.privileged===false));
+  assert.equal(h.writes().length,0);
+ }finally{h.close();}
+});
+
+test('GET list never resumes an approved but unclaimed intent',async()=>{
+ const h=harness();try{
+  await h.service().activate();const created=await h.service().create(payload());
+  const store=createTradeIntentStore(h.db,{owner:'owner',accountId:'live-account',mode:'live',policyVersion:LIVE_POLICY.version});
+  await store.decideExplicit(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash,reviewerId:'owner',now:h.state.now});
+  await h.service().list();await h.service().reconcileAll();
+  await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash});
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+
+test('Claude context is bounded, sanitized and read-only even before live activation',async()=>{
+ const h=harness();try{
+  h.state.positions=[{symbol:'AAPL',qty:'0.2',qty_available:'0.1',market_value:'20.00',account_id:'secret-account'}];
+  const context=await h.service().context(['AAPL']);
+  assert.equal(context.canExecute,false);assert.equal(context.trading.enabled,false);
+  assert.deepEqual(context.positions,[{symbol:'AAPL',qty:'0.2',qtyAvailable:'0.1',marketValue:'20'}]);
+  assert.deepEqual(context.quotes,[{symbol:'AAPL',bid:99.99,ask:100,timestamp:new Date(NOW).toISOString(),feed:'iex'}]);
+  assert.equal(context.cash,'10000');assert.equal(context.limits.slicePercent,100);
+  assert.doesNotMatch(JSON.stringify(context),/fixture-secret|fixture-key|live-account|secret-account|account_id/);
+  await assert.rejects(h.service().context(['AAPL','MSFT','NVDA','TSLA','SPY','QQQ']));
+  await assert.rejects(h.service().context(['NOTVERIFIED']));
+  await assert.rejects(h.service().context(['AAPL','AAPL']));
+  assert.equal(h.writes().length,0);
+ }finally{h.close();}
+});
+
+test('snapshot tolerates equivalent decimal encodings and changing market marks',async()=>{
+ const h=harness();try{
+  await h.service().activate();const created=await h.service().create(payload());
+  let orders=0;h.state.onOrders=()=>{orders++;if(orders===1){h.state.account.cash='10000.00';h.state.account.equity='9999.99';}};
+  const result=await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash});
+  assert.equal(result.intent.state,'ACKNOWLEDGED');assert.equal(h.writes().filter(c=>c.method==='POST').length,1);
+ }finally{h.close();}
+});
+
+test('changed available shares and protective order fills are detected during snapshot collection',async()=>{
+ for(const field of ['shares','fill']){
+  const h=harness();try{
+   h.state.positions=[{symbol:'AAPL',qty:'0.2',qty_available:'0.2',market_value:'20'}];
+   h.state.orders=[{id:'protective-order',symbol:'ARCC',side:'sell',type:'trailing_stop',status:'new',qty:'2',filled_qty:'0',time_in_force:'gtc',trail_percent:'2'}];
+   await h.service().activate();const created=await h.service().create(payload());
+   let orders=0;h.state.onOrders=()=>{orders++;if(orders===1&&field==='shares')h.state.positions[0].qty_available='0.1';if(orders===2&&field==='fill')h.state.orders[0].filled_qty='1';};
+   const result=await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash});
+   assert.equal(result.intent.state,'REJECTED');assert.equal(result.intent.reason,'ACCOUNT_CHANGED');assert.equal(h.writes().filter(c=>c.method==='POST').length,0);
+  }finally{h.close();}
+ }
+});
+
+test('daily reference survives service recreation and prevents a rising market from expanding the allowance',async()=>{
+ const h=harness();try{
+  await h.service().activate();const first=await h.service().create(payload());
+  await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  for(const value of h.state.sent.values())Object.assign(value,{status:'filled',filled_qty:value.qty,filled_avg_price:'100.00'});
+  await h.service().reconcileAll();h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];h.state.now+=11*60000;h.state.account.equity='20000';await h.service().reconcileAll();await h.service().maintainProtection();
+  const next=payload();next.order.symbol='MSFT';next.order.qty='6';const second=await h.service().create(next);
+  const result=await h.service().decide(second.intent.id,{decision:'approve',payloadHash:second.intent.payloadHash});
+  // No per-order slice cap remains, so this 600 order is now accepted.
+  assert.equal(result.intent.state,'ACKNOWLEDGED');
+  // The allowance is still 20% of the PINNED 10000 reference, not of the
+  // doubled 20000 equity: a rising market cannot expand the daily budget.
+  const context=await h.service().context(['MSFT']);
+  assert.equal(context.drafting.turnover.referenceEquity,'10000.00');
+  assert.equal(context.drafting.turnover.released,'2000.00');
+  assert.equal((await h.db.prepare('SELECT reference_equity FROM live_daily_reference').first()).reference_equity,'10000');
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,2);
+ }finally{h.close();}
+});
+
+test('two independently approved trades submit within one hour after terminal reconciliation with fresh context and permitted budgets',async()=>{
+ const h=harness();try{
+  await h.service().activate();
+  const first=await h.service().create(payload());
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,0);
+  const firstApproved=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  assert.equal(firstApproved.intent.state,'ACKNOWLEDGED');
+  assert.equal(firstApproved.intent.approval.reviewerId,'owner');
+
+  // The first real-world outcome is simulated through broker reconciliation,
+  // with its cash and holdings effects included in the next fresh snapshot.
+  const filled=h.state.sent.get(firstApproved.intent.clientOrderId);
+  Object.assign(filled,{status:'filled',filled_qty:filled.qty,filled_avg_price:'100.00'});
+  h.state.account.cash='9900';h.state.account.non_marginable_buying_power='9900';
+  h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];
+  const reconciled=await h.service().reconcileAll();
+  assert.equal(reconciled.intents[0].state,'FILLED');
+  assert.equal(reconciled.intents[0].reservedCash,0);
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,1);
+
+  h.state.now=NOW+11*60000;await h.service().reconcileAll();await h.service().maintainProtection();
+  const next=payload();next.order.symbol='MSFT';next.order.qty='1';next.rationale='Independent second synthetic candidate.';
+  const second=await h.service().create(next);
+  assert.notEqual(second.intent.id,first.intent.id);
+  assert.notEqual(second.intent.evidence.contextReceiptId,first.intent.evidence.contextReceiptId);
+  assert.equal(second.intent.evidence.issuedAt,new Date(h.state.now).toISOString());
+  assert.equal(second.intent.evidence.quotesAsOf[0].timestamp,new Date(h.state.now).toISOString());
+  assert.ok(h.state.now<Date.parse(second.intent.evidence.createBefore));
+  assert.ok(h.state.now<Date.parse(second.intent.evidence.validUntil));
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,1,'A second draft cannot authorize submission');
+
+  const secondApproved=await h.service().decide(second.intent.id,{decision:'approve',payloadHash:second.intent.payloadHash});
+  assert.equal(secondApproved.intent.state,'ACKNOWLEDGED');
+  assert.equal(secondApproved.intent.approval.decision,'approve');
+  assert.equal(secondApproved.intent.approval.reviewerId,'owner');
+  assert.equal(secondApproved.intent.approval.payloadHash,second.intent.payloadHash);
+  const firstAt=firstApproved.intent.approval.approvedAt,secondAt=secondApproved.intent.approval.approvedAt;
+  assert.equal(firstAt.slice(0,13),secondAt.slice(0,13));
+  assert.equal(Date.parse(secondAt)-Date.parse(firstAt),11*60000);
+  assert.notEqual(secondApproved.intent.clientOrderId,firstApproved.intent.clientOrderId);
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,2);
+  assert.equal(h.state.sent.size,3);assert.equal([...h.state.sent.values()].filter(order=>order.type==='stop').length,1);
+  assert.equal((await h.db.prepare('SELECT reference_equity FROM live_daily_reference').first()).reference_equity,'10000');
+ }finally{h.close();}
+});
+
+test('machine request receipts replay after expiry without creating or submitting another card',async()=>{
+ const h=harness();try{
+  await h.service().activate();const draft=payload(),contextReceiptId=(await h.service().context(['AAPL'])).contextReceipt.contextReceiptId,options={requestKey:'context-draft-1',contextReceiptId,requestHash:await hashTradeProposalPayload(draft,contextReceiptId)};
+  const first=await h.service().create(draft,options);assert.equal(first.created,true);
+  const second=await h.service().create(draft,options);assert.equal(second.created,false);assert.equal(second.intent.id,first.intent.id);
+  h.state.now+=3600001;
+  const expired=await h.service().create(draft,options);assert.equal(expired.created,false);assert.equal(expired.intent.state,'EXPIRED');assert.equal(expired.intent.id,first.intent.id);
+  assert.equal((await h.db.prepare('SELECT COUNT(*) AS total FROM trade_intents').first()).total,1);
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+test('favorable sell fills charge actual gross turnover before a later reviewed order',async()=>{
+ const h=harness({now:Date.parse('2026-11-16T15:20:00Z'),positions:[{symbol:'AAPL',qty:'2',qty_available:'2',market_value:'202'}]});try{
+  // Bid 100 also satisfies the exact reviewed sell limit; actual execution can improve it.
+  const make=h.service;const original=h.state.now;
+  h.state.account.equity='1200';
+  await make().activate();
+  const sale=payload();sale.order={...sale.order,side:'sell',qty:'2',limitPrice:'99.99'};delete sale.protection;
+  const first=await make().create(sale);await markClaude(h,first.intent);await make().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  for(const value of h.state.sent.values())Object.assign(value,{status:'filled',filled_qty:'2',filled_avg_price:'101'});
+  await make().reconcileAll();h.state.now=original+11*60000;h.state.positions=[];await make().reconcileAll();await make().maintainProtection();
+  // Equity 1200 gives a flat released allowance of240. The reviewed sell was
+  // 199.98, so reviewed+40 = 239.98 would fit; the actual improved 202 fill
+  // +40 = 242 must still exceed the same budget.
+  const buy=payload();buy.order={...buy.order,symbol:'MSFT',qty:'1',limitPrice:'40.00'};buy.protection.stopPrice='38.00';h.state.quotePrice={MSFT:40};buy.rationale='Independent second reviewed trade.';
+  const next=await make().create(buy);await markClaude(h,next.intent);const result=await make().decide(next.intent.id,{decision:'approve',payloadHash:next.intent.payloadHash});
+  assert.equal(result.intent.state,'REJECTED');assert.equal(result.intent.reason,'TURNOVER_LIMIT');
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,1);
+ }finally{h.close();}
+});
+test('explicit pause is durable and blocks approvals while lookup-only recovery remains available',async()=>{
+ const h=harness();try{
+  await h.service().activate();const created=await h.service().create(payload());
+  const paused=await h.service().pause({paused:true,reason:'Owner requested pause.'});assert.equal(paused.trading.paused,true);
+  await assert.rejects(h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash}));
+  await h.service().reconcileAll();assert.equal((await h.service().status()).enabled,false);
+  await h.service().pause({paused:false,reason:'Owner explicitly resumed.'});assert.equal((await h.service().status()).enabled,true);
+  assert.equal(h.writes().filter(x=>x.method==='POST').length,0);
+ }finally{h.close();}
+});
+test('stale critical reconciliation blocks execution and GET recovery bootstraps it without depending on push health',async()=>{
+ const h=harness();try{
+  await h.service().activate();const created=await h.service().create(payload());h.state.now+=180001;
+  assert.equal((await h.service().status()).monitoringReady,false);
+  await assert.rejects(h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash}));
+  await h.service().reconcileAll();
+  await h.db.prepare("INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES('push','',0,'FAILED',?,NULL,3)").bind(h.state.now).run();
+  assert.equal((await h.service().status()).monitoringReady,true);
+  assert.equal((await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash})).intent.state,'ACKNOWLEDGED');
+  assert.equal(h.writes().filter(x=>x.method==='POST').length,1);
+ }finally{h.close();}
+});
+test('context exposes released budget, policy classifications and precise native protection coverage',async()=>{
+ const h=harness({positions:[{symbol:'AAPL',qty:'2.5',qty_available:'0.5',market_value:'250'}],orders:[{id:'native-stop',client_order_id:'native-stop-client',symbol:'AAPL',side:'sell',type:'trailing_stop',status:'new',qty:'2',filled_qty:'0',time_in_force:'gtc'}]});try{
+  await h.service().activate();const result=await h.service().context(['AAPL']);
+  assert.equal(result.drafting.indicative,true);assert.equal(result.drafting.cashBuffer,'50.00');assert.equal(result.drafting.cashAvailableAfterBuffer,'9950.00');
+  assert.equal(result.drafting.turnover.spent,'0.00');assert.equal(result.drafting.turnover.sliceMaximum,'10000.00');
+  assert.equal(result.drafting.symbols[0].sector,'technology');assert.equal(result.drafting.symbols[0].buyMaximumNotional,'0.00');assert.ok(result.drafting.symbols[0].blockers.includes('PROTECTED_POSITION'));
+  assert.deepEqual(result.protection.positions[0],{symbol:'AAPL',heldQty:'2.5',protectedQty:'2',unprotectedQty:'0.5',coverage:'partial',orderTypes:['trailing_stop'],guaranteedFill:false});
+  assert.equal(result.protection.automaticNewPositionProtection,true);assert.doesNotMatch(JSON.stringify(result),/native-stop|live-account|fixture-secret/);
+ }finally{h.close();}
+});
+
+test('drafting and approval share one flat20% release, bounded per order by that release',async()=>{
+ // released is identical at every in-window time: no drip. With the per-name
+ // cap at 35% (3500) the daily turnover release is now the smaller bound, so
+ // buyMaximumNotional tracks it exactly.
+ const rows=[
+  ['2026-11-16T14:44:00Z','2026-11-16T21:00:00Z','0.00','0.00'],
+  ['2026-11-16T14:45:00Z','2026-11-16T21:00:00Z','2000.00','2000.00'],
+  ['2026-11-16T17:37:30Z','2026-11-16T21:00:00Z','2000.00','2000.00'],
+  ['2026-11-16T16:07:30Z','2026-11-16T18:00:00Z','2000.00','2000.00'],
+  ['2026-11-16T20:30:00Z','2026-11-16T21:00:00Z','0.00','0.00'],
+  ['2026-11-16T17:30:00Z','2026-11-16T18:00:00Z','0.00','0.00']
+ ];
+ for(const [date,nextClose,released,maximum] of rows){
+  const h=harness({now:Date.parse(date),nextClose});try{
+   await h.service().activate();const context=await h.service().context(['AAPL']);
+   assert.equal(context.limits.slicePercent,100);assert.equal(context.drafting.turnover.sliceMaximum,'10000.00');
+   assert.equal(context.drafting.turnover.released,released);assert.equal(context.drafting.symbols[0].buyMaximumNotional,maximum);
+   if(maximum!=='0.00'){
+    const proposal={...payload(),order:{...payload().order,qty:String(Number(maximum)/100)}};
+    const saved=await h.service().create(proposal),result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+    assert.equal(result.intent.state,'ACKNOWLEDGED');assert.equal(h.writes().filter(x=>x.method==='POST').length,1);
+   }
+  }finally{h.close();}
+ }
+});
+test('owner cancellation is bound to one reviewed app order and never treats acceptance as canceled',async()=>{
+ const h=harness();try{
+  await h.service().activate();const created=await h.service().create(payload());
+  await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash});
+  await assert.rejects(h.service().cancel(created.intent.id,{payloadHash:'0'.repeat(64)}));
+  const result=await h.service().cancel(created.intent.id,{payloadHash:created.intent.payloadHash});
+  assert.equal(result.intent.state,'ACKNOWLEDGED');assert.equal(result.cancel.requested,true);assert.equal(result.cancel.confirmed,false);
+  await h.service().cancel(created.intent.id,{payloadHash:created.intent.payloadHash});
+  assert.equal(h.calls.filter(x=>x.method==='DELETE').length,1);assert.equal(h.writes().filter(x=>x.method==='POST').length,1);
+ }finally{h.close();}
+});
+test('terminal corrections remain immutable audits and require explicit verified owner acknowledgement',async()=>{
+ const h=harness();try{
+  await h.service().activate();const first=await h.service().create(payload());await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  const response=[...h.state.sent.values()][0];Object.assign(response,{status:'filled',filled_qty:'1',filled_avg_price:'99'});await h.service().reconcileAll();
+  Object.assign(response,{status:'canceled',filled_qty:'0.5',filled_avg_price:'99'});
+  const checked=await h.service().reconcile(first.intent.id,{payloadHash:first.intent.payloadHash});
+  assert.equal(checked.intent.state,'FILLED');assert.equal(checked.audit.discrepancy,true);assert.equal(checked.trading.executionDiscrepancy,true);
+  const input={action:'acknowledge_discrepancy',payloadHash:first.intent.payloadHash,auditId:checked.audit.id,note:'Owner inspected the broker correction and current account.'};
+  const noted=await h.service().recover(first.intent.id,input);assert.equal(noted.intent.state,'FILLED');assert.equal(noted.trading.executionDiscrepancy,false);
+  assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_execution_audits WHERE discrepancy=1').first()).n,1);
+  assert.equal(h.writes().filter(x=>x.method==='POST').length,1);
+  assert.ok((await h.db.prepare("SELECT COUNT(*) AS n FROM notification_events WHERE id=?").bind('execution-audit:'+checked.audit.id).first()).n===1);
+ }finally{h.close();}
+});
+test('a corrected active or missing broker order cannot be acknowledged away',async()=>{
+ for(const missing of [false,true]){
+  const h=harness();try{
+   await h.service().activate();const first=await h.service().create(payload());await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+   const response=[...h.state.sent.values()][0];Object.assign(response,{status:'filled',filled_qty:'1',filled_avg_price:'99'});await h.service().reconcileAll();
+   if(missing)h.state.sent.clear();else Object.assign(response,{status:'new',filled_qty:'0',filled_avg_price:null});
+   const checked=await h.service().reconcile(first.intent.id,{payloadHash:first.intent.payloadHash});
+   await assert.rejects(h.service().recover(first.intent.id,{action:'acknowledge_discrepancy',payloadHash:first.intent.payloadHash,auditId:checked.audit.id,note:'Cannot erase an unresolved broker state.'}));
+   assert.equal((await h.service().status()).enabled,false);assert.equal(h.writes().filter(x=>x.method==='POST').length,1);
+  }finally{h.close();}
+ }
+});
+test('equivalent publication timestamps deduplicate human drafts without changing saved content',async()=>{
+ const h=harness();try{
+  await h.service().activate();const first=payload();first.sources[0].publishedAt='2026-11-16T08:00:00-05:00';
+  const one=await h.service().create(first),two=await h.service().create(first);
+  assert.equal(two.created,false);assert.equal(two.intent.id,one.intent.id);assert.equal(two.intent.payload.sources[0].publishedAt,'2026-11-16T13:00:00.000Z');
+ }finally{h.close();}
+});
+test('legacy filled history with unobserved execution price blocks new sizing until broker audit backfills evidence',async()=>{
+ const h=harness();try{
+  await h.service().activate();const first=await h.service().create(payload());await markClaude(h,first.intent);const submitted=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  const journal=createTradeIntentStore(h.db,{owner:'owner',accountId:'live-account',mode:'live',policyVersion:LIVE_POLICY.version});
+  // An old journal can have a confirmed fill quantity without actual price.
+  await journal.finishIntent(first.intent.id,{state:'FILLED',filledQty:1,reservedCash:0,remainingQty:0,updatedAt:new Date(h.state.now).toISOString()});
+  const next=payload();next.order.symbol='MSFT';
+  await assert.rejects(h.service().context(['MSFT']),error=>error.code==='PACING_HISTORY_UNVERIFIED');
+  const brokerOrder=h.state.sent.get(submitted.intent.clientOrderId);Object.assign(brokerOrder,{status:'filled',filled_qty:'1',filled_avg_price:'99'});
+  await h.service().reconcileAll();
+  assert.equal((await h.service().context(['MSFT'])).drafting.turnover.spent,'100.00');
+ }finally{h.close();}
+});
+test('operator verify-terminal resolves an uncertain submission through broker lookup without another POST',async()=>{
+ const h=harness({submitError:Object.assign(Error('synthetic timeout'),{outcome:'UNKNOWN'})});try{
+  await h.service().activate();const first=await h.service().create(payload());
+  assert.equal((await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash})).intent.state,'UNKNOWN');
+  const response=[...h.state.sent.values()][0];Object.assign(response,{status:'filled',filled_qty:response.qty,filled_avg_price:'99'});
+  const result=await h.service().recover(first.intent.id,{action:'verify_terminal',payloadHash:first.intent.payloadHash,note:'Explicitly rechecked exact reviewed order.'});
+  assert.equal(result.intent.state,'FILLED');assert.equal(result.trading.executionDiscrepancy,false);assert.equal(h.writes().filter(x=>x.method==='POST').length,1);
+ }finally{h.close();}
+});
+test('historical discrepancy stays visible and can be acknowledged after broker evidence returns to the original terminal result',async()=>{
+ const h=harness();try{
+  await h.service().activate();const first=await h.service().create(payload());await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  const response=[...h.state.sent.values()][0];Object.assign(response,{status:'filled',filled_qty:'1',filled_avg_price:'99'});await h.service().reconcileAll();
+  Object.assign(response,{status:'canceled',filled_qty:'0.5'});const issue=(await h.service().reconcile(first.intent.id,{payloadHash:first.intent.payloadHash})).audit;
+  const inbox=await h.service().list();assert.equal(inbox.executionAudits[0].id,issue.id);assert.equal(inbox.executionAudits[0].intentId,first.intent.id);
+  Object.assign(response,{status:'filled',filled_qty:'1'});
+  const result=await h.service().recover(first.intent.id,{action:'acknowledge_discrepancy',payloadHash:first.intent.payloadHash,auditId:issue.id,note:'Reviewed restored final broker evidence and historical discrepancy.'});
+  assert.equal(result.trading.executionDiscrepancy,false);assert.equal(result.intent.state,'FILLED');
+ }finally{h.close();}
+});
+
+test('checking a local quote rejection does not block trading or change its reviewed card',async()=>{
+ const h=harness();try{
+  await h.service().activate();const saved=await h.service().create(payload());h.state.quoteValues={AAPL:{bp:99,ap:100}};
+  const rejected=(await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash})).intent;
+  assert.equal(rejected.reason,'WIDE_QUOTE');assert.equal(rejected.dispatchStartedAt,null);
+  const checked=await h.service().reconcile(saved.intent.id,{payloadHash:saved.intent.payloadHash});
+  assert.equal(checked.audit.discrepancy,false);assert.equal(checked.audit.observation.kind,'not_submitted');assert.equal(checked.trading.executionDiscrepancy,false);assert.equal(checked.trading.enabled,true);
+  assert.deepEqual(checked.intent,rejected);assert.equal((await h.service().list()).executionAudits.length,0);
+  assert.equal(h.writes().filter(row=>row.method==='POST').length,0);
+ }finally{h.close();}
+});
+
+test('owner can additively acknowledge an old false missing-order audit only after fresh proof of local non-dispatch',async()=>{
+ const h=harness();try{
+  await h.service().activate();const saved=await h.service().create(payload());h.state.quoteValues={AAPL:{bp:99,ap:100}};
+  const rejected=(await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash})).intent;
+  const journal=createTradeIntentStore(h.db,{owner:'owner',accountId:'live-account',mode:'live',policyVersion:LIVE_POLICY.version});
+  const old=await journal.recordExecutionAudit(saved.intent.id,{observation:{kind:'missing',code:'ORDER_NOT_FOUND'},discrepancy:true,now:NOW});
+  assert.equal((await h.service().status()).executionDiscrepancy,true);
+  const checked=await h.service().reconcile(saved.intent.id,{payloadHash:saved.intent.payloadHash});assert.equal(checked.audit.discrepancy,false);assert.equal(checked.trading.executionDiscrepancy,true);
+  const input={action:'acknowledge_discrepancy',payloadHash:saved.intent.payloadHash,auditId:old.id,note:'Owner reviewed verified local refusal and absence of a submitted order.'};
+  const beforeLookups=h.calls.filter(row=>row.method==='lookup').length,result=await h.service().recover(saved.intent.id,input);
+  assert.ok(h.calls.filter(row=>row.method==='lookup').length>beforeLookups);assert.equal(result.trading.executionDiscrepancy,false);assert.equal(result.trading.enabled,true);assert.deepEqual(result.intent,rejected);
+  const persisted=await h.db.prepare('SELECT * FROM trade_execution_audits WHERE id=?').bind(old.id).first();assert.equal(persisted.discrepancy,1);assert.deepEqual(JSON.parse(persisted.observation),old.observation);
+  await assert.rejects(h.db.prepare('DELETE FROM trade_execution_audits WHERE id=?').bind(old.id).run());
+  await h.service().recover(saved.intent.id,input);assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_operator_actions WHERE id=?').bind('audit:'+old.id).first()).n,1);
+  assert.equal((await h.service().list()).executionAudits.length,0);assert.equal(h.writes().filter(row=>row.method==='POST').length,0);
+ }finally{h.close();}
+});
+
+test('local non-dispatch proof cannot acknowledge a different or malformed historical contradiction',async()=>{
+ for(const observation of [{kind:'invalid',code:'BROKER_MISMATCH'},{kind:'missing',code:'OTHER'},{kind:'missing',code:'ORDER_NOT_FOUND',extra:true}]){
+  const h=harness();try{
+   await h.service().activate();const saved=await h.service().create(payload());h.state.quoteValues={AAPL:{bp:99,ap:100}};await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+   const journal=createTradeIntentStore(h.db,{owner:'owner',accountId:'live-account',mode:'live',policyVersion:LIVE_POLICY.version}),old=await journal.recordExecutionAudit(saved.intent.id,{observation,discrepancy:true,now:NOW});
+   await assert.rejects(h.service().recover(saved.intent.id,{action:'acknowledge_discrepancy',payloadHash:saved.intent.payloadHash,auditId:old.id,note:'This must not hide a different discrepancy.'}),error=>error.code==='UNRESOLVED_DISCREPANCY');
+   assert.equal((await h.service().status()).executionDiscrepancy,true);assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_operator_actions WHERE id=?').bind('audit:'+old.id).first()).n,0);assert.equal(h.writes().filter(row=>row.method==='POST').length,0);
+  }finally{h.close();}
+ }
+});
+
+test('new protected buys require recent maintenance while covered sells and read-only recovery remain available',async()=>{
+ const h=harness();try{
+  await h.db.prepare("DELETE FROM health_observations WHERE component='protection'").run();await h.service().activate();
+  assert.equal((await h.service().status()).protectionReady,false);
+  await assert.rejects(h.service().create(payload()),e=>e.code==='PROTECTION_UNRESOLVED');
+  assert.equal((await h.service().maintainProtection()).healthy,true);assert.equal((await h.service().status()).protectionReady,true);
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,0);
+  h.state.now+=300001;await h.service().reconcileAll();
+  assert.equal((await h.service().status()).protectionReady,false);await assert.rejects(h.service().create(payload()),e=>e.code==='PROTECTION_UNRESOLVED');
+  const sale=payload();sale.order.side='sell';sale.order.limitPrice='99.99';delete sale.protection;h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];
+  const draft=await h.service().create(sale);assert.equal(draft.intent.state,'PENDING');
+  assert.equal((await h.service().decide(draft.intent.id,{decision:'approve',payloadHash:draft.intent.payloadHash})).intent.state,'ACKNOWLEDGED');
+ }finally{h.close();}
+});
+test('reviewed protection survives ticket expiry and discretionary pause, without changing its exact GTC stop',async()=>{
+ const h=harness();try{
+  await h.service().activate();const first=await h.service().create(payload());const approved=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  const entry=h.state.sent.get(approved.intent.clientOrderId);Object.assign(entry,{status:'filled',filled_qty:'1',filled_avg_price:'99'});h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];
+  await h.service().reconcileAll();await h.service().pause({paused:true,reason:'Stop discretionary entries.'});
+  h.state.now+=86400000;h.state.isOpen=false;
+  const maintained=await h.service().maintainProtection();assert.equal(maintained.healthy,true);assert.equal(maintained.protection.state,'ACKNOWLEDGED');
+  const stop=h.state.sent.get((await h.db.prepare('SELECT client_order_id FROM trade_protective_orders').first()).client_order_id);
+  assert.equal(stop.qty,'1');assert.equal(stop.stop_price,'95.00');assert.equal(stop.time_in_force,'gtc');assert.equal(stop.extended_hours,false);
+  const list=await h.service().list(),child=list.protection.reviewedChildren[0];assert.equal(child.parentPayloadHash,first.intent.payloadHash);assert.equal(child.parentId,first.intent.id);
+  assert.equal(list.trading.paused,true);assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);await h.service().maintainProtection();assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+ }finally{h.close();}
+});
+test('protective cancellation is separately owner-bound, one-shot and not confirmed until lookup; manual flat exit retires only after confirmation',async()=>{
+ const h=harness();try{
+  await h.service().activate();const first=await h.service().create(payload()),submitted=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];await h.service().reconcileAll();
+  const child=(await h.service().maintainProtection()).protection;
+  await assert.rejects(h.service().cancelProtection(first.intent.id,{payloadHash:'0'.repeat(64),protectionId:child.id}));
+  const input={payloadHash:first.intent.payloadHash,protectionId:child.id};let result=await h.service().cancelProtection(first.intent.id,input);
+  assert.deepEqual(result.cancel,{requested:true,confirmed:false});await h.service().cancelProtection(first.intent.id,input);assert.equal(h.calls.filter(c=>c.method==='DELETE').length,1);
+  const brokerStop=h.state.sent.get(child.clientOrderId);Object.assign(brokerStop,{status:'canceled'});h.state.orders=[];h.state.now++;
+  result=await h.service().cancelProtection(first.intent.id,input);assert.equal(result.cancel.confirmed,true);assert.equal(result.trading.protectionReady,false);
+  // Cancellation alone leaves the held share unresolved; it never mints a replacement.
+  await h.service().maintainProtection();assert.equal((await h.service().status()).unresolvedProtection,1);assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+  h.state.positions=[];h.state.now++;assert.equal((await h.service().maintainProtection()).healthy,true);
+  assert.equal((await h.db.prepare('SELECT reason FROM trade_protection_retirements').first()).reason,'VERIFIED_FLAT_POSITION');
+ }finally{h.close();}
+});
+
+ test('transition permits sequential reviewed orders without a timed cooldown after terminal reconciliation',async()=>{
+ const h=await transitionHarness();try{
+  const first=await h.service().create(payload()),sent=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  assert.equal(sent.intent.state,'ACKNOWLEDGED');const broker=h.state.sent.get(sent.intent.clientOrderId);broker.status='canceled';
+  await h.service().reconcileAll();await h.service().maintainProtection();
+  const context=await h.service().context(['MSFT']);assert.equal(context.drafting.turnover.nextSubmissionAt,null);assert.equal(context.drafting.blockers.includes('PACING_WAIT'),false);
+  const next=payload();next.order.symbol='MSFT';const second=await h.service().create(next),result=await h.service().decide(second.intent.id,{decision:'approve',payloadHash:second.intent.payloadHash});
+  assert.equal(result.intent.state,'ACKNOWLEDGED');assert.equal(h.calls.filter(c=>c.method==='POST').length,2);
+ }finally{h.close();}
+});
+
+test('existing owner cash-only activation remains valid after a scheduling-only policy revision',async()=>{
+ const h=harness();try{
+  await h.service().activate();const before=await h.db.prepare('SELECT policy_version FROM live_trading_activation').first();
+  assert.equal(before.policy_version,'phone-live-v1-20261116');assert.equal((await h.service().status()).enabled,true);assert.equal((await h.service().status()).limits.minIntervalMinutes,0);
+ }finally{h.close();}
+});
+
+test('actual broker snapshot validation refreshes a stale quote and sends the original reviewed order once',async()=>{
+ const h=harness();try{
+  await h.service().activate();const saved=await h.service().create(payload());h.state.quoteSequence=[new Date(NOW-900001).toISOString(),new Date(NOW).toISOString()];const before=h.calls.filter(c=>c.method==='quotes').length;
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});assert.equal(result.intent.state,'ACKNOWLEDGED');assert.equal(h.calls.filter(c=>c.method==='quotes').length-before,2);assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
+ }finally{h.close();}
+});
+
+test('draft context refreshes an old quote without creating a trade or spending a proposal',async()=>{
+ const h=harness();try{
+  await h.service().activate();h.state.quoteSequence=[new Date(NOW-900001).toISOString(),new Date(NOW).toISOString()];const before=h.calls.filter(c=>c.method==='quotes').length;
+  const context=await h.service().context(['AAPL']);assert.equal(context.quotes[0].timestamp,new Date(NOW).toISOString());assert.equal(h.calls.filter(c=>c.method==='quotes').length-before,2);assert.equal(h.calls.filter(c=>c.method==='POST').length,0);assert.equal((await h.db.prepare('SELECT COUNT(*) AS total FROM trade_intents').first()).total,0);
+ }finally{h.close();}
+});
+
+test('candidate context gets its quote after slow broker metadata so fresh data does not age during that work',async()=>{
+ const h=harness();try{
+  await h.service().activate();h.state.quoteAgeMs=8000;let reads=0;h.state.onConfiguration=()=>{if(++reads===2)h.state.now+=4000;};
+  const context=await h.service().context(['AAPL']);assert.equal(Date.parse(context.quotes[0].timestamp),h.state.now-8000);assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+ }finally{h.close();}
+});
+test('execution reads its final quote after the second coherent account read, preserving all10-second checks',async()=>{
+ const h=harness();try{
+  await h.service().activate();const saved=await h.service().create(payload());h.state.quoteAgeMs=8000;let reads=0;h.state.onOrders=()=>{if(++reads===2)h.state.now+=4000;};
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});assert.equal(result.intent.state,'ACKNOWLEDGED');assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
+ }finally{h.close();}
+});
+
+async function filledStopHarness(){
+ const h=harness();
+ await h.service().activate();
+ const first=await h.service().create(payload());await markClaude(h,first.intent);
+ const approved=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+ Object.assign(h.state.sent.get(approved.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});
+ h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];
+ await h.service().reconcileAll();
+ const child=(await h.service().maintainProtection()).protection;
+ return {h,child};
+}
+
+test('a filled protective stop is excluded from daily turnover but stays reported',async()=>{
+ const {h,child}=await filledStopHarness();try{
+  // The stop triggers later the same session: an involuntary exit, so its
+  // notional must not consume the discretionary pacing allowance.
+  const at=new Date(h.state.now).toISOString();
+  await h.db.prepare("UPDATE trade_protective_orders SET state='FILLED',filled_qty=1,reserved_qty=0,filled_average_price='95.00',filled_notional_cents=9500,last_fill_at=?,updated_at=?,last_checked_at=? WHERE id=?").bind(at,at,at,child.id).run();
+  const context=await h.service().context(['MSFT']);
+  // Only the reviewed buy is charged; the stop fill is reported separately.
+  assert.equal(context.drafting.turnover.spent,'100.00');
+  assert.equal(context.drafting.turnover.protectiveExcluded,'95.00');
+  assert.equal(context.drafting.blockers.includes('TURNOVER_LIMIT'),false);
+ }finally{h.close();}
+});
+
+test('a future-dated protective fill still fails pacing after the exclusion',async()=>{
+ const {h,child}=await filledStopHarness();try{
+  const future=new Date(h.state.now+86400000).toISOString(),at=new Date(h.state.now).toISOString();
+  await h.db.prepare("UPDATE trade_protective_orders SET state='FILLED',filled_qty=1,reserved_qty=0,filled_average_price='95.00',filled_notional_cents=9500,last_fill_at=?,updated_at=?,last_checked_at=? WHERE id=?").bind(future,at,at,child.id).run();
+  await assert.rejects(h.service().context(['MSFT']),error=>error.code==='PACING_HISTORY_INVALID');
+ }finally{h.close();}
+});
+
+test('the daily turnover allowance paces Claude orders only, not the owner\'s own tickets',async()=>{
+ const h=harness();try{
+  await h.service().activate();
+  // Exhaust the allowance with a Claude order: 20% of 10000 is 2000.
+  const big=payload();big.order={...big.order,qty:'20',limitPrice:'100.00'};
+  const claude=await h.service().create(big);await markClaude(h,claude.intent);
+  const sent=await h.service().decide(claude.intent.id,{decision:'approve',payloadHash:claude.intent.payloadHash});
+  assert.equal(sent.intent.state,'ACKNOWLEDGED');
+  // Settle it so the next approval is judged on turnover, not an open order.
+  Object.assign(h.state.sent.get(sent.intent.clientOrderId),{status:'filled',filled_qty:'20',filled_avg_price:'100'});
+  h.state.positions=[{symbol:'AAPL',qty:'20',qty_available:'20',market_value:'2000'}];
+  await h.service().reconcileAll();await h.service().maintainProtection();
+  assert.equal((await h.service().context(['MSFT'])).drafting.turnover.remaining,'0.00');
+  // A further Claude order is now capped.
+  const more=payload();more.order={...more.order,symbol:'MSFT',qty:'1',limitPrice:'100.00'};
+  const blocked=await h.service().create(more);await markClaude(h,blocked.intent);
+  const refused=await h.service().decide(blocked.intent.id,{decision:'approve',payloadHash:blocked.intent.payloadHash});
+  assert.equal(refused.intent.state,'REJECTED');assert.equal(refused.intent.reason,'TURNOVER_LIMIT');
+  // The owner's own ticket, written and approved by hand, is not.
+  const mine=payload();mine.order={...mine.order,symbol:'NVDA',qty:'1',limitPrice:'100.00'};
+  const manual=await h.service().create(mine);
+  assert.equal((await h.service().decide(manual.intent.id,{decision:'approve',payloadHash:manual.intent.payloadHash})).intent.state,'ACKNOWLEDGED');
+ }finally{h.close();}
+});
+
+test('an owner ticket never consumes the allowance Claude is paced by',async()=>{
+ const h=harness();try{
+  await h.service().activate();
+  const mine=payload();mine.order={...mine.order,qty:'5',limitPrice:'100.00'};
+  const manual=await h.service().create(mine);
+  assert.equal((await h.service().decide(manual.intent.id,{decision:'approve',payloadHash:manual.intent.payloadHash})).intent.state,'ACKNOWLEDGED');
+  // 500 of owner turnover leaves Claude's allowance untouched.
+  const context=await h.service().context(['MSFT']);
+  assert.equal(context.drafting.turnover.spent,'0.00');
+  assert.equal(context.drafting.turnover.remaining,context.drafting.turnover.released);
+ }finally{h.close();}
+});
+
+test('a wide quote zeroes the sellable quantity, not just the buy headroom',async()=>{
+ const h=harness();try{
+  await h.service().activate();
+  h.state.positions=[{symbol:'AAPL',qty:'3',qty_available:'3',market_value:'300'}];
+  // A healthy spread leaves the exit available.
+  const fine=(await h.service().context(['AAPL'])).drafting.symbols[0];
+  assert.equal(fine.sellAvailableQty,'3');
+  assert.equal(fine.blockers.includes('WIDE_QUOTE'),false);
+  // A spread past the guard blocks BOTH sides: a sell drafted here could never
+  // pass its approval-time check.
+  h.state.quoteValues={AAPL:{bp:90,ap:100}};
+  const wide=(await h.service().context(['AAPL'])).drafting.symbols[0];
+  assert.ok(wide.blockers.includes('WIDE_QUOTE'));
+  assert.equal(wide.buyMaximumNotional,'0.00');
+  assert.equal(wide.sellAvailableQty,'0');
+ }finally{h.close();}
+});

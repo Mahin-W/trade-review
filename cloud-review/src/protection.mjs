@@ -1,0 +1,181 @@
+import {observeLiveOrder} from './live-execution.mjs';
+import {ReviewError} from './errors.mjs';
+import {createProtectionStore} from './protection-store.mjs';
+import {cashOnlyConfiguration,eligibleLiveAccount} from './live-risk.mjs';
+
+const INCIDENT_ID='00000000-0000-4000-8000-000000000002';
+const ACTIVE=new Set(['CLAIMED','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED']);
+const TERMINAL=new Set(['FILLED','CANCELED','EXPIRED','REJECTED']);
+const OPEN=new Set(['new','accepted','pending_new','partially_filled']);
+const fail=code=>{const e=new ReviewError(409,`Reviewed protection is unavailable (${code}).`);e.code=code;throw e;};
+const check=(condition,code='PROTECTION_UNAVAILABLE')=>{if(!condition)fail(code);};
+function units(value,places=9){
+ check(typeof value==='string'&&/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value));
+ const [w,f='']=value.split('.');check(w.length<=12&&f.length<=places);
+ return BigInt(w)*10n**BigInt(places)+BigInt(f.padEnd(places,'0'));
+}
+function numberText(value){
+ check(typeof value==='number'&&Number.isFinite(value)&&value>=0);
+ const [c,e='0']=String(value).split('e'),[w,f='']=c.split('.'),digits=w+f,point=w.length+Number(e);
+ return point<=0?'0.'+'0'.repeat(-point)+digits:point>=digits.length?digits+'0'.repeat(point-digits.length):digits.slice(0,point)+'.'+digits.slice(point);
+}
+const q=value=>units(typeof value==='number'?numberText(value):value);
+const decimal=value=>{const w=value/1000000000n,f=String(value%1000000000n).padStart(9,'0').replace(/0+$/,'');return String(w)+(f?'.'+f:'');};
+function observation(order,child){
+ check(order&&typeof order.id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(order.id)&&order.client_order_id===child.clientOrderId&&
+  (child.brokerOrderId==null||order.id===child.brokerOrderId)&&order.symbol===child.symbol&&order.side==='sell'&&order.type==='stop'&&
+  order.asset_class==='us_equity'&&['simple',''].includes(order.order_class)&&order.time_in_force==='gtc'&&order.extended_hours===false&&
+  order.limit_price==null&&order.replaces==null&&order.replaced_by==null&&order.take_profit==null&&order.stop_loss==null&&
+  (order.legs==null||Array.isArray(order.legs)&&order.legs.length===0),'PROTECTION_MISMATCH');
+ check(units(order.qty)===q(child.qty)&&units(order.stop_price,4)===units(child.stopPrice,4),'PROTECTION_MISMATCH');
+ const fill=units(order.filled_qty),total=q(child.qty),terminal=['filled','canceled','expired','rejected'].includes(order.status);
+ check(fill<=total&&(OPEN.has(order.status)||terminal),'PROTECTION_UNRESOLVED');
+ check(order.status!=='filled'||fill===total,'PROTECTION_MISMATCH');
+ check(!OPEN.has(order.status)||fill<total,'PROTECTION_MISMATCH');
+ check(order.status!=='partially_filled'||fill>0n,'PROTECTION_MISMATCH');
+ if(fill>0n)check(units(order.filled_avg_price,18)>0n,'PROTECTION_MISMATCH');
+ const filled=Number(decimal(fill));check(q(filled)===fill,'PROTECTION_MISMATCH');
+ return {state:terminal?order.status.toUpperCase():fill>0n?'PARTIALLY_FILLED':'ACKNOWLEDGED',filledQty:filled,
+  reservedQty:terminal?0:Number(decimal(total-fill)),...(fill>0n?{filledAveragePrice:order.filled_avg_price}:{}),brokerOrderId:order.id,brokerStatus:order.status};
+}
+/** Coverage measures reviewed fills, not all legacy holdings. A stop trigger is
+ * neither a guaranteed sale nor protection outside the regular session. */
+export function reviewedProtectionCoverage(parents,children,orders){
+ let unresolvedProtection=0,pending=0n;
+ if(orders!==undefined)check(Array.isArray(orders)&&orders.length<500);
+ for(const parent of parents){
+  let covered=0n;const bought=q(parent.filledQty);
+  for(const child of children.filter(c=>c.parentId===parent.id)){
+   let seen=child;
+   if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)&&orders!==undefined){
+    try{const current=orders.find(o=>o.client_order_id===child.clientOrderId);seen=current?{...child,...observation(current,child)}:{...child,state:'UNKNOWN'};}catch{seen={...child,state:'UNKNOWN'};}
+   }
+   covered+=q(child.filledQty);
+   if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(seen.state))covered+=q(child.qty)-q(child.filledQty);
+  }
+  if(covered!==bought){unresolvedProtection++;if(covered<bought)pending+=bought-covered;}
+ }
+ return {unresolvedProtection,pendingProtectionShares:decimal(pending),coverageReady:unresolvedProtection===0};
+}
+
+/** One bounded unit per invocation. The dispatch marker is durable before POST;
+ * a timeout, crash or 404 after that marker is lookup-only, without reposting. */
+export function createProtectionCoordinator({db,accountId,owner='owner',broker,now=Date.now,canSubmit=async()=>{}}){
+ check(db?.prepare&&typeof now==='function'&&typeof canSubmit==='function');
+ const store=createProtectionStore(db,{accountId,owner,now});
+ const clock=()=>{const at=now();check(Number.isSafeInteger(at)&&at>=0&&at<Date.parse('9999-12-31T23:59:59Z'));return at;};
+ const scope=()=>check(broker?.mode==='live'&&broker.accountId===accountId,'WRONG_ACCOUNT');
+ async function health(healthy,code){
+  const at=clock();await db.batch([
+   db.prepare(`INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES('protection','',?,?,?,?,?)
+    ON CONFLICT(component,subject) DO UPDATE SET ok=excluded.ok,code=excluded.code,last_attempt=excluded.last_attempt,last_success=CASE WHEN excluded.ok=1 THEN excluded.last_attempt ELSE last_success END,
+    failures=CASE WHEN excluded.ok=1 THEN 0 ELSE failures+1 END WHERE last_attempt<=excluded.last_attempt`).bind(healthy?1:0,code,at,healthy?at:null,healthy?0:1),
+   db.prepare(`INSERT INTO health_incidents(id,component,subject,code,first_seen,last_seen,resolved_at)
+    SELECT ?,'protection','',?,?,?,? WHERE (?=0 OR EXISTS(SELECT 1 FROM health_incidents WHERE id=?))
+    AND EXISTS(SELECT 1 FROM health_observations WHERE component='protection' AND subject='' AND last_attempt=? AND ok=? AND code=?)
+    ON CONFLICT(id) DO UPDATE SET code=excluded.code,last_seen=excluded.last_seen,resolved_at=excluded.resolved_at,
+    generation=generation+CASE WHEN (resolved_at IS NULL)!=(excluded.resolved_at IS NULL) THEN 1 ELSE 0 END
+    WHERE last_seen<=excluded.last_seen`).bind(INCIDENT_ID,code,at,at,healthy?at:null,healthy?1:0,INCIDENT_ID,at,healthy?1:0,code)
+  ]);
+ }
+ async function unknown(child,reason){return store.finish(child.id,{state:'UNKNOWN',reservedQty:child.reservedQty,reason,now:clock()});}
+ async function reconcile(child){
+  try{const result=await broker.getOrderByClientId(child.clientOrderId);if(!result)return unknown(child,'PROTECTION_NOT_FOUND');return await store.finish(child.id,{...observation(result,child),now:clock()});}
+  catch{return unknown(child,'PROTECTION_LOOKUP_UNCERTAIN');}
+ }
+ async function submit(child,parent,leaseUntil){
+  const children=await store.list();
+  if(child.dispatchStartedAt)return reconcile(child);
+  let snapshot,deadline;
+  try{
+   scope();await canSubmit(child);
+   // Reconfirm the entry fill before authorizing a child. A durable parent
+   // journal alone cannot establish that a later broker correction did not
+   // bust/reduce the acquisition while older same-symbol holdings remain.
+   snapshot=await broker.snapshotProtection(child.symbol);
+   const parentOrder=await broker.getOrderByClientId(parent.clientOrderId);
+   const entry=observeLiveOrder(parentOrder,parent,parent.clientOrderId);
+   check(q(entry.filledQty)>=q(child.toQty),'PROTECTION_PARENT_CHANGED');
+   const at=clock(),captured=Date.parse(snapshot?.capturedAt),market=Date.parse(snapshot?.clock?.timestamp);
+   check(snapshot?.mode==='live'&&snapshot.coherent===true&&snapshot.account?.id===accountId&&eligibleLiveAccount(snapshot.account)&&cashOnlyConfiguration(snapshot.configuration));
+   for(const flag of ['suspend_trade','closing_transactions_only'])check(!Object.hasOwn(snapshot.configuration,flag)||typeof snapshot.configuration[flag]==='boolean');
+   check(snapshot.configuration.suspend_trade!==true);
+   check(Number.isFinite(captured)&&Number.isFinite(market)&&captured<=at&&market<=at+2000&&at<captured+10000&&at<market+10000,'STALE_DATA');
+   deadline=Math.min(captured,market)+10000;
+   check(snapshot.asset?.symbol===child.symbol&&(snapshot.asset.class??snapshot.asset.asset_class)==='us_equity'&&snapshot.asset.status==='active'&&snapshot.asset.tradable===true);
+   check(Array.isArray(snapshot.positions)&&Array.isArray(snapshot.orders)&&snapshot.orders.length<500);
+   const same=snapshot.orders.find(o=>o.client_order_id===child.clientOrderId);
+   if(same)return store.finish(child.id,{...observation(same,child),now:clock()});
+   const position=snapshot.positions.filter(p=>p.symbol===child.symbol);check(position.length===1,'PROTECTION_SHARES_UNAVAILABLE');
+   const available=units(position[0].qty_available),held=units(position[0].qty);check(available<=held);
+   let openReserved=0n;for(const order of snapshot.orders){if(order.symbol===child.symbol&&order.side==='sell'){const total=units(order.qty),filled=units(order.filled_qty);check(filled<=total);openReserved+=total-filled;}}
+   check(openReserved<=held,'PROTECTION_SHARES_UNAVAILABLE');
+   let reserved=0n;for(const other of children){if(other.id!==child.id&&other.symbol===child.symbol&&ACTIVE.has(other.state)&&!snapshot.orders.some(o=>o.client_order_id===other.clientOrderId))reserved+=q(other.reservedQty);}
+   check(available>=q(child.qty)+reserved&&held-openReserved>=q(child.qty)+reserved,'PROTECTION_SHARES_UNAVAILABLE');
+   await canSubmit(child);
+  }catch(error){
+   // No dispatch was attempted. Keep the durable claim for a later fresh
+   // preflight (for example a transient read outage); never change its terms.
+   return store.finish(child.id,{state:'CLAIMED',reservedQty:child.qty,reason:'PROTECTION_PREFLIGHT_FAILED',now:clock()});
+  }
+  if(!await store.markDispatch(child.id))return store.get(child.id);
+  try{
+   scope();check(clock()<deadline&&clock()<leaseUntil,'STALE_DATA');
+   const result=await broker.submitProtectiveStop({client_order_id:child.clientOrderId,symbol:child.symbol,side:'sell',qty:String(child.qty),stop_price:child.stopPrice,type:'stop',time_in_force:'gtc',extended_hours:false});
+   return await store.finish(child.id,{...observation(result,child),now:clock()});
+  }catch(error){
+   if(error?.outcome==='REJECTED'||error?.outcome==='NOT_SUBMITTED'||error?.code==='STALE_DATA')return store.finish(child.id,{state:'REJECTED',reservedQty:0,reason:'PROTECTION_SUBMISSION_REJECTED',now:clock()});
+   return unknown(child,'PROTECTION_SUBMISSION_UNCERTAIN');
+  }
+ }
+ return {
+  store,
+  reconcile,
+  async maintain(){
+   let processed=false,child=null,workKind=null;const at=clock(),token=crypto.randomUUID(),leaseUntil=at+60000;
+   const lease=await db.prepare('INSERT INTO trade_protection_lease(account_id,token,expires_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET token=excluded.token,expires_at=excluded.expires_at WHERE expires_at<=? RETURNING token').bind(accountId,token,leaseUntil,at).first();
+   if(!lease)return {processed:false,protection:null,healthy:false,busy:true,unresolvedProtection:0};
+   try{
+    scope();let parents=await store.listParents(),children=await store.list();
+    const cursor=await db.prepare('SELECT last_kind FROM trade_protection_work WHERE account_id=?').bind(accountId).first();
+    // Closed, fully protective-sold ranges cannot become a future reservation.
+    for(const p of parents){
+     const rows=children.filter(c=>c.parentId===p.id);
+     if(!TERMINAL.has(p.state)||!rows.every(c=>TERMINAL.has(c.state)))continue;
+     if(rows.reduce((sum,c)=>sum+q(c.filledQty),0n)===q(p.filledQty)){await store.retire(p);processed=true;break;}
+
+    }
+    if(!processed){
+     if(cursor?.last_kind==='range'&&children.some(c=>ACTIVE.has(c.state))){child=await store.next();workKind='reconcile';}
+     if(!child)for(const p of parents){const high=children.filter(c=>c.parentId===p.id).reduce((n,c)=>Math.max(n,c.toQty),0);if(Math.floor(p.filledQty)>high){child=await store.claim(p);if(child){workKind='range';break;}}}
+     const flatCandidates=parents.some(p=>TERMINAL.has(p.state)&&children.some(c=>c.parentId===p.id)&&children.filter(c=>c.parentId===p.id).every(c=>TERMINAL.has(c.state)));
+     if(!child&&(!flatCandidates||Math.floor(clock()/120000)%2===1)){child=await store.next();workKind='reconcile';}
+     if(child){processed=true;child=child.state==='CLAIMED'&&!child.dispatchStartedAt?await submit(child,parents.find(p=>p.id===child.parentId),leaseUntil):await reconcile(child);}
+    }
+    if(!processed){
+     // At most one fresh flat-position check in this invocation. Rotate the
+     // candidate deterministically so a still-held canceled range cannot
+     // prevent later flat ranges from being retired. No authority is in this
+     // cursor; every candidate is rechecked against the durable journal.
+     const candidates=parents.filter(p=>TERMINAL.has(p.state)&&children.some(c=>c.parentId===p.id)&&children.filter(c=>c.parentId===p.id).every(c=>TERMINAL.has(c.state)));
+     const p=candidates[Math.floor(clock()/240000)%candidates.length];
+     if(p){
+      processed=true;const snapshot=await broker.snapshotProtection(p.payload.order.symbol),at=clock(),captured=Date.parse(snapshot?.capturedAt);
+      check(snapshot?.mode==='live'&&snapshot.coherent===true&&snapshot.account?.id===accountId&&Number.isFinite(captured)&&captured<=at&&at<captured+10000&&Array.isArray(snapshot.positions));
+      const held=snapshot.positions.filter(position=>position.symbol===p.payload.order.symbol);check(held.length<=1);
+      if(held.length===0||units(held[0].qty)===0n)await store.retire(p,{reason:'VERIFIED_FLAT_POSITION'});
+     }
+    }
+    if(child&&workKind)await db.prepare('INSERT INTO trade_protection_work(account_id,last_kind,updated_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET last_kind=excluded.last_kind,updated_at=excluded.updated_at WHERE updated_at<=excluded.updated_at').bind(accountId,workKind,clock()).run();
+    parents=await store.listParents();children=await store.list();
+    // A bounded complete open-order read checks every existing stop's current
+    // presence even though only one child journal is reconciled this cycle.
+    const orders=parents.length?await broker.getOrders():[];
+    const coverage=reviewedProtectionCoverage(parents,children,orders),healthy=coverage.coverageReady;
+    await health(healthy,healthy?'OK':'PROTECTION_UNRESOLVED');return {processed,protection:child,healthy,...coverage};
+   }catch{
+    await health(false,'PROTECTION_UNAVAILABLE');return {processed,protection:child,healthy:false,unresolvedProtection:1,pendingProtectionShares:null};
+   }finally{await db.prepare('DELETE FROM trade_protection_lease WHERE account_id=? AND token=?').bind(accountId,token).run();}
+  }
+ };
+}

@@ -1,0 +1,402 @@
+{
+  "timezone": "America/New_York",
+  "model": "Per-task: 09:00 Opus 5.5; 10:00\u201315:00 Sonnet 5.5",
+  "permissions": "Manual tasks require each final tool schema explicitly allowed; audit found create_trade_proposal reset to Needs approval after a schema change. Reconsent and fresh-chat acceptance are required after this update.",
+  "scope": "Research and pending trade drafts with verified owner opt-in; exact phone approval required for every live order",
+  "cadence": "Weekdays, with official exchange-calendar checks inside each run",
+  "morningTarget": "A premarket watchlist before 09:30; queue or tool delays can prevent that deadline",
+  "delivery": "One public report for each successful trading-day morning/open-session hourly run; private holdings assessment and pending cards follow only after durable report.",
+  "researchToInboxVerified": true,
+  "phonePushTestVerified": true,
+  "specificResearchAlertReceiptConfirmed": false,
+  "tradeDraftsRequireOwnerOptIn": true,
+  "optionalTradeTools": [
+    "get_trade_context",
+    "get_market_data",
+    "create_trade_proposal",
+    "get_trade_proposal_receipt"
+  ],
+  "ownerCashOnlyActivationVerified": true,
+  "ownerClaudeTradeDraftOptInVerified": true,
+  "activationStatus": "Owner activation and Claude opt-in verified in D1; real Claude UI get_trade_context returned enabled=true, canExecute=false and 29 positions.",
+  "verifiedReportReceipt": "baec97d7-b07d-401a-872d-2464e09d0141",
+  "verifiedReportCreatedUtc": "2026-11-16T16:49:06Z",
+  "tasks": [
+    {
+      "time": "09:00",
+      "id": "trig_01QGBDegEWJVbqS9HYBNmmaj",
+      "purpose": "Premarket brief",
+      "model": "Opus 5.5",
+      "modelSelectionSaved": true,
+      "promptFile": "claude-morning-instructions.txt",
+      "scheduledHour": 9
+    },
+    {
+      "time": "10:00",
+      "id": "trig_01DgvoaGtiLoHHQQVenqon2o",
+      "purpose": "Intraday observations",
+      "model": "Sonnet 5.5",
+      "modelSelectionSaved": true,
+      "promptFile": "claude-10-instructions.txt",
+      "scheduledHour": 10
+    },
+    {
+      "time": "11:00",
+      "id": "trig_015QtHVjkY1gEF2492Xg7yJM",
+      "purpose": "Intraday observations",
+      "model": "Sonnet 5.5",
+      "modelSelectionSaved": true,
+      "promptFile": "claude-11-instructions.txt",
+      "scheduledHour": 11
+    },
+    {
+      "time": "12:00",
+      "id": "trig_01Kbrqr921AN3cY1b4uvxqLK",
+      "purpose": "Intraday observations",
+      "model": "Sonnet 5.5",
+      "modelSelectionSaved": true,
+      "promptFile": "claude-12-instructions.txt",
+      "scheduledHour": 12
+    },
+    {
+      "time": "13:00",
+      "id": "trig_01VwG4kAjT7GmjPeTEA2cnpz",
+      "purpose": "Intraday observations",
+      "model": "Sonnet 5.5",
+      "modelSelectionSaved": true,
+      "promptFile": "claude-13-instructions.txt",
+      "scheduledHour": 13
+    },
+    {
+      "time": "14:00",
+      "id": "trig_01Com4cngFVvXNmwF4MX2m4o",
+      "purpose": "Intraday observations",
+      "model": "Sonnet 5.5",
+      "modelSelectionSaved": true,
+      "promptFile": "claude-14-instructions.txt",
+      "scheduledHour": 14
+    },
+    {
+      "time": "15:00",
+      "id": "trig_01RWDTcvPAon1P1qwjTF6SD9",
+      "purpose": "Intraday observations",
+      "model": "Sonnet 5.5",
+      "modelSelectionSaved": true,
+      "promptFile": "claude-15-instructions.txt",
+      "scheduledHour": 15
+    }
+  ],
+  "verifiedInClaudeUi": "2026-11-16",
+  "allSevenPromptsUpdatedInClaudeUi": "2026-11-16",
+  "scheduledTasksCanExecuteTrades": false,
+  "liveOrderAuthority": "Only the authenticated phone owner's exact saved trade approval may attempt one order after fresh checks; silence is never approval",
+  "brokerCashOnlyConfigurationVerifiedAt": "2026-11-17T00:33:55.983Z",
+  "liveClaudeToolVerification": {
+    "get_trade_context": {
+      "verified": true,
+      "verifiedAtUtcMinute": "2026-11-17T00:59Z",
+      "tradingEnabled": true,
+      "canExecute": false,
+      "positionsCount": 29
+    },
+    "liveTradeSubmittedAsTest": false,
+    "note": "Context execution is live-verified. Proposal and execution reliability tests intercept broker traffic; no real trade is used as a test."
+  },
+  "researchRunTools": [
+    "start_research_run",
+    "complete_research_run"
+  ],
+  "newToolsRolloutStatus": "Deployed; hosted nine-tool discovery, connector permissions and fresh Sonnet Manual five-call diagnostic verified. Future timed scheduled run remains unverified.",
+  "modelSelectionsSavedInClaudeUi": "2026-11-16",
+  "representativeModelReopenVerified": {
+    "time": "15:00",
+    "model": "Sonnet 5.5",
+    "date": "2026-11-16"
+  },
+  "canonicalPrompts": {
+    "morning": "claude-morning-instructions.txt",
+    "intraday": "claude-intraday-instructions.txt"
+  },
+  "usageGuidance": {
+    "morning": {
+      "maxSearches": 6,
+      "maxSourceOpens": 8,
+      "reportWordsUnder": 400,
+      "maxCompactMarketDataCalls": 3,
+      "maxContextCalls": 2,
+      "maxPendingCards": 0,
+      "maxSymbolsPerCompactCall": 3
+    },
+    "intraday": {
+      "maxSearches": 2,
+      "maxSourceOpens": 3,
+      "maxCompactMarketDataCalls": 1,
+      "maxPendingCards": 3,
+      "quietReplyWordsMax": 60,
+      "materialReportWordsUnder": 200,
+      "maxSymbolsPerCompactCall": 3,
+      "maxContextCalls": 3,
+      "maxProposalAttempts": 3,
+      "reservedSelectedContextRefreshes": 1
+    },
+    "enforcement": "Returned start receipt budget.used/budget.remaining counts admitted calls including failures, shared across two attempts. Hourly contexts: required portfolio, selected candidates, at most one selected-symbol refresh (1-3 symbols); fourth context blocked. Morning contexts remain 2 and proposals 0. Durable identical proposal retries are free; no quota refunds/restarts. Search/open counts are model-declared, not subscription token or weekly-usage caps."
+  },
+  "freshnessControls": {
+    "creationWindowSeconds": 120,
+    "contextValiditySeconds": 3600,
+    "ticketReviewSeconds": 3600,
+    "executionQuoteAgeSeconds": 10,
+    "note": "Current review maximum is 60 minutes from evidence issuance; earlier returned deadlines apply. Proposal creation remains 120 seconds; execution quote age remains 10 seconds. Legacy saved deadlines do not change.",
+    "legacySavedDeadlinesRemainUnchanged": true
+  },
+  "scheduledResearchIsContinuousMonitoring": false,
+  "operationalMonitoring": {
+    "primary": "Cloudflare every minute",
+    "backup": "Independent Oracle monitor with restricted token/push credentials only",
+    "rolloutStatus": "Primary healthy with current cron/backup heartbeats; Oracle installed under separate user, enabled active timer and successful check verified. User explicitly confirmed receipt of the direct Oracle test notification.",
+    "acceptanceIsDelivery": false,
+    "primaryLastCronAt": "2026-11-17T01:45:55.957Z",
+    "backupLastHeartbeatAt": "2026-11-17T01:45:09.720Z",
+    "oracleNodeVersion": "22.23.5",
+    "oracleCannotReadLegacyBrokerEnvironment": true,
+    "newOperationalAlertPhoneDeliveryConfirmed": true,
+    "oracleDirectPushTest": {
+      "accepted": 1,
+      "failed": 0,
+      "removed": 0,
+      "deliveryConfirmed": true,
+      "forcedHealthOutage": false,
+      "userConfirmedPhoneReceipt": true,
+      "confirmationSource": "Explicit user confirmation after provider acceptance; no forced outage",
+      "providerResponseDeliveryConfirmed": false
+    },
+    "oracleBundleSha256": "43ba2647c794b182ad6ede745aa71908db4dad8fd0066554029a57d6bbc0cfc1",
+    "notificationComponents": [
+      "cron",
+      "broker",
+      "quotes",
+      "calendar",
+      "research",
+      "order",
+      "reconciliation",
+      "requests",
+      "push",
+      "backup",
+      "service"
+    ],
+    "partialDataAndTradeToolObservationsVerifiedAt": "2026-11-17T01:32:32.055Z"
+  },
+  "workerDeployment": {
+    "version": "1ac5ec53-a5b9-47b5-9384-0479e4549018",
+    "migrationsApplied": [
+      "0010_watchdog.sql",
+      "0011_context_proofs.sql",
+      "0012_thirty_minute_review.sql"
+    ],
+    "unitTestsPassed": 413,
+    "fullNativeRuntimeSuitePassed": true,
+    "hostedPostDeploymentVerification": "passed: assets/auth/private-file hashes and both MCP protocol generations",
+    "liveVerificationAt": "2026-11-17T01:46:10.014Z",
+    "toolsDiscovered": [
+      "complete_research_run",
+      "create_research_draft",
+      "create_trade_proposal",
+      "get_market_data",
+      "get_research_draft_status",
+      "get_research_policy",
+      "get_trade_context",
+      "get_trade_proposal_receipt",
+      "start_research_run"
+    ]
+  },
+  "hostedReadOnlyVerification": {
+    "verifiedAt": "2026-11-17T01:32:04.923Z",
+    "trading": {
+      "enabled": true,
+      "canExecute": false,
+      "positionCount": 29,
+      "marketOpen": false,
+      "contextProofPresent": true
+    },
+    "marketData": {
+      "provider": "Alpaca",
+      "feed": "iex",
+      "calendar": "available",
+      "barCount": 60,
+      "rawBarsPresent": false,
+      "quoteFreshness": "stale"
+    },
+    "realOrdersSubmitted": 0
+  },
+  "claudeToolPermissions": {
+    "setting": "Audit observed create_trade_proposal Needs approval; final-schema reconsent pending",
+    "verifiedTools": [
+      "complete_research_run",
+      "create_research_draft",
+      "create_trade_proposal",
+      "get_market_data",
+      "get_research_draft_status",
+      "get_research_policy",
+      "get_trade_context",
+      "get_trade_proposal_receipt",
+      "start_research_run"
+    ],
+    "verifiedInClaudeUi": false,
+    "grantsOrderApprovalOrExecution": false,
+    "verificationSurface": "Connector settings: nine named radio groups. Fresh-chat five-call workflow succeeded after explicitly reconfirming Always allow for account context; old chat retained a cached six-tool catalog."
+  },
+  "revisedScheduledRunVerified": false,
+  "claudeFreshChatNewToolWorkflowVerified": true,
+  "claudeFreshChatNewToolWorkflowStatus": "Fresh Sonnet 5.5 Manual diagnostic completed policy/start/compact SPY data/context/completion; stored market_closed receipt independently verified. One repeated context permission prompt was explicitly set to Always allow. No reports, proposals or orders created.",
+  "claudeFreshChatDiagnostic": {
+    "verifiedAt": "2026-11-17T01:16:19.578Z",
+    "healthy": true,
+    "lastCronAt": "2026-11-17T01:15:59.962Z",
+    "run": {
+      "runKey": "research-20261117T01",
+      "status": "COMPLETED",
+      "outcome": "market_closed",
+      "reportId": null,
+      "startedAt": "2026-11-17T01:14:50.493Z",
+      "finishedAt": "2026-11-17T01:15:29.105Z"
+    },
+    "mode": "Sonnet 5.5 Manual, fresh diagnostic chat",
+    "workflow": "policy/start/compact data/context/completion",
+    "actualScheduledRun": false,
+    "realOrdersSubmitted": 0,
+    "reportsCreated": 0,
+    "proposalsCreated": 0,
+    "contextPermissionReconfirmed": true
+  },
+  "candidateGuidance": {
+    "maxPerRun": 3,
+    "isQuota": false,
+    "purpose": "Distinct ranked review options; each requires separate human approval and fresh execution checks",
+    "combinedBudget": "Do not reuse available cash across candidates or count prospective sale proceeds",
+    "liveLimitsChanged": false,
+    "executionNote": "An unresolved order, approval spacing, turnover allowance or shared 60-minute review expiry may prevent additional submissions. Three candidates are not three guaranteed fills."
+  },
+  "multipleCandidatePromptsSavedInClaudeUi": true,
+  "multipleCandidatePromptsVerifiedAt": "2026-11-17T01:29:22.662Z",
+  "candidateAndAlertVerification": {
+    "verifiedAt": "2026-11-17T01:32:32.055Z",
+    "workerVersion": "a3e247d6-9358-49db-ad00-32402a97bb14",
+    "healthy": true,
+    "lastCronAt": "2026-11-17T01:31:57.017Z",
+    "backupHeartbeatAt": "2026-11-17T01:31:56.959Z",
+    "notificationHooksObserved": [
+      {
+        "component": "requests",
+        "subject": "trade-context:portfolio",
+        "code": "OK"
+      },
+      {
+        "component": "requests",
+        "subject": "market-data.tool",
+        "code": "OK"
+      },
+      {
+        "component": "requests",
+        "subject": "market-data.calendar",
+        "code": "OK"
+      },
+      {
+        "component": "requests",
+        "subject": "market-data.history.SPY",
+        "code": "OK"
+      },
+      {
+        "component": "quotes",
+        "subject": "market-data.quote.SPY",
+        "code": "MARKET_CLOSED"
+      },
+      {
+        "component": "requests",
+        "subject": "market-data.monitoring",
+        "code": "OK"
+      }
+    ],
+    "unitTestsPassed": 401,
+    "fullNativeRuntimePassed": true,
+    "nativeWatchdogPassed": true,
+    "nativeMarketDataPassed": true,
+    "oracleBundleSha256": "43ba2647c794b182ad6ede745aa71908db4dad8fd0066554029a57d6bbc0cfc1",
+    "oracleTimerActive": true,
+    "realOrdersSubmitted": 0,
+    "forcedLiveOutage": false,
+    "newPhysicalPhoneDeliveryTest": false,
+    "sevenSavedPromptsVerified": true,
+    "twoSameHourApprovalsSyntheticTest": true,
+    "liveRiskLimitsChanged": false
+  },
+  "thirtyMinutePromptsSavedInClaudeUi": true,
+  "thirtyMinutePromptsVerifiedAt": "2026-11-17T01:42:16.482Z",
+  "thirtyMinuteReviewVerification": {
+    "verifiedAt": "2026-11-17T01:46:10.014Z",
+    "workerVersion": "1ac5ec53-a5b9-47b5-9384-0479e4549018",
+    "contextValiditySeconds": 1800,
+    "creationWindowSeconds": 120,
+    "issuedAt": "2026-11-17T01:46:09.552Z",
+    "validUntil": "2026-11-17T02:16:09.552Z",
+    "canExecute": false,
+    "healthy": true,
+    "lastCronAt": "2026-11-17T01:45:55.957Z",
+    "backupHeartbeatAt": "2026-11-17T01:45:09.720Z",
+    "proposalsCreated": 0,
+    "realOrdersSubmitted": 0,
+    "unitTestsPassed": 413,
+    "nativeRuntimeSuitePassed": true,
+    "hostedChecksPassed": true,
+    "existingDeadlinesPreserved": true
+  },
+  "reliabilityUpdate": {
+    "status": "local implementation; deployment, permission reconsent and timed-run verification pending",
+    "leases": "30 minutes maximum; two attempts share intended scheduled-slot budgets; manual namespace cannot satisfy a scheduled receipt",
+    "sourceCoverage": "model-reported source access and publication claims; provider observations are server-observed; URLs are not independently fetched or verified",
+    "privateStage": "scheduled report must precede private context; no further public MCP data/report work after private context",
+    "notification": "durable SQL outbox; queued/provider acceptance is not phone delivery",
+    "firstPossibleScheduledTradeCard": "10:00 America/New_York"
+  },
+  "protectedEntryContract": {
+    "status": "local prompt contract prepared; broker implementation and deployment verification pending",
+    "buyQuantity": "whole shares only",
+    "entry": "DAY limit",
+    "protection": {
+      "type": "stop",
+      "stopPrice": "exact Claude-chosen justified decimal string",
+      "timeInForce": "gtc",
+      "extendedHours": false
+    },
+    "activation": "Separate GTC stop(s) after confirmed whole-share fills at the phone-approved trigger",
+    "limits": [
+      "fill-to-stop protection gap",
+      "regular-session stop-market only; no overnight trigger",
+      "slippage and no guaranteed fill or loss cap",
+      "broker expiration policy applies"
+    ],
+    "sell": "omit protection; existing fractional quantities remain possible subject to current holdings and native-stop restrictions",
+    "discretionaryExit": "separate exact phone approval",
+    "noDefaultStopPercentage": true
+  },
+  "statusNote": "This manifest contains dated historical rollout evidence. Use WORKFLOW-AUDIT-2026-11-17.md for the latest deployed release and current known limitations; earlier pending/status fields are not current health.",
+  "promptGeneration": {
+    "script": "scripts/generate-claude-prompts.mjs",
+    "checkCommand": "node scripts/generate-claude-prompts.mjs --check",
+    "hourlyTemplate": "claude-intraday-instructions.txt",
+    "morningTemplate": "claude-morning-instructions.txt",
+    "status": "Local compact prompt files prepared 2026-11-18; live Claude save/readback and actual scheduled-run verification pending."
+  },
+  "dailyPromptRepair": {
+    "preparedOn": "2026-11-18",
+    "status": "Local files only; no model run or live UI write performed by prompt repair",
+    "hourlyBefore": {
+      "characters": 20143,
+      "words": 2819
+    },
+    "morningBefore": {
+      "characters": 14747,
+      "words": 2027
+    },
+    "contract": "Report first, every-holding pass, selected candidates; transient refresh only within returned hourly context budget; at most three exact pending cards, objective three supported distinct daily proposals, no minimum or fill promise; owner approves every order."
+  }
+}

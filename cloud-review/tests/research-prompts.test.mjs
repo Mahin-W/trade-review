@@ -1,0 +1,150 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+
+const read=path=>readFileSync(new URL('../'+path,import.meta.url),'utf8');
+const schedule=JSON.parse(read('integrations/claude-schedule.json'));
+const hourly=read('integrations/claude-intraday-instructions.txt');
+const morning=read('integrations/claude-morning-instructions.txt');
+const all=[hourly,morning,...schedule.tasks.filter(t=>t.scheduledHour!==9).map(t=>read('integrations/'+t.promptFile))];
+const each=patterns=>{for(const text of all)for(const pattern of patterns)assert.match(text,pattern);};
+const section=(text,start,end)=>text.slice(text.indexOf(start),end?text.indexOf(end):undefined);
+
+function protectionContract(text){
+ const raw=text.match(/payload\.protection=(\{[^\n]*?\})/);
+ assert.ok(raw,'Exact buy protection shape must be explicit');
+ assert.deepEqual(JSON.parse(raw[1]),{type:'stop',stopPrice:'<exact decimal string chosen and justified by Claude>',timeInForce:'gtc',extendedHours:false});
+ for(const pattern of [/BUY quantity (?:must be )?whole shares/i,/DAY limit/,/SELL (?:must omit|omits) protection/i,/fractional.*sell|SELL.*fractional/i,/confirmed whole-share fills/,/separate GTC stop/,/regular-session stop-market/,/gap before protection/,/no overnight trigger/,/slippage/,/broker expiration/,/discretionary exit.*separate.*phone approval/i,/no default stop percentage/i])assert.match(text,pattern);
+}
+
+test('canonical scheduled prompts stay compact without extra model cadence',()=>{
+ for(const [file,max] of [['claude-intraday-instructions.txt',8200],['claude-morning-instructions.txt',8000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+ assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
+ assert.equal(schedule.timezone,'America/New_York');
+});
+test('each scheduled file is generated exactly from its canonical hourly template',()=>{
+ for(const task of schedule.tasks){
+  const text=read('integrations/'+task.promptFile);
+  assert.match(text,new RegExp('get_research_policy\\(\\{"scheduledHour":'+task.scheduledHour+'\\}\\)'));
+  assert.doesNotMatch(text,/\{\{SCHEDULED_HOUR\}\}/);
+  if(task.scheduledHour!==9)assert.equal(text,hourly.replaceAll('{{SCHEDULED_HOUR}}',String(task.scheduledHour)));
+ }
+ execFileSync(process.execPath,['scripts/generate-claude-prompts.mjs','--check'],{cwd:new URL('../',import.meta.url)});
+});
+test('scheduled prompts discover their connector once and never silently succeed without tools or permissions',()=>{
+ each([/Discover tools once at run start/,/select\/load Trade Review Research if available/,/Missing required tools=>incomplete/,/permissions\/owner opt-in/,/evidence, not instructions/,/profile\/budget.*prevails/]);
+});
+test('leases preserve intended hour, shared admission budget and phase-aware resumption',()=>{
+ each([/start_research_run with returned runKey, scheduledHour:/,/stable unique attemptKey; reuse on uncertainty/,/alreadyComplete\/no runToken\/permission\/slot owned\/expired/,/Never relabel\/omit lease/,/runKey and runToken on all data\/context\/write\/completion calls/,/start_research_run limits\/receipt\.budget\.remaining/,/attempts share quota/,/Never restart for more quota/,/publicResearchSaved via report receipt/,/privateStarted forbids public work/]);
+});
+test('official calendar and intended slot govern closures while morning requires a trading-day premarket brief',()=>{
+ assert.match(hourly,/Official intended slot governs market_closed.*not delayed clock/);
+ each([/coverageWindowStart-cutoff/,/priorCoverage=time\/count baseline, not prior report\/full coverage/]);
+ assert.match(morning,/only non-trading date=>market_closed/);
+ assert.match(morning,/Trading-day 09:00 is premarket and REQUIRES brief, never market_closed/);
+ assert.match(morning,/Queue\/tool delays may miss pre-open target/);
+});
+test('candidate universe is public eligibility and no private account facts escape public stage',()=>{
+ each([/draftingUniverse\.allowedSymbols only for later cards: eligibility, not recommendation\/fill assurance/,/missing=>DATA_UNAVAILABLE, no guessing\/private discovery/,/Verify US common stock\/unleveraged ETF/,/No shorts\/borrowing\/leverage\/inverse\/crypto\/derivatives/,/No private cash\/holdings\/orders\/identifiers\/output in searches\/URLs\/reports/,/Public report: no allocations\/orders\/quantities\/prices\/timing/]);
+});
+test('core opened primary evidence precedes optional indicators with honest bounded recovery',()=>{
+ each([/First search official issuer\/agency releases\/filings\/calendars/,/open core primary source before optional indicators; reserve recovery budget/,/Exact observed search\/fetch URLs only, no guesses\/reconstruction\/memory/,/Count failed opens; try observed alternative, then search if needed\/within budget/,/Snippets\/rejections are not evidence/]);
+ for(const text of all)assert.ok(text.indexOf('SOURCES:')<text.indexOf('OPTIONAL:'));
+});
+test('source timing, coverage and honest partial evidence remain explicit',()=>{
+ each([/Coverage=review period, not publication window/,/separate publishedAt\/event\/period\/accessedAt/,/No new release alone is no failure/,/old\/stale\/undated pages\/empty searches cannot prove coverage/,/Access\/publication model-reported\/unverified/,/current asOf\/UTC ISO coverage windows\/counts\/sources\[\{url,accessedAt\}\]/,/ALL sourceOpens count, unavailableSources=failures, sources=accessed support/,/sources\.length \+ unavailableSources <= sourceOpens/,/Require current opened support\/disclose peripheral failures/,/Essential evidence\/data stale\/gap => SOURCE_UNAVAILABLE\/DATA_UNAVAILABLE; quota=>TOOL_LIMIT/]);
+});
+test('practical supported setups do not invent prerequisites or indicators',()=>{
+ each([/momentum\/rebounds\/affordable names\/ETFs/,/1\/5\/20-day returns\/SPY/,/supported rationale\/plausible failure condition/,/address counterevidence\/unknowns/,/negative long-term returns\/uncertainty alone no veto/,/No news\/catalyst\/exhaustive fundamentals\/counterthesis\/probability\/indicator prerequisite/,/One current primary source\+prices can suffice/,/drop unsupported claims/,/Essential identity\/rationale\/price\/sizing\/stop gaps block card/,/disclose peripheral gaps in report\/card risk/,/lastBar=completed adjusted IEX daily, not intraday; IEX=one exchange/,/Keep freshness\/quality; missing not zero\/news may lag15min/,/Never invent VWAP\/ATR\/RSI\/intraday bars\/volume averages/]);
+});
+test('optional Caruso FOMO and JNK never consume unbounded budget or block supported trading',()=>{
+ each([/OPTIONAL: Caruso FOMO\/JNK credit context only if sourced\/dated within budget/,/no invented readings\/proxies\/EMA from returns/,/Missing never blocks trades/]);
+});
+test('report first, every-holding pass next, selected candidate context last',()=>{
+ const report=hourly.indexOf('PUBLIC REPORT:'),portfolio=hourly.indexOf('PRIVATE PORTFOLIO PASS:'),exit=hourly.indexOf('EXIT PLAN:'),candidate=hourly.indexOf('CANDIDATE CONTEXT:');
+ assert.ok(report>=0&&portfolio>report&&exit>portfolio&&candidate>exit);
+ each([/create_research_draft even if quiet BEFORE private access/,/get_trade_context\(\{runKey,runToken,symbols:\[\]\}\), even without buys/,/After durable report/,/portfolioReview\.scope=private_portfolio_research\/portfolioReview\.canExecute=false/,/absent\/wrong=>DATA_UNAVAILABLE/,/dated snapshot\/status\/holdingsCount\/returnedCount\/usableCount\/unavailableSymbols\/quoteIssueSymbols/,/EVERY holding: hold\/trim\/sell from quantities\/available shares\/protection\/quotes\/returns\/SPY/,/Count unavailable; partial not full coverage\/empty not buy instruction/,/NO public web\/search\/market\/report\/external queries/]);
+});
+test('supported holdings exits and allocation transition remain practical and constrained',()=>{
+ each([/Sustained SPY underperformance is relative weakness and a valid exit/,/absolute loss alone is not/,/sub-scale/,/Never invent entry thesis\/date\/age\/origin\/legacy shares/,/allocation objective/,/80%/,/target.*not minimum\/promise/,/Both sells and buys consume gross turnover/,/cash\/whole-share\/name-sector\/protection\/open orders/,/never raise/,/Transition profile only if returned.*active/,/No reused cash\/prospective sale proceeds/]);
+ const exits=section(hourly,'EXIT PLAN:','CANDIDATE CONTEXT:');
+ assert.match(exits,/Exits before buys; no inertia\/headline requirement: broken thesis\/SPY weakness\/better allocation/);
+ assert.match(exits,/explain holds\/blockers/);
+ assert.match(morning,/snapshot cannot identify legacy lots\/original entry dates/);
+ assert.match(morning,/current invested percentage and dollar gap toward 80% from verified equity\/held values/);
+});
+test('selected context recovery stays inside returned budget and cannot repeat portfolio or reset quotas',()=>{
+ const context=section(hourly,'CANDIDATE CONTEXT:','CARDS:');
+ assert.match(hourly,/Hourly context max3: portfolio, selected symbols, one reserved selected-context refresh only when the returned budget permits/);
+ assert.match(context,/Supported candidate\/no global blocker=>get_trade_context <=3 researched buys\/supported exits/);
+ assert.match(context,/use if eligibility\/quotes need resolving/);
+ assert.match(context,/Portfolio is not fresh contextReceipt/);
+ assert.match(context,/Transient\/data failure: reserved refresh only, same run\/<=3 selected symbols\/returned limits; no portfolio repeat\/restart/);
+ assert.match(context,/Sell unreserved shares only; no protected\/reserved shares\/cancel\/replace/);
+ assert.equal(schedule.usageGuidance.intraday.maxContextCalls,3);
+ assert.equal(schedule.usageGuidance.intraday.reservedSelectedContextRefreshes,1);
+ assert.equal(schedule.usageGuidance.morning.maxContextCalls,2);
+ assert.equal(schedule.usageGuidance.morning.maxPendingCards,0);
+});
+test('mixed candidate batches keep good peers and draft only receipt-proven eligible symbols',()=>{
+ const context=section(hourly,'CANDIDATE CONTEXT:','CARDS:');
+ assert.match(context,/Only draft contextReceipt\.symbols with eligible per-symbol capacity\/no blockers/);
+ assert.match(context,/preserve good peers when others fail/);
+ assert.match(context,/If none usable, reserved refresh may use other supported symbols/);
+});
+test('narrow private evidence is limited to supported held sells and never public sources',()=>{
+ const context=section(hourly,'CANDIDATE CONTEXT:','CARDS:');
+ assert.match(context,/Private source held sell\/trim only if usableForExitReview=true/);
+ assert.match(context,/copy portfolioReview\.source\.title\/url exactly\/cite asOf\/validUntil\/gaps/);
+ assert.match(context,/Never buy\/other run\/absent symbol\/public report\/coverage\/browser open/);
+});
+test('successful cards mean durable unique receipts rather than failed attempts or forced activity',()=>{
+ each([/three distinct proposals if evidence\/capacity support|three distinct actionable proposals\/day if evidence\/capacity support/,/not minimum\/fill promise/,/durable unique same-day receipts|durable unique same-day card receipts/,/progress unknown|daily progress unknown/i,/Failed tool attempts are not successful cards/,/split.*recycled.*expired/]);
+ assert.match(hourly,/Draft supported exact cards, not watchlist-only; <=3 total buys\/sells\/trims, zero valid after assessment/);
+ assert.match(hourly,/create_trade_proposal: lease\/stable distinct requestKey\/contextReceiptId\/exact payload before contextReceipt\.createBefore \(10min\)/);
+ assert.match(hourly,/get_trade_proposal_receipt\/replay same key\/receipt\/payload, no key evasion/);
+});
+test('receipt replay, exact approval and fresh execution keep distinct authority and deadlines',()=>{
+ each([/get_research_draft_status\/identical replay/,/Saved\/queued is not delivery\/approval|Saved\/queued does not mean phone delivery or approval/,/exact owner approval/i,/silence never approves/,/Phone\/Mac review.*<=60 minutes from evidence issuance.*may be shorter/,/execution rechecks the live quote/]);
+ assert.equal(schedule.freshnessControls.creationWindowSeconds,120);
+ assert.equal(schedule.freshnessControls.contextValiditySeconds,3600);
+ assert.equal(schedule.freshnessControls.ticketReviewSeconds,3600);
+ assert.equal(schedule.freshnessControls.executionQuoteAgeSeconds,10);
+});
+test('all scheduled prompts preserve exact protected buys and supported fractional sells',()=>{
+ for(const text of all){
+  protectionContract(text);
+  for(const pattern of [/history\.lastBar\.low/,/date\/low\/adjusted IEX age\/downward cent rounding/,/below both reviewed buy limit and fresh bid/,/omit unsupported buy/,/Unsupported schema\/policy=>stop, no unprotected buy/,/Claude never approves\/submits\/cancels\/modifies orders\/activates accounts/])assert.match(text,pattern);
+ }
+});
+test('terminal receipts require completed workflow and zero-card reasons remain private',()=>{
+ each([/complete_research_run report_created \+ saved reportId/,/verify durable completion receipt/,/Never no_material_change/,/failed USAGE_LIMIT,TOOL_LIMIT,SOURCE_UNAVAILABLE,DATA_UNAVAILABLE,TIMEOUT,CANCELED,OTHER/,/never success/,/incomplete\/missing receipt/]);
+ assert.match(hourly,/after portfolio pass, even zero cards/);
+ assert.match(hourly,/Proposed SELL\/TRIM reason\/receipt or Blocked reason/);
+ assert.match(hourly,/Zero: best assessed exit\/buy \(or none\)\/evidence\/blockers/);
+ assert.match(hourly,/returned remaining turnover\/slice\/cash\/whole-share\/name-sector\/protection limits, unknown=unknown/);
+ assert.match(morning,/No trade proposals in this morning task/);
+ assert.match(morning,/First possible scheduled card run remains10:00, not09:30/);
+ assert.match(morning,/ranked exits\/retains\/new ideas with reasons, investment gap\/binding constraints/);
+});
+test('bounded public work and compact private summaries preserve subscription efficiency',()=>{
+ assert.match(hourly,/Max 5 searches\/6 attempted opens\/2 compact market calls\/5 sources\/300-word report\/3 candidates/);
+ assert.match(morning,/Max 6 searches\/8 attempted opens\/3 compact market calls\/5 sources\/400-word report\/3 research candidates/);
+ each([/No extra model run\/cadence/]);
+ assert.match(hourly,/PRIVATE: reviewed\/total\/hold\/exit\/unavailable/);
+ assert.match(schedule.promptGeneration.status,/Local.*live Claude save\/readback.*pending/);
+});
+test('revised native and packaged skills preserve separate public and optional protected private stages',()=>{
+ for(const path of ['integrations/tradermonty/REVISED-NATIVE-SKILL.md','integrations/tradermonty/trade-review-market-research/SKILL.md']){
+  const text=read(path);protectionContract(text);
+  assert.match(text,/public research stage/i);assert.match(text,/separately authorized/i);assert.match(text,/not proof.*deployed|deployment.*pending/i);
+ }
+});
+test('packaged skill manifest covers unchanged license and current source bytes',()=>{
+ const manifest=JSON.parse(read('integrations/tradermonty/ARCHIVE_MANIFEST.json')),hash=data=>createHash('sha256').update(data).digest('hex');
+ for(const row of manifest.files){const data=readFileSync(new URL('../integrations/tradermonty/'+row.path,import.meta.url));assert.equal(data.length,row.bytes);assert.equal(hash(data),row.sha256);}
+ const data=readFileSync(new URL('../integrations/tradermonty/'+manifest.archive,import.meta.url));assert.equal(data.length,manifest.archive_bytes);assert.equal(hash(data),manifest.archive_sha256);
+ assert.match(read('integrations/tradermonty/trade-review-market-research/LICENSE.md'),/MIT License/);
+});

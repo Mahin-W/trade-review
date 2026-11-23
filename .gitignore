@@ -1,0 +1,42 @@
+# --- Secrets. Never commit. ---
+.env
+.env.*
+!.env.example
+.dev.vars
+**/.dev.vars
+**/.local/
+*.pem
+*.key
+.wrangler/
+
+# --- Dependencies and build output ---
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+public/vendor/
+__pycache__/
+*.pyc
+venv/
+.venv/
+.venv-timesfm/
+
+# --- Local data, logs and scratch ---
+data_cache/
+models/
+logs/
+**/logs/
+trades.csv
+*.sqlite
+*.sqlite*
+*.png
+.DS_Store
+
+# Historical trading data and archived retired source stay local.
+/archive/
+
+# Your own deployment config (copy from wrangler.example.jsonc)
+cloud-review/wrangler.jsonc
+
+# Local secrets
+cloud-review/.env

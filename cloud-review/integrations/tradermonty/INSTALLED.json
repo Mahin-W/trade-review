@@ -1,0 +1,20 @@
+{
+  "skillUrl": "https://claude.ai/customize/skills/yours/id/skill_01JEmXDALQ9ktPXzoxDnk2Sa",
+  "enabled": true,
+  "version": 1,
+  "nativeSingleSkill": true,
+  "archiveSha256": "dc234e74b6bd2da26e24a3f63a9bd63d1de6f3ca8f145ba679af30414221ffd5",
+  "skillSha256": "f56be255122d3fed2fd42dff70c9e3b0f15449b8ccb7a2c1478635d893f0f1c4",
+  "files": [
+    ".claude-plugin/plugin.json",
+    "skills/trade-review-market-research/SKILL.md"
+  ],
+  "liveRunVerified": true,
+  "verifiedRunUrl": "https://claude.ai/chat/d5de0d18-ab21-4b79-b9d7-f7337e65b81b",
+  "verifiedRunStartedAt": "2026-11-16T10:06:00-05:00",
+  "verification": "Completed scheduled research; Claude Used in this session lists trade-review-market-research. This verifies skill invocation, not report accuracy, push delivery or trading performance.",
+  "taskUrl": "https://claude.ai/scheduled-task/trig_01QGBDegEWJVbqS9HYBNmmaj",
+  "taskMethodSaved": true,
+  "scheduledRunStatus": "completed",
+  "recordedAt": "2026-11-16T15:43:49.389Z"
+}

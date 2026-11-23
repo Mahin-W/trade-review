@@ -1,0 +1,189 @@
+import { ReviewError } from './errors.mjs';
+import { tradeOrderAmounts, meetsMinimumBuy, validateProtectivePlan } from './trade-intents.mjs';
+import { QUOTE_MAX_AGE_MS, SYSTEM_MAX_AGE_MS, FUTURE_SKEW_MS, ABSOLUTE_MAX_AGE_MS } from './freshness.mjs';
+
+// Server-owned classifications, never supplied by a proposal. Unknown holdings
+// count against every sector cap; unknown purchases are rejected. This bounded
+// initial universe is a risk policy, not a recommendation or a stock ranking.
+const groups={
+ technology:'AAPL MSFT NVDA AVGO AMD INTC MU CSCO ORCL CRM ADBE IBM QCOM TXN AMAT LRCX KLAC ASML TSM CRWD DDOG DELL ESTC FROG FTNT HPE PAYC TEAM PANW PLTR NOW SNOW NET',
+ communication:'GOOG GOOGL META NFLX DIS FOXA GSAT T VZ TMUS',
+ discretionary:'AMZN TSLA HD LOW MCD SBUX BKNG NKE',
+ staples:'WMT COST PG KO PEP PM MO',
+ financials:'JPM BAC WFC C GS MS V MA AXP BLK SCHW BPOP CFR SLF ARCC',
+ healthcare:'JNJ UNH LLY ABBV MRK PFE AMGN GILD TMO ABT CORT GH ILMN TECH TWST TXG',
+ industrials:'CAT DE GE RTX LMT UNP UPS BA HON',
+ utilities:'AEE AES EVRG FTS NEE DUK SO',
+ real_estate:'AMH EGP SPG PLD WELL EQIX',
+ energy:'XOM CVX COP SLB',
+ materials:'LIN APD FCX NEM',
+ diversified_equity:'SPY VOO IVV VTI QQQ DIA IWM VT',
+ government_bonds:'SGOV SHY IEF TLT',
+ gold:'GLD IAU'
+};
+const etfGroups=new Set(['diversified_equity','government_bonds','gold']);
+const assets=Object.fromEntries(Object.entries(groups).flatMap(([sector,symbols])=>symbols.split(' ').map(symbol=>[symbol,Object.freeze({sector,kind:etfGroups.has(sector)?'unleveraged_etf':'equity',leveraged:false})])));
+export const CASH_ONLY_ACTIVATION_VERSION='phone-live-v1-20261116';
+// Turnover is a flat daily cap, not an intraday drip: initialTurnoverPercent
+// equals dailyTurnoverPercent, so the full 20% allowance is available as soon
+// as the pacing window opens. slicePercent is 100 to retire the per-order cap;
+// a single order is still bound by cash, the 5% per-name and 25% sector limits
+// on buys, and available shares on sells.
+// namePercent is 35 so a whole single share of a higher-priced name is buyable
+// on a small account; sectorPercent must stay above it or the sector cap would
+// bind first and silently reproduce the per-name block it replaces.
+export const LIVE_POLICY=Object.freeze({version:'phone-live-v4-20261119',grossPercent:80,namePercent:35,sectorPercent:50,
+ dailyTurnoverPercent:20,initialTurnoverPercent:20,slicePercent:100,openDelayMinutes:15,closeBufferMinutes:30,minIntervalMinutes:0,
+ quoteMaxAgeMilliseconds:QUOTE_MAX_AGE_MS,systemMaxAgeMilliseconds:SYSTEM_MAX_AGE_MS,maxQuoteSpreadPercent:1,
+ // A tiny leftover position can be permanently unsellable: on IEX an odd lot of
+ // a high-priced name quotes several percent wide, so the 1% guard strands it.
+ // A full exit worth less than this may cross a wider spread, because the few
+ // cents lost are smaller than the cost of holding dust forever. Sized off the
+ // live BID, never the reviewed limit, so a low limit cannot fake a small exit.
+ dustExitMaxValue:60,dustExitSpreadPercent:8,allowedAssets:Object.freeze(assets)});
+const fail=(code,message)=>{const error=new ReviewError(409,message);error.code=code;throw error;};
+const check=(v,code,message)=>{if(!v)fail(code,message);};
+function n(value,label,{positive=false,signed=false}={}){
+ check((typeof value==='string'&&/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value))||typeof value==='number','INVALID_DATA',`${label} is unavailable.`);
+ const num=Number(value);check(Number.isFinite(num)&&Math.abs(num)<=1e12&&(signed|| (positive?num>0:num>=0)),'INVALID_DATA',`${label} is invalid.`);return num;
+}
+function fresh(value,now,label,maxAge=SYSTEM_MAX_AGE_MS){const t=Date.parse(value);const limit=Math.min(maxAge,ABSOLUTE_MAX_AGE_MS);check(typeof value==='string'&&Number.isFinite(t)&&t<=now+FUTURE_SKEW_MS&&t>=now-limit,'STALE_DATA',`${label} is stale or unavailable.`);}
+// Draft eligibility and execution must agree on the same current IEX quote.
+// This is a preflight check, never a substitute for a fresh execution snapshot.
+export function validateLiveQuote(quote,now){
+ const {bid,ask}=quoteNumbers(quote,now);spreadCheck({bid,ask},LIVE_POLICY.maxQuoteSpreadPercent);
+ return {bid,ask};
+}
+function quoteNumbers(quote,now){
+ fresh(quote?.t,now,'IEX quote',LIVE_POLICY.quoteMaxAgeMilliseconds);
+ const bid=n(quote.bp,'Bid',{positive:true}),ask=n(quote.ap,'Ask',{positive:true});
+ check(ask>=bid,'WIDE_QUOTE','The IEX quote is crossed.');
+ return {bid,ask};
+}
+function spreadCheck({bid,ask},maxPercent){
+ check((ask-bid)/((ask+bid)/2)<=maxPercent/100,'WIDE_QUOTE',`The IEX quote is crossed or its spread exceeds ${maxPercent}%.`);
+}
+// The reviewed limit is a maximum buy price or minimum sell price. A favorable
+// move does not change that authorization; the current quote must still make
+// the exact order marketable and keep a reviewed buy stop below the bid.
+export function validateLiveOrderQuote(payload,quote,now){
+ const order=payload?.order,{price,qty}=tradeOrderAmounts(order);
+ const {bid,ask}=quoteNumbers(quote,now);
+ // Only a sell small enough to be dust, valued at the live bid, gets the wider
+ // spread allowance; everything else keeps the standard guard.
+ const proceeds=Number(qty)*bid,dust=order.side==='sell'&&proceeds<=LIVE_POLICY.dustExitMaxValue;
+ spreadCheck({bid,ask},dust?LIVE_POLICY.dustExitSpreadPercent:LIVE_POLICY.maxQuoteSpreadPercent);
+ check(order.side==='buy'?ask<=price:bid>=price,'PRICE_MOVED','The current quote is outside the reviewed price limit.');
+ if(order.side==='buy'){
+  try{validateProtectivePlan(payload);}catch{fail('PROTECTION_REQUIRED','A new buy requires whole shares and an exact reviewed GTC stop.');}
+  check(Number(payload.protection.stopPrice)<bid,'PROTECTION_PRICE','The reviewed protective stop must be below the current bid.');
+ }
+ return {bid,ask};
+}
+export function cashOnlyConfiguration(config){
+ // Some live accounts omit options metadata. Do not infer account-wide options
+ // permission from absence; this app independently permits US equities only.
+ return config?.max_margin_multiplier==='1'&&config.no_shorting===true&&
+  (!Object.hasOwn(config,'max_options_trading_level')||config.max_options_trading_level===0);
+}
+export function eligibleLiveAccount(account){
+ const money=value=>typeof value==='string'&&/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)&&Number.isFinite(Number(value));
+ return account?.status==='ACTIVE'&&account.currency==='USD'&&account.trading_blocked===false&&account.account_blocked===false&&account.trade_suspended_by_user===false&&money(account.short_market_value)&&Number(account.short_market_value)===0&&money(account.cash)&&Number(account.cash)>=0;
+}
+export function easternParts(value){
+ const values=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(value).filter(p=>p.type!=='literal').map(p=>[p.type,p.value]));
+ return {date:`${values.year}-${values.month}-${values.day}`,minutes:Number(values.hour)*60+Number(values.minute)+Number(values.second)/60};
+}
+// Shared by the indicative drafting budget and final execution validation.
+// The daily reference cannot grow with intraday equity. Outside the permitted
+// session window there is no executable allowance, including the close buffer.
+export function livePacingAllowance({equity,referenceEquity,spent,clock,now,policy=LIVE_POLICY}){
+ check(Number.isSafeInteger(now)&&now>=0,'PACING_UNAVAILABLE','The pacing clock is unavailable.');
+ const reference=Math.min(n(equity,'Account equity',{positive:true}),n(referenceEquity,'Daily reference equity',{positive:true})),used=n(spent,'Used daily turnover');
+ const day=easternParts(now),closeAt=typeof clock?.next_close==='string'?Date.parse(clock.next_close):NaN,close=Number.isFinite(closeAt)?easternParts(closeAt):null;
+ const start=570+policy.openDelayMinutes,officialEnd=close?close.minutes-policy.closeBufferMinutes:NaN;
+ const end=policy.transition?Math.min(officialEnd,easternParts(Date.parse(policy.transition.expiresAt)).minutes):officialEnd;
+ const transitionWindow=!policy.transition||(now>=Math.max(Date.parse(policy.transition.startsAt),Date.parse(policy.transition.activatedAt))&&now<Date.parse(policy.transition.expiresAt));
+ const inWindow=transitionWindow&&clock?.is_open===true&&day.date===close?.date&&end>start&&day.minutes>=start&&day.minutes<end;
+ const fraction=inWindow?(day.minutes-start)/(end-start):0;
+ const released=inWindow?reference*(policy.initialTurnoverPercent+(policy.dailyTurnoverPercent-policy.initialTurnoverPercent)*fraction)/100:0;
+ return {referenceEquity:reference,inWindow,released,remaining:Math.max(0,released-used),sliceMaximum:reference*policy.slicePercent/100};
+}
+export function transitionInventoryAllows(policy,symbol,heldQty){
+ if(!policy.transition)return true;
+ const initial=policy.transition.inventory.find(row=>row.symbol===symbol);
+ const units=value=>{if(typeof value!=='string'||! /^(?:0|[1-9]\d*)(?:\.\d{1,9})?$/.test(value))return null;const [w,f='']=value.split('.');return BigInt(w)*1000000000n+BigInt(f.padEnd(9,'0'));};
+ const held=units(heldQty),maximum=units(initial?.maxQty);
+ return held!==null&&maximum!==null&&held<=maximum;
+}
+// A zero interval explicitly disables timed spacing. Positive intervals retain
+// the dispatch-latency allowance required by the base policy.
+export function liveApprovalSpacingMinutes(policy=LIVE_POLICY){return policy.minIntervalMinutes===0?0:policy.minIntervalMinutes+1;}
+export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
+ const s=snapshot,a=s?.account,o=intent?.payload?.order;
+ check((intent?.policyVersion===undefined&&policy===LIVE_POLICY)||intent?.policyVersion===policy.version,'POLICY_CHANGED','The reviewed trading policy is no longer active.');
+ if(policy.transition)check(now>=Math.max(Date.parse(policy.transition.startsAt),Date.parse(policy.transition.activatedAt))&&now<Date.parse(policy.transition.expiresAt),'POLICY_CHANGED','The temporary trading policy expired.');
+ check(Number.isSafeInteger(now)&&s?.mode==='live'&&intent.mode==='live'&&a?.id===intent.accountId,'WRONG_ACCOUNT','Live account identity does not match.');
+ check(s.coherent===true&&s.writerVerified===true,'INCOHERENT_SNAPSHOT','The account snapshot or exclusive writer could not be verified.');
+ fresh(s.capturedAt,now,'Account snapshot');fresh(s.clock?.timestamp,now,'Market clock');
+ check(s.clock.is_open===true,'MARKET_CLOSED','The regular market session is closed.');
+ check(cashOnlyConfiguration(s.configuration),'CASH_ONLY_SETUP','Cash-only account settings must be enabled first.');
+ check(eligibleLiveAccount(a),'ACCOUNT_BLOCKED','The account is blocked, has a cash debit, or contains a short position.');
+ const equity=n(a.equity,'Account equity',{positive:true}),cash=n(a.cash,'Available cash'),nonMarginCapacity=n(a.non_marginable_buying_power,'Non-margin buying capacity');
+ const amount=tradeOrderAmounts(o),notional=amount.notional,qty=amount.qty;
+ for(const flag of ['suspend_trade','closing_transactions_only'])check(!Object.hasOwn(s.configuration,flag)||typeof s.configuration[flag]==='boolean','INVALID_DATA','Account trading restriction is invalid.');
+ check(s.configuration.suspend_trade!==true,'TRADING_SUSPENDED','The account configuration suspends new orders.');
+ // This policy permits no shorts, so only a sell can close a position. The
+ // available-share checks below still require that sell to be fully covered.
+ check(s.configuration.closing_transactions_only!==true||o.side==='sell','CLOSING_ONLY','The account is restricted to closing existing positions.');
+ const meta=policy.allowedAssets[o.symbol];check(meta,'ASSET_UNVERIFIED','Asset classification is not in the verified trading policy.');
+ check(s.asset?.symbol===o.symbol&&s.asset.status==='active'&&s.asset.tradable===true&&(s.asset.class??s.asset.asset_class)==='us_equity'&&['NYSE','NASDAQ','ARCA','AMEX','BATS'].includes(s.asset.exchange),'ASSET_UNAVAILABLE','Asset is not an eligible listed US equity.');
+ check(!Object.hasOwn(s.configuration,'fractional_trading')||typeof s.configuration.fractional_trading==='boolean','INVALID_DATA','Account fractional trading permission is invalid.');
+ // This optional account flag can prohibit an otherwise fractionable asset.
+ // Absence preserves compatibility; an explicit prohibition is never enabled.
+ if(!Number.isInteger(qty))check(s.asset.fractionable===true&&s.configuration.fractional_trading!==false,'FRACTIONAL_UNAVAILABLE','Fractional orders are unavailable for this asset or account.');
+ validateLiveOrderQuote(intent.payload,s.quote,now);
+ check(Array.isArray(s.positions)&&Array.isArray(s.orders),'INVALID_DATA','Holdings and open orders are unavailable.');
+ // The journal permits one discretionary active order. Existing native sell
+ // stops remain broker-managed. Any other open order requires reconciliation.
+ for(const order of s.orders){
+  check(order.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(order.type)&&['new','accepted','partially_filled','pending_new'].includes(order.status),'EXTERNAL_ORDER','An existing order must be resolved before another trade.');
+  check(order.symbol!==o.symbol,'PROTECTED_POSITION','A protective order already reserves this position; manage it in Alpaca before selling or adding.');
+ }
+ let gross=0,unknown=0;const sectors=new Map(),positions=new Map();
+ for(const p of s.positions){
+  check(typeof p.symbol==='string'&&!positions.has(p.symbol),'INVALID_DATA','Duplicate or invalid holding.');
+  const held=n(p.qty,'Held shares'),available=n(p.qty_available,'Available shares'),value=n(p.market_value,'Position value');
+  check(available<=held,'INVALID_DATA','Available shares exceed holdings.');
+  positions.set(p.symbol,{held,available,value});gross+=value;
+  const sector=policy.allowedAssets[p.symbol]?.sector;
+  if(sector)sectors.set(sector,(sectors.get(sector)||0)+value);else unknown+=value;
+ }
+ if(o.side==='buy'){
+  if(policy.transition)check(!policy.transition.inventory.some(row=>row.symbol===o.symbol),'TRANSITION_ORIGINAL_BUY','Original transition inventory cannot be repurchased during the transition.');
+  check(s.protectionReady!==false,'PROTECTION_UNRESOLVED','Existing reviewed protection is unresolved.');
+  check(meetsMinimumBuy(o),'MINIMUM_BUY','Buy orders must have at least one dollar of reviewed notional value.');
+  const buffer=Math.max(5,equity*.005);
+  check(notional<=Math.floor(Math.min(cash,nonMarginCapacity)*100)/100-buffer,'INSUFFICIENT_CASH','The order exceeds available cash after reservations and the cash buffer.');
+  check(gross+notional<=equity*policy.grossPercent/100,'GROSS_LIMIT',`The order would exceed the ${policy.grossPercent}% stock exposure limit.`);
+  check((positions.get(o.symbol)?.value||0)+notional<=equity*policy.namePercent/100,'NAME_LIMIT',`The order would exceed the ${policy.namePercent}% per-name limit.`);
+  check((sectors.get(meta.sector)||0)+unknown+notional<=equity*policy.sectorPercent/100,'SECTOR_LIMIT',`The order would exceed the ${policy.sectorPercent}% sector limit, including unclassified holdings.`);
+ }else{
+  if(policy.transition){
+   check(transitionInventoryAllows(policy,o.symbol,s.positions.find(row=>row.symbol===o.symbol)?.qty),'TRANSITION_INVENTORY','Only verified remaining initial transition inventory may be sold.');
+  }
+  check(qty<=(positions.get(o.symbol)?.available||0),'INSUFFICIENT_SHARES','The sell exceeds available shares; reserved shares and short sales are blocked.');
+ }
+ const pacing=s.pacing;check(pacing,'PACING_UNAVAILABLE','Trading pacing evidence is unavailable.');
+ const allowance=livePacingAllowance({equity,referenceEquity:pacing.referenceEquity,spent:pacing.spent,clock:s.clock,now,policy});
+ check(allowance.inWindow,'PACING_WINDOW','Trading pacing allows orders from 9:45 AM until the final 30 minutes of the session.');
+ // Dispatch may follow approval by up to 60 seconds, so eleven minutes from
+ // approval conservatively preserves ten minutes between actual submissions.
+ if(pacing.lastApprovalAt!==null){const last=typeof pacing.lastApprovalAt==='string'&&/^\d{4}-\d{2}-\d{2}T/.test(pacing.lastApprovalAt)?Date.parse(pacing.lastApprovalAt):NaN;check(Number.isFinite(last)&&last<=now&&now-last>=liveApprovalSpacingMinutes(policy)*60000,'PACING_WAIT',`Trading pacing requires ${liveApprovalSpacingMinutes(policy)} minutes between approvals.`);}
+ // Only Claude-drafted orders are paced by the daily turnover allowance; an
+ // order the owner wrote and approved themselves is not capped by it.
+ if(pacing.pacedByTurnover!==false)check(notional<=allowance.remaining,'TURNOVER_LIMIT','The order exceeds the turnover allowance released so far today.');
+ check(notional<=allowance.sliceMaximum,'SLICE_LIMIT',`The order exceeds the ${policy.slicePercent}% per-order pacing limit.`);
+ return {reservedCash:o.side==='buy'?notional:0,remainingQty:qty,
+  validUntil:Math.min(Math.min(Date.parse(s.capturedAt),Date.parse(s.clock.timestamp))+(policy.systemMaxAgeMilliseconds??SYSTEM_MAX_AGE_MS),Date.parse(s.quote.t)+(policy.quoteMaxAgeMilliseconds??QUOTE_MAX_AGE_MS),Date.parse(s.clock.next_close)-policy.closeBufferMinutes*60000,policy.transition?Date.parse(policy.transition.expiresAt):Infinity)};
+}
