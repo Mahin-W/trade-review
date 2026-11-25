@@ -254,6 +254,29 @@ test('a small full exit may cross a wider spread, but a large one may not, and a
  assert.throws(()=>risk.validateLiveSnapshot(absurd),e=>e.code==='WIDE_QUOTE');
 });
 
+test('drafting eligibility grants a dust exit the same wider spread execution does',()=>{
+ // Real ILMN numbers from 2026-11-25: bid 199.73 / ask 212.76 is a 6.32%
+ // IEX spread, and the whole position is 0.174741332 shares, about $34.90 at
+ // the bid. Execution would have allowed that exit under the dust cap, but
+ // drafting applied the flat 1% guard, so eligibility reported the shares as
+ // unsellable and three sell cards in one day were drafted against a position
+ // the server had already decided could not be sold.
+ const now=Date.parse('2026-11-25T20:51:11.000Z');
+ const quote={bp:199.73,ap:212.76,t:new Date(now).toISOString()};
+ assert.doesNotThrow(()=>risk.validateLiveQuote(quote,now,{sellQty:'0.174741332'}));
+ // Without the quantity the caller is not describing an exit, so the flat
+ // guard still applies: that is what every buy-side and generic check wants.
+ assert.throws(()=>risk.validateLiveQuote(quote,now),e=>e.code==='WIDE_QUOTE');
+ // A position too large to be dust keeps the standard guard on this path too.
+ assert.throws(()=>risk.validateLiveQuote(quote,now,{sellQty:'5'}),e=>e.code==='WIDE_QUOTE');
+ // Nothing to sell is not a dust exit.
+ assert.throws(()=>risk.validateLiveQuote(quote,now,{sellQty:'0'}),e=>e.code==='WIDE_QUOTE');
+ assert.throws(()=>risk.validateLiveQuote(quote,now,{sellQty:undefined}),e=>e.code==='WIDE_QUOTE');
+ // The dust cap is still a cap: a 10% spread is refused at any size.
+ const absurd={bp:190,ap:210,t:new Date(now).toISOString()};
+ assert.throws(()=>risk.validateLiveQuote(absurd,now,{sellQty:'0.17'}),e=>e.code==='WIDE_QUOTE');
+});
+
 test('a stop inside the minimum distance is refused, however the quote looks',()=>{
  // Every real stop-out so far triggered within 24 hours, one after 1.4 hours on
  // a 1.2% stop. A stop that close is inside ordinary intraday movement.

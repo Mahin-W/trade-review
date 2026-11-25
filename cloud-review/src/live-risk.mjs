@@ -50,9 +50,19 @@ function n(value,label,{positive=false,signed=false}={}){
 function fresh(value,now,label,maxAge=SYSTEM_MAX_AGE_MS){const t=Date.parse(value);const limit=Math.min(maxAge,ABSOLUTE_MAX_AGE_MS);check(typeof value==='string'&&Number.isFinite(t)&&t<=now+FUTURE_SKEW_MS&&t>=now-limit,'STALE_DATA',`${label} is stale or unavailable.`);}
 // Draft eligibility and execution must agree on the same current IEX quote.
 // This is a preflight check, never a substitute for a fresh execution snapshot.
-export function validateLiveQuote(quote,now){
- const {bid,ask}=quoteNumbers(quote,now);spreadCheck({bid,ask},LIVE_POLICY.maxQuoteSpreadPercent);
+export function validateLiveQuote(quote,now,{sellQty}={}){
+ const {bid,ask}=quoteNumbers(quote,now);spreadCheck({bid,ask},spreadLimitFor(sellQty,bid));
  return {bid,ask};
+}
+// One rule for drafting and execution alike. A sell small enough to be dust,
+// valued at the live bid, may cross a wider spread so a tiny position is not
+// permanently unsellable on a thin IEX book. Drafting used to apply the flat
+// guard, so eligibility reported those shares as unsellable and Claude kept
+// redrafting exits that execution would in fact have allowed.
+function spreadLimitFor(sellQty,bid){
+ const proceeds=Number(sellQty)*bid;
+ return Number.isFinite(proceeds)&&proceeds>0&&proceeds<=LIVE_POLICY.dustExitMaxValue
+  ?LIVE_POLICY.dustExitSpreadPercent:LIVE_POLICY.maxQuoteSpreadPercent;
 }
 function quoteNumbers(quote,now){
  fresh(quote?.t,now,'IEX quote',LIVE_POLICY.quoteMaxAgeMilliseconds);
@@ -69,10 +79,7 @@ function spreadCheck({bid,ask},maxPercent){
 export function validateLiveOrderQuote(payload,quote,now){
  const order=payload?.order,{price,qty}=tradeOrderAmounts(order);
  const {bid,ask}=quoteNumbers(quote,now);
- // Only a sell small enough to be dust, valued at the live bid, gets the wider
- // spread allowance; everything else keeps the standard guard.
- const proceeds=Number(qty)*bid,dust=order.side==='sell'&&proceeds<=LIVE_POLICY.dustExitMaxValue;
- spreadCheck({bid,ask},dust?LIVE_POLICY.dustExitSpreadPercent:LIVE_POLICY.maxQuoteSpreadPercent);
+ spreadCheck({bid,ask},spreadLimitFor(order.side==='sell'?qty:0,bid));
  check(order.side==='buy'?ask<=price:bid>=price,'PRICE_MOVED','The current quote is outside the reviewed price limit.');
  if(order.side==='buy'){
   try{validateProtectivePlan(payload);}catch{fail('PROTECTION_REQUIRED','A new buy requires whole shares and an exact reviewed GTC stop.');}

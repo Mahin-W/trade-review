@@ -47,7 +47,10 @@ and enforced server-side on every approval. Read them before going live.
 
 A small full exit may cross a wider spread, so a tiny leftover position is not
 permanently unsellable. That allowance is sized off the live bid, so a low
-limit price cannot disguise a large position as a small one.
+limit price cannot disguise a large position as a small one, and drafting
+eligibility applies the same rule execution does — otherwise a thin IEX book
+reports the shares as unsellable and Claude redrafts exits the server has
+already decided to refuse.
 
 The 2% floor (`MIN_STOP_DISTANCE_BASIS_POINTS` in
 [`cloud-review/src/trade-intents.mjs`](cloud-review/src/trade-intents.mjs)) only
@@ -63,7 +66,7 @@ still pass.
 |---|---|
 | `cloud-review/src/` | Worker: risk, trading, research MCP, watchdog, notifications |
 | `cloud-review/public/` | owner review UI; `review-contract.js` holds the rules the Worker and browser must agree on |
-| `cloud-review/tests/` | 916 tests — the main safety net |
+| `cloud-review/tests/` | 917 tests — the main safety net |
 | `cloud-review/integrations/` | the scheduled-task prompts Claude runs |
 | `cloud-review/migrations/` | D1 schema |
 

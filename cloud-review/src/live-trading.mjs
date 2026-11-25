@@ -392,12 +392,19 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     // The spread guard applies to sells as much as buys, so a wide quote must
     // zero the sellable quantity too. Reporting shares as sellable here made
     // Claude draft exits that could never pass their approval-time check.
-    let quoteBlocked=false;
-    try{validateLiveQuote(quotes[symbol],at);}catch(error){if(error.code==='WIDE_QUOTE'){reasons.push('WIDE_QUOTE');quoteBlocked=true;}else throw error;}
+    // A wide quote still blocks buys, but a full exit small enough to be dust
+    // gets the same allowance execution grants it, re-checked against the live
+    // bid rather than assumed from market value.
+    let quoteBlocked=false,sellQuoteBlocked=false;
+    try{validateLiveQuote(quotes[symbol],at);}catch(error){if(error.code==='WIDE_QUOTE'){reasons.push('WIDE_QUOTE');quoteBlocked=sellQuoteBlocked=true;}else throw error;}
+    if(sellQuoteBlocked){
+     try{validateLiveQuote(quotes[symbol],at,{sellQty:position?.qty_available});sellQuoteBlocked=false;}
+     catch(error){if(error.code!=='WIDE_QUOTE')throw error;}
+    }
     if(orders.some(o=>o.symbol===symbol))reasons.push('PROTECTED_POSITION');if(configuration.closing_transactions_only===true)reasons.push('CLOSING_ONLY');
     if(selected.transition){const initial=selected.transition.inventory.find(row=>row.symbol===symbol);if(initial)reasons.push('TRANSITION_ORIGINAL_BUY');if(!transitionInventoryAllows(selected,symbol,position?.qty))sellBlockers.push('TRANSITION_INVENTORY');}
     const headroom=Math.max(0,Math.min(cash,equity*selected.grossPercent/100-gross,equity*selected.namePercent/100-Number(position?.market_value??0),equity*selected.sectorPercent/100-(sectors.get(meta.sector)||0)-unknown,remaining,sliceMaximum));
-    return {symbol,sector:meta.sector,kind:meta.kind,buyMaximumNotional:money(reasons.length?0:headroom),sellAvailableQty:sellBlockers.length||quoteBlocked?'0':decimal(position?.qty_available??'0'),blockers:reasons,...(selected.transition?{sellBlockers}:{})};})};
+    return {symbol,sector:meta.sector,kind:meta.kind,buyMaximumNotional:money(reasons.length?0:headroom),sellAvailableQty:sellBlockers.length||sellQuoteBlocked?'0':decimal(position?.qty_available??'0'),blockers:reasons,...(selected.transition?{sellBlockers}:{})};})};
  }
  async function context(symbols=[]){
   if(!Array.isArray(symbols)||symbols.length>5||new Set(symbols).size!==symbols.length||symbols.some(symbol=>typeof symbol!=='string'||!Object.hasOwn(LIVE_POLICY.allowedAssets,symbol)))fail('INVALID_CONTEXT_SYMBOLS',400);
