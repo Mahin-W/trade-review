@@ -42,11 +42,20 @@ and enforced server-side on every approval. Read them before going live.
 | `sectorPercent` | 50% | per-sector ceiling |
 | `dailyTurnoverPercent` | 20% | how much **Claude** may churn per day; owner-written tickets are outside this |
 | `maxQuoteSpreadPercent` | 1% | refuses to trade on a wide quote |
+| minimum stop distance | 2% | a buy's protective stop may not sit closer than this to the limit |
 | `openDelayMinutes` / `closeBufferMinutes` | 15 / 30 | avoids the open and the close |
 
 A small full exit may cross a wider spread, so a tiny leftover position is not
 permanently unsellable. That allowance is sized off the live bid, so a low
 limit price cannot disguise a large position as a small one.
+
+The 2% floor (`MIN_STOP_DISTANCE_BASIS_POINTS` in
+[`cloud-review/src/trade-intents.mjs`](cloud-review/src/trade-intents.mjs)) only
+catches the absurd cases. The real sizing is in the prompts: stop at least two
+daily moves below entry, where a daily move is `volatility20d / 15.87`. A stop
+inside one daily move only guarantees selling the first dip. The server cannot
+verify volatility at approval time, so a 2% stop on a very volatile name would
+still pass.
 
 ## Repository
 
@@ -54,7 +63,7 @@ limit price cannot disguise a large position as a small one.
 |---|---|
 | `cloud-review/src/` | Worker: risk, trading, research MCP, watchdog, notifications |
 | `cloud-review/public/` | owner review UI; `review-contract.js` holds the rules the Worker and browser must agree on |
-| `cloud-review/tests/` | 913 tests — the main safety net |
+| `cloud-review/tests/` | 916 tests — the main safety net |
 | `cloud-review/integrations/` | the scheduled-task prompts Claude runs |
 | `cloud-review/migrations/` | D1 schema |
 
@@ -76,6 +85,31 @@ credential.
 Values both the Worker and the browser depend on live in
 `public/review-contract.js` and are imported by both — never copy one into the
 other. Earlier drift between those copies silently hid valid trade cards.
+
+## When a scheduled run fails
+
+Runs are driven by Claude scheduled tasks, each with the Trade Review Research
+connector attached. The connector handshake sometimes fails, and a run that
+treats an empty tool search as "no tools" loses the whole slot silently. The
+prompts therefore retry discovery and then call `get_research_policy` by name
+anyway, because a direct call reconnects a connector that discovery missed.
+
+The Worker watches independently: if a slot has no start receipt ten minutes
+in, the watchdog raises `RESEARCH_NOT_STARTED` and pushes to your phone. A
+missed slot can be recovered with **Run now** on the task, any time within 75
+minutes of the hour.
+
+Do **not** move a task earlier than its Eastern hour to dodge the dispatch
+delay, even though the scheduling UI suggests it. `start_research_run` refuses
+a start before the slot with a 409, so the run would fail outright. Later is
+fine.
+
+## Owner review UI
+
+Besides current holdings and pending cards, **Recent fills** lists orders that
+actually executed, newest first. Sales triggered by a protective stop are
+marked and say plainly that you did not approve them — the stop was authorised
+when you approved the buy.
 
 ## Contributing
 

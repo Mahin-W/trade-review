@@ -230,6 +230,15 @@ input::placeholder,textarea::placeholder{color:#9099a5;opacity:1}
 .compare-index-note{margin-top:2px}
 .holding-index-badge{font-size:12px;color:#8891a0}
 .approve-blocked{color:#f8c76a}
+.activity{margin-top:18px}
+.activity-row{border-top:1px solid #292e37;padding:8px 0}
+.activity-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px}
+.activity-symbol{font-weight:600}
+.activity-side{font-size:12px;border-radius:999px;padding:1px 8px;border:1px solid #39404d}
+.activity-buy{color:#82c69a;border-color:#2f5e45}
+.activity-sell{color:#f17c78;border-color:#6b3330}
+.activity-qty,.activity-price{font-size:13px;color:#cbd2dd}
+.activity-stop .activity-symbol::after{content:' · auto';font-weight:400;font-size:12px;color:#f8c76a}
 .portfolio-cursor{stroke:#748193;stroke-width:1;vector-effect:non-scaling-stroke}
 .portfolio-point{fill:currentColor;stroke:#101318;stroke-width:1.5;vector-effect:non-scaling-stroke}
 .portfolio-chart-axis{display:flex;justify-content:space-between;gap:24px;font-size:9px;color:var(--muted);margin:5px 0 0;font-variant-numeric:tabular-nums}

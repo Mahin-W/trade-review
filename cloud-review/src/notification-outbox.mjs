@@ -1,5 +1,8 @@
 import {sendNotification,safePushFailures} from './push.mjs';
 import {ReviewError} from './errors.mjs';
+// Completed notifications are kept only long enough to be auditable; the
+// dispatcher scans these tables on every run.
+const COMPLETED_RETENTION_MS=2*86400000;
 const MINUTE=60000,DAY=86400000;
 const fail=()=>{throw new ReviewError(503,'Notification storage is unavailable.');};
 const kinds=new Set(['research','trade','order','health']);
@@ -59,8 +62,8 @@ export function createNotificationOutbox(env,{now=Date.now,send=sendNotification
    db.prepare(`UPDATE notification_events SET completed_at=NULL,expires_at=?,next_attempt=MIN(next_attempt,?),lease_token=NULL,lease_until=0
     WHERE kind='health' AND expires_at<=? AND lease_until<=? AND EXISTS(SELECT 1 FROM health_incidents h WHERE h.id=notification_events.subject AND h.resolved_at IS NULL AND h.notified_generation<h.generation AND notification_events.id=('health:'||h.id||':'||h.generation))`).bind(at+6*60*MINUTE,at,at,at),
    db.prepare(`UPDATE notification_deliveries SET state='pending',next_attempt=MIN(next_attempt,?) WHERE state='expired' AND event_id IN(SELECT e.id FROM notification_events e JOIN health_incidents h ON h.id=e.subject WHERE e.kind='health' AND e.completed_at IS NULL AND e.expires_at>? AND h.resolved_at IS NULL AND h.notified_generation<h.generation AND e.id=('health:'||h.id||':'||h.generation))`).bind(at,at),
-   db.prepare('DELETE FROM notification_deliveries WHERE event_id IN (SELECT id FROM notification_events WHERE completed_at<?)').bind(at-7*DAY),
-   db.prepare('DELETE FROM notification_events WHERE completed_at<?').bind(at-7*DAY)
+   db.prepare('DELETE FROM notification_deliveries WHERE event_id IN (SELECT id FROM notification_events WHERE completed_at<?)').bind(at-COMPLETED_RETENTION_MS),
+   db.prepare('DELETE FROM notification_events WHERE completed_at<?').bind(at-COMPLETED_RETENTION_MS)
   ]);
   // Among eligible events, protect the nearest relevance deadline: a review
   // card should not wait behind older six-hour notices. Retry delays and live

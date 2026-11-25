@@ -977,9 +977,50 @@ function toggleHolding(symbol){
   for(const [name,view]of Object.entries(state.holdingViews)){view.body.hidden=state.expandedHolding!==name;view.button.setAttribute('aria-expanded',String(!view.body.hidden));}
   if(open){void loadHoldingDetails(symbol);void syncExpandedChart();}
 }
+// Everything that actually executed, newest first: orders the owner approved
+// and protective stops that sold without them. Four positions were opened and
+// closed in a week without the owner noticing either end, because the app only
+// ever showed current holdings and pending cards.
+function recentFills(){
+  const rows=[];
+  for(const intent of state.intents??[]){
+    const qty=Number(intent.filledQty);
+    if(!(qty>0)||!intent.payload?.order)continue;
+    rows.push({at:intent.updatedAt,symbol:intent.payload.order.symbol,side:intent.payload.order.side,
+      qty,price:intent.valuation?.fillAveragePrice??intent.filledAveragePrice??null,kind:'approved',id:intent.id});
+  }
+  for(const child of state.protection?.reviewedChildren??[]){
+    const qty=Number(child.filledQty);
+    if(!(qty>0))continue;
+    rows.push({at:child.lastFillAt??child.updatedAt,symbol:child.symbol,side:'sell',qty,
+      price:child.filledAveragePrice??null,kind:'stop',id:child.id,stopPrice:child.stopPrice});
+  }
+  return rows.filter(row=>validTimestamp(row.at)).sort((a,b)=>Date.parse(b.at)-Date.parse(a.at)).slice(0,40);
+}
+function renderActivity(){
+  const list=$('activity-list');if(!list)return;
+  list.replaceChildren();
+  if(!state.auth?.authenticated)return;
+  const rows=recentFills();
+  if(!rows.length){list.append(element('p','tiny-note','No order has filled yet.'));return;}
+  for(const row of rows){
+    const card=element('div',`activity-row activity-${row.kind}`);
+    const head=element('div','activity-head');
+    head.append(element('span','activity-symbol',row.symbol),
+      element('span',`activity-side activity-${row.side}`,row.side==='buy'?'Bought':'Sold'),
+      element('span','activity-qty',`${row.qty} ${row.qty===1?'share':'shares'}`),
+      element('span','activity-price',row.price===null?'price unavailable':`@ ${usdTotal(String(row.price))}`));
+    card.append(head);
+    const detail=row.kind==='stop'
+      ? `Protective stop triggered at ${usdTotal(String(row.stopPrice))} and sold automatically. You did not approve this sale; the stop was authorised when you approved the buy.`
+      : 'You approved this order.';
+    card.append(element('p','tiny-note',`${readableTime(row.at)} · ${detail}`));
+    list.append(card);
+  }
+}
 function renderHoldings(){
   disposeExpandedChart();
-  const list=$('holdings-list');list.replaceChildren();state.holdingViews={};renderHoldingTotals();renderHoldingHistoryStatus();renderPortfolioPerformance();
+  const list=$('holdings-list');list.replaceChildren();state.holdingViews={};renderHoldingTotals();renderHoldingHistoryStatus();renderPortfolioPerformance();renderActivity();
   $('holdings-search').value=state.holdingSearch;$('holdings-sort').value=state.holdingSort;$('holdings-direction').value=state.holdingDirection;
   const current=holdingsCurrent(),rows=state.broker?.positions;
   $('holdings-sync').textContent=state.offline?'Offline · Values may be stale':!current?'Holdings unavailable or stale':`${regularCloseLabel(state.broker.displaySession)??'Regular-session values'} · Checked ${readableTime(state.broker.checkedAt)}`;
@@ -1802,6 +1843,8 @@ function validProtectiveChild(c){
   return c&&uuid.test(c.id??'')&&uuid.test(c.parentId??'')&&typeof c.parentPayloadHash==='string'&&/^[a-f0-9]{64}$/i.test(c.parentPayloadHash)
     &&typeof c.symbol==='string'&&/^[A-Z][A-Z0-9.-]{0,14}$/.test(c.symbol)&&tradePrice(c.stopPrice)
     &&Number.isSafeInteger(c.qty)&&c.qty>0&&c.qty<=999999999&&Number.isFinite(c.filledQty)&&c.filledQty>=0&&c.filledQty<=c.qty
+    &&(c.filledAveragePrice===undefined||c.filledAveragePrice===null||tradePrice(c.filledAveragePrice))
+    &&(c.lastFillAt===undefined||c.lastFillAt===null||validTimestamp(c.lastFillAt))
     &&['CLAIMED','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED'].includes(c.state);
 }
 async function cancelReviewedProtection(child){

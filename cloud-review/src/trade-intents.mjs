@@ -147,6 +147,9 @@ export function meetsMinimumBuy(order) {
 
 /** New buy consent includes an exact regular-session GTC stop. Legacy rows
  * remain hash-compatible; callers apply required=true only before new dispatch. */
+// 2% of the reviewed limit. Chosen as the loosest value that still rejects a
+// stop inside a liquid name's normal daily range.
+export const MIN_STOP_DISTANCE_BASIS_POINTS=200;
 export function validateProtectivePlan(payload,{required=true}={}) {
   const order=payload?.order;tradeOrderAmounts(order);
   const plan=payload.protection;
@@ -157,6 +160,12 @@ export function validateProtectivePlan(payload,{required=true}={}) {
   if(!/^[1-9]\d{0,8}$/.test(order.qty))bad('Protected new buys require whole shares.');
   const price=decimalUnits(plan.stopPrice,4),limit=decimalUnits(order.limitPrice,4);
   if(price<=0n||price>=limit||(price>=10000n&&(plan.stopPrice.split('.')[1]?.length??0)>2))bad('The exact stop must have supported precision and be below the buy limit.');
+  // A stop closer than this to the entry sits inside ordinary intraday noise
+  // and simply guarantees selling the first dip: four positions were stopped
+  // out within 24 hours each, one after 1.4 hours on a 1.2% stop. This is a
+  // floor, not a target; sizing from the name's own volatility is the model's
+  // job and lives in the scheduled-task prompts.
+  if(limit-price<(limit*BigInt(MIN_STOP_DISTANCE_BASIS_POINTS))/10000n)bad(`The exact stop must sit at least ${MIN_STOP_DISTANCE_BASIS_POINTS/100}% below the buy limit.`);
   return {type:'stop',stopPrice:plan.stopPrice,timeInForce:'gtc',extendedHours:false};
 }
 

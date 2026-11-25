@@ -2451,3 +2451,28 @@ test('a refused trade creation names the server reason instead of a generic fail
  assert.match(text,/quote spread is too wide/);
  assert.match(text,/Your ticket has been kept/);
 });
+
+test('recent fills show approved orders and automatic stop sales distinctly',async()=>{
+ const base=tradeIntent();
+ const filled=tradeIntent({id:'44444444-4444-4444-8444-444444444444',state:'FILLED',filledQty:2,
+  payload:{...base.payload,order:{...base.payload.order,symbol:'UPS',side:'buy',qty:'2',limitPrice:'112.00'},
+    protection:{type:'stop',stopPrice:'108.65',timeInForce:'gtc',extendedHours:false}},
+  filledAveragePrice:'111.53',updatedAt:new Date(Date.now()-3600000).toISOString()});
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus(),intents:[filled]});
+ h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,positions:[],reviewedChildren:[{
+   id:'55555555-5555-4555-8555-555555555555',parentId:filled.id,parentPayloadHash:filled.payloadHash,
+   symbol:'UPS',qty:2,stopPrice:'108.65',state:'FILLED',filledQty:2,filledAveragePrice:'108.63',
+   lastFillAt:new Date(Date.now()-1800000).toISOString(),reservedQty:0,brokerStatus:'filled',reason:null,
+   createdAt:new Date(Date.now()-7200000).toISOString(),updatedAt:new Date(Date.now()-1800000).toISOString(),dispatchStartedAt:null}]};
+ await h.click('refresh');
+ const text=descendants(h.elements.get('activity-list')).map(x=>x.textContent).join(' ');
+ // The stop sale is shown even though the owner never approved it.
+ assert.match(text,/UPS/);
+ assert.match(text,/Protective stop triggered at \$108\.65 and sold automatically/);
+ assert.match(text,/You did not approve this sale/);
+ // The approved fill is shown too, and labelled as approved.
+ assert.match(text,/You approved this order/);
+ // Newest first.
+ const rows=h.elements.get('activity-list').children.map(c=>descendants(c).map(x=>x.textContent).join(' '));
+ assert.match(rows[0],/Protective stop/);
+});

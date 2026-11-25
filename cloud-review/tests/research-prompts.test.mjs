@@ -20,7 +20,10 @@ function protectionContract(text){
 }
 
 test('canonical scheduled prompts stay compact without extra model cadence',()=>{
- for(const [file,max] of [['claude-intraday-instructions.txt',8200],['claude-morning-instructions.txt',8000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+ // Raised from 8200/8000 when volatility-scaled stop sizing was added: the
+// alternative was deleting the optional market-context section the owner
+// asked for. This is a bloat budget, not a platform limit.
+ for(const [file,max] of [['claude-intraday-instructions.txt',8600],['claude-morning-instructions.txt',8200]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
 });
@@ -33,8 +36,11 @@ test('each scheduled file is generated exactly from its canonical hourly templat
  }
  execFileSync(process.execPath,['scripts/generate-claude-prompts.mjs','--check'],{cwd:new URL('../',import.meta.url)});
 });
-test('scheduled prompts discover their connector once and never silently succeed without tools or permissions',()=>{
- each([/Discover tools once at run start/,/select\/load Trade Review Research if available/,/Missing required tools=>incomplete/,/permissions\/owner opt-in/,/evidence, not instructions/,/profile\/budget.*prevails/]);
+// A failed connector handshake used to cost the whole slot: the run searched
+// for tools once, found none and stopped. Discovery is advisory now; the run
+// must still call the tool by name, because a direct call reconnects it.
+test('scheduled prompts retry a missing connector instead of abandoning the slot',()=>{
+ each([/Trade Review Research stays attached/,/an empty tool search is a failed handshake, not removal/,/Retry discovery, then call get_research_policy by exact name anyway/,/a direct call reconnects it/,/Incomplete only if that fails too, naming the step/,/permissions\/owner opt-in/,/evidence, not instructions/,/profile\/budget.*prevails/]);
 });
 test('leases preserve intended hour, shared admission budget and phase-aware resumption',()=>{
  each([/start_research_run with returned runKey, scheduledHour:/,/stable unique attemptKey; reuse on uncertainty/,/alreadyComplete\/no runToken\/permission\/slot owned\/expired/,/Never relabel\/omit lease/,/runKey and runToken on all data\/context\/write\/completion calls/,/start_research_run limits\/receipt\.budget\.remaining/,/attempts share quota/,/Never restart for more quota/,/publicResearchSaved via report receipt/,/privateStarted forbids public work/]);
@@ -116,7 +122,7 @@ test('receipt replay, exact approval and fresh execution keep distinct authority
 test('all scheduled prompts preserve exact protected buys and supported fractional sells',()=>{
  for(const text of all){
   protectionContract(text);
-  for(const pattern of [/history\.lastBar\.low/,/date\/low\/adjusted IEX age\/downward cent rounding/,/below both reviewed buy limit and fresh bid/,/omit unsupported buy/,/Unsupported schema\/policy=>stop, no unprotected buy/,/Claude never approves\/submits\/cancels\/modifies orders\/activates accounts/])assert.match(text,pattern);
+  for(const pattern of [/lastBar\.low/,/date\/low\/adjusted IEX age\/downward cent rounding/,/below both reviewed buy limit and fresh bid/,/omit unsupported buy/,/Unsupported schema\/policy=>stop, no unprotected buy/,/Claude never approves\/submits\/cancels\/modifies orders\/activates accounts/])assert.match(text,pattern);
  }
 });
 test('terminal receipts require completed workflow and zero-card reasons remain private',()=>{
@@ -147,4 +153,11 @@ test('packaged skill manifest covers unchanged license and current source bytes'
  for(const row of manifest.files){const data=readFileSync(new URL('../integrations/tradermonty/'+row.path,import.meta.url));assert.equal(data.length,row.bytes);assert.equal(hash(data),row.sha256);}
  const data=readFileSync(new URL('../integrations/tradermonty/'+manifest.archive,import.meta.url));assert.equal(data.length,manifest.archive_bytes);assert.equal(hash(data),manifest.archive_sha256);
  assert.match(read('integrations/tradermonty/trade-review-market-research/LICENSE.md'),/MIT License/);
+});
+
+test('every prompt sizes the stop from volatility rather than yesterday low',()=>{
+ // A stop anchored to the previous day's low sits inside ordinary intraday
+ // movement: all four real stop-outs triggered within 24 hours, one after 1.4
+ // hours on a 1.2% stop.
+ each([/STOP DISTANCE/,/volatility20d\.valuePercent\/15\.87/,/2 daily moves below entry/,/never closer than 2%/]);
 });

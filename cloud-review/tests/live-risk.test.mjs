@@ -142,7 +142,12 @@ test('new buys require a reviewed whole-share stop below the fresh bid and healt
  assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_REQUIRED');
  f.intent.payload.protection={type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false};
  assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
- f.intent.payload.protection.stopPrice='99.99';assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_PRICE');
+ // A stop above the fresh bid is still its own distinct rejection. The quote is
+ // widened here so the stop can clear the 2% minimum distance and still sit
+ // above the bid, which a one-cent spread makes impossible.
+ f.snapshot.quote.bp=96;f.snapshot.quote.ap=96.5;
+ f.intent.payload.protection.stopPrice='97.00';assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_PRICE');
+ f.snapshot.quote.bp=99.99;f.snapshot.quote.ap=100;
  f.intent.payload.protection.stopPrice='95.00';f.snapshot.protectionReady=false;
  assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_UNRESOLVED');
  delete f.snapshot.protectionReady;f.intent.payload.order.qty='0.4';
@@ -247,4 +252,16 @@ test('a small full exit may cross a wider spread, but a large one may not, and a
  // A spread past even the dust cap is still refused.
  const absurd=sell('0.2','90.00');absurd.snapshot.quote.bp=80;absurd.snapshot.quote.ap=100;
  assert.throws(()=>risk.validateLiveSnapshot(absurd),e=>e.code==='WIDE_QUOTE');
+});
+
+test('a stop inside the minimum distance is refused, however the quote looks',()=>{
+ // Every real stop-out so far triggered within 24 hours, one after 1.4 hours on
+ // a 1.2% stop. A stop that close is inside ordinary intraday movement.
+ const buy=(stop)=>{const f=fixture();f.intent.payload.order.qty='1';
+  f.intent.payload.protection={type:'stop',stopPrice:stop,timeInForce:'gtc',extendedHours:false};return f;};
+ for(const tooTight of ['99.00','98.50','98.01'])
+  assert.throws(()=>risk.validateLiveSnapshot(buy(tooTight)),e=>e.code==='PROTECTION_REQUIRED',`${tooTight} must be refused`);
+ // Exactly 2% below the 100.00 limit is allowed, as is anything wider.
+ for(const ok of ['98.00','95.00','90.00'])
+  assert.doesNotThrow(()=>risk.validateLiveSnapshot(buy(ok)),`${ok} must be allowed`);
 });

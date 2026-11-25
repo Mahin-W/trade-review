@@ -238,7 +238,8 @@ test('better buy and sell prices submit only the unchanged reviewed limit and qu
  for(const side of ['buy','sell']){
   const h=harness();try{
    await h.service().activate();const input=payload();input.order={...input.order,symbol:'HPE',side,qty:'2',limitPrice:'46.10'};
-   if(side==='buy')input.protection.stopPrice='45.31';else{delete input.protection;h.state.positions=[{symbol:'HPE',qty:'2',qty_available:'2',market_value:'92.20'}];}
+   // 45.31 was the real HPE stop: 1.71% below entry, now under the minimum.
+   if(side==='buy')input.protection.stopPrice='45.00';else{delete input.protection;h.state.positions=[{symbol:'HPE',qty:'2',qty_available:'2',market_value:'92.20'}];}
    h.state.quoteValues={HPE:side==='buy'?{bp:46.09,ap:46.10}:{bp:46.10,ap:46.11}};
    const saved=await h.service().create(input);
    h.state.quoteValues.HPE=side==='buy'?{bp:45.59,ap:45.60}:{bp:47,ap:47.01};
@@ -584,7 +585,7 @@ test('explicit pause is durable and blocks approvals while lookup-only recovery 
 });
 test('stale critical reconciliation blocks execution and GET recovery bootstraps it without depending on push health',async()=>{
  const h=harness();try{
-  await h.service().activate();const created=await h.service().create(payload());h.state.now+=180001;
+  await h.service().activate();const created=await h.service().create(payload());h.state.now+=600001;
   assert.equal((await h.service().status()).monitoringReady,false);
   await assert.rejects(h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash}));
   await h.service().reconcileAll();
@@ -756,7 +757,7 @@ test('new protected buys require recent maintenance while covered sells and read
   await assert.rejects(h.service().create(payload()),e=>e.code==='PROTECTION_UNRESOLVED');
   assert.equal((await h.service().maintainProtection()).healthy,true);assert.equal((await h.service().status()).protectionReady,true);
   assert.equal(h.writes().filter(c=>c.method==='POST').length,0);
-  h.state.now+=300001;await h.service().reconcileAll();
+  h.state.now+=900001;await h.service().reconcileAll();
   assert.equal((await h.service().status()).protectionReady,false);await assert.rejects(h.service().create(payload()),e=>e.code==='PROTECTION_UNRESOLVED');
   const sale=payload();sale.order.side='sell';sale.order.limitPrice='99.99';delete sale.protection;h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];
   const draft=await h.service().create(sale);assert.equal(draft.intent.state,'PENDING');

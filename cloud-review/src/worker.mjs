@@ -301,6 +301,6 @@ export async function runScheduledProtection(env,{tradingFactory=liveTradingFact
   return trading.maintainProtection();
 }
 export default {fetch:createHandler(),async scheduled(event,env){
-  if(event.cron==='*/2 * * * *')await runScheduledProtection(env);
+  if(event.cron==='*/5 * * * *')await runScheduledProtection(env);
   else await runScheduledChecks(env);
 }};

@@ -11,6 +11,11 @@ import {tradeValuation} from './position-valuation.mjs';
 import {effectiveLivePolicy,publicTransition} from './transition-policy.mjs';
 import {readCurrentQuotes} from './current-quotes.mjs';
 
+// Reconciliation and protection health are refreshed by cron. These windows
+// must exceed the cron period with room for a missed run, or trading blocks
+// itself between scheduled checks.
+const MONITORING_MAX_AGE_MS=600000;      // 10 min, cron runs every 3
+const PROTECTION_MONITOR_MAX_AGE_MS=900000; // 15 min, cron runs every 5
 const OWNER='owner';
 const fail=(code,status=409)=>{const error=new ReviewError(status,`Live trading is unavailable (${code}).`);error.code=code;throw error;};
 const text=value=>typeof value==='string'&&value.length>0&&value.length<=512&&!/[\u0000-\u001f\u007f]/.test(value);
@@ -84,7 +89,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    env.DB.prepare('SELECT paused,reason FROM live_trading_controls WHERE account_id=?').bind(env.ALPACA_EXPECTED_ACCOUNT_ID),
    env.DB.prepare("SELECT a.id FROM trade_execution_audits a WHERE a.account_id=? AND a.discrepancy=1 AND NOT EXISTS(SELECT 1 FROM trade_operator_actions o WHERE o.id='audit:'||a.id) LIMIT 1").bind(env.ALPACA_EXPECTED_ACCOUNT_ID)]);
   const health=healthRows.results[0],paused=pausedRows.results[0],issue=issueRows.results[0];
-  const monitoringReady=health?.ok===1&&Number.isSafeInteger(health.last_success)&&health.last_success<=at&&at-health.last_success<=180000&&health.last_attempt===health.last_success;
+  const monitoringReady=health?.ok===1&&Number.isSafeInteger(health.last_success)&&health.last_success<=at&&at-health.last_success<=MONITORING_MAX_AGE_MS&&health.last_attempt===health.last_success;
   return {monitoringReady,paused:paused?.paused===1,executionDiscrepancy:Boolean(issue)};
  }
  async function requireCritical(){const c=await criticalState(time());if(c.paused)fail('OWNER_PAUSED');if(c.executionDiscrepancy)fail('EXECUTION_DISCREPANCY');if(!c.monitoringReady)fail('RECONCILIATION_STALE');}
@@ -97,7 +102,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
  async function protectionState(orders){
   const {health,parents,children}=await protectionStore().coverageSnapshot();
   const coverage=reviewedProtectionCoverage(parents,children,orders),at=time();
-  const fresh=health?.ok===1&&Number.isSafeInteger(health.last_success)&&health.last_success<=at&&at-health.last_success<=300000&&health.last_attempt===health.last_success;
+  const fresh=health?.ok===1&&Number.isSafeInteger(health.last_success)&&health.last_success<=at&&at-health.last_success<=PROTECTION_MONITOR_MAX_AGE_MS&&health.last_attempt===health.last_success;
   return {...coverage,protectionReady:fresh&&coverage.coverageReady};
  }
  function protectionCoordinator(){
@@ -124,7 +129,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   child=await coordinator.reconcile(child);
   return {intent,protection:safeChild(child),cancel:{requested:Boolean(claimed),confirmed:child.state==='CANCELED'},trading:await status()};
  }
- function safeChild(c){return Object.fromEntries(['id','parentId','parentPayloadHash','symbol','qty','stopPrice','state','filledQty','reservedQty','brokerStatus','reason','createdAt','updatedAt','dispatchStartedAt'].map(k=>[k,c[k]]));}
+ function safeChild(c){return Object.fromEntries(['id','parentId','parentPayloadHash','symbol','qty','stopPrice','state','filledQty','filledAveragePrice','lastFillAt','reservedQty','brokerStatus','reason','createdAt','updatedAt','dispatchStartedAt'].map(k=>[k,c[k]]));}
  async function status(){
   const at=time(),blockReasons=gates(at);let requiresCashOnlyActivation=true,critical={monitoringReady:false,paused:false,executionDiscrepancy:false},protection={protectionReady:false,unresolvedProtection:0};
   if(configured()){

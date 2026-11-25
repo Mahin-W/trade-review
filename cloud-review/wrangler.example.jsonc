@@ -8,8 +8,8 @@
   "preview_urls": false,
   "triggers": {
     "crons": [
-      "* * * * *",
-      "*/2 * * * *"
+      "*/3 * * * *",
+      "*/5 * * * *"
     ]
   },
   "assets": {
