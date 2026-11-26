@@ -53,7 +53,9 @@ function pairObservation(order,child){
  check(terminal||members.some(member=>PAIR_RESTING.has(member.status)),'PROTECTION_UNRESOLVED');
  check(!terminal||fill===total||fill===0n||sold[0].status==='filled'||sold[0].status==='canceled','PROTECTION_MISMATCH');
  const filled=Number(decimal(fill));check(q(filled)===fill,'PROTECTION_MISMATCH');
- return {state:terminal?(fill===total?'FILLED':fill>0n?'CANCELED':'CANCELED'):fill>0n?'PARTIALLY_FILLED':'ACKNOWLEDGED',
+ // A pair that ended having sold everything is FILLED; one that ended any
+ // other way is CANCELED, whether or not part of it sold first.
+ return {state:terminal?(fill===total?'FILLED':'CANCELED'):fill>0n?'PARTIALLY_FILLED':'ACKNOWLEDGED',
   filledQty:filled,reservedQty:terminal?0:Number(decimal(total-fill)),
   ...(fill>0n?{filledAveragePrice:sold[0].filled_avg_price}:{}),brokerOrderId:order.id,brokerStatus:order.status};
 }

@@ -28,7 +28,7 @@ test('canonical scheduled prompts stay compact without extra model cadence',()=>
 // wider churn objective were added. This is a bloat budget, not a platform
 // limit: integrations/claude-morning-live-backup-20261123.txt is a prompt that
 // actually ran at 14991 characters, so the ceiling here is editorial.
- for(const [file,max] of [['claude-intraday-instructions.txt',11000],['claude-morning-instructions.txt',9200]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+ for(const [file,max] of [['claude-intraday-instructions.txt',11900],['claude-morning-instructions.txt',9200]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
 });
@@ -215,4 +215,18 @@ test('the prompts state that the pattern-day-trader rule is retired',()=>{
   /requires a debit balance or a short, and this profile permits neither/]);
  // And nothing anywhere may reintroduce a count that no longer exists.
  for(const text of all)assert.doesNotMatch(text,/DAY_TRADE_LIMIT|day-trade budget/i);
+});
+
+// The exit pair is the one construct that sells without a further approval, so
+// the prompt has to carry both how to use it and what it costs to use badly.
+test('the exit pair is explained with its economics, not just its syntax',()=>{
+ eachHourly([/EXIT PAIRS:/,/protection\.takeProfitPrice \(optional, >=1% above the buy limit\)/,
+  /one-cancels-other pair/,/cancels whichever does not fill/,
+  /NO further run, approval or token spend/,
+  /Size BOTH legs from volatility20d/,/state the reward:risk in the rationale/,
+  /0\.5:1 and needs a 67% win rate/,/must also clear the round-trip IEX spread/,
+  /only after a confirmed whole-share fill, so fractional buys cannot carry one/,
+  /Omit takeProfitPrice to leave exactly the bare stop/]);
+ // The morning task drafts nothing, so it must not invite a pair it cannot create.
+ assert.doesNotMatch(morning,/EXIT PAIRS:/);
 });

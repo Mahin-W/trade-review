@@ -4,7 +4,11 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — November 25, 2026, day-trade guard:** Worker `66eb05b8-fa37-4726-a4c8-5093797e3ec0` is deployed after **949 unit tests, four isolated native runtime checks and the release gate**, digest `8f8690844e853347770116415976121d699b8106baec24defe35c8d3e5a12d67`. It adds the pattern-day-trader limit described below and makes a tiny stranded position sellable again. See the preceding release for resting orders and the wider churn budget.
+**Current operational release — November 26, 2026, exit pairs and open churn:** Worker `247e39aa-d335-4a98-895e-934f7bfc95bb` is deployed after **951 unit tests, four isolated native runtime checks and the release gate**, digest `f665f6400fea529a881f87c8b4fec5c605f2b27a07bfd063e27e498771abec9d`. Migration `0024_take_profit_exits.sql` is applied remotely and the new column was verified present in production.
+
+This release **removes the day-trade guard** shipped hours earlier in `66eb05b8` (see below — it enforced a rule that no longer exists), adds optional **take-profit exit pairs**, raises **daily turnover from 50% to 150%**, and attaches a position's exit the moment its fill is observed rather than on the next five-minute cron. Policy version is `phone-live-v6-20261126`.
+
+**Superseded release — November 25, 2026, day-trade guard:** Worker `66eb05b8-fa37-4726-a4c8-5093797e3ec0`, digest `8f8690844e853347770116415976121d699b8106baec24defe35c8d3e5a12d67`. Its day-trade limit was wrong and was removed the next morning; its dust-exit fix remains.
 
 **Preceding release — November 25, 2026, resting orders and wider churn:** Worker `8e7d130d-cbcf-46f3-9143-7e00ac7c0dac` was deployed after **938 unit tests, four isolated native runtime checks and the release gate**, digest `f173cdfb1ba9a5290eb1e5075f469daddab819f50e0bda3251d21d38f8885b0a`. Migration `0023_resting_orders.sql` is applied remotely and the three new `trade_intents` columns, two indexes and three triggers were verified present in production. Policy version is now `phone-live-v5-20261125`, which invalidates any card drafted under v4: such a card can still be declined but not approved.
 
@@ -75,9 +79,9 @@ Expanded holdings also show per-share prices, bounded dividend activity, related
 
 New buys obey 90% gross exposure, 35% per name and 50% per sector ceilings. Covered sells can reduce pre-existing excess exposure, but still require verified assets, available shares and all pacing checks. Any open order reserves its symbol; that symbol cannot receive another app order until the order resolves.
 
-Daily gross turnover is capped at **50% of reference equity**, with no per-order cap. The whole allowance is available from the 9:45 Eastern start until 30 minutes before the official close; there is no intraday ramp. Orders cannot submit outside that window. There is no timed delay between approvals. Sales and purchases both consume turnover. The separate per-name, sector, cash and exposure limits still apply, and on a fresh day the 35% per-name cap binds before the daily allowance does — no single order can exhaust it. Neither model selection nor these controls promises profit or index outperformance.
+Daily gross turnover is capped at **150% of reference equity**, with no per-order cap. A same-day round trip spends the allowance twice, once entering and once exiting, so 50% was a cap on day trading rather than pacing for it. A consequence worth knowing: with a 35% per-name cap and a 90% gross cap, entries alone can no longer exhaust the allowance — only round trips can. The whole allowance is available from the 9:45 Eastern start until 30 minutes before the official close; there is no intraday ramp. Orders cannot submit outside that window. There is no timed delay between approvals. Sales and purchases both consume turnover. The separate per-name, sector, cash and exposure limits still apply, and on a fresh day the 35% per-name cap binds before the daily allowance does — no single order can exhaust it. Neither model selection nor these controls promises profit or index outperformance.
 
-Turnover was raised from 20% on November 25, 2026 at the owner's request, for short-horizon compounding. It is worth recording what the measurement showed: across the seven sessions to that date, 22 cards were blocked and exactly **one** was blocked by `TURNOVER_LIMIT`. Nine were refused `PRICE_MOVED`, four expired unapproved, four hit `WIDE_QUOTE` and three `STALE_DATA`. The cap was raised to remove a ceiling, not because the ceiling was what limited activity. Gross exposure went to 90% rather than higher on purpose: every point of gross is cash a resting buy cannot reserve.
+Turnover was raised from 20% to 50% on November 25, 2026 and to 150% on November 26, at the owner's request, for short-horizon compounding. It is worth recording what the measurement showed: across the seven sessions to that date, 22 cards were blocked and exactly **one** was blocked by `TURNOVER_LIMIT`. Nine were refused `PRICE_MOVED`, four expired unapproved, four hit `WIDE_QUOTE` and three `STALE_DATA`. The cap was raised to remove a ceiling, not because the ceiling was what limited activity. Gross exposure went to 90% rather than higher on purpose: every point of gross is cash a resting buy cannot reserve.
 
 ### Day trades and the intraday margin rule
 
@@ -94,6 +98,21 @@ The scheduled prompts state all of this explicitly, because the models running t
 ### Stranded tiny positions
 
 The dust allowance that lets a sub-$60 full exit cross a wider spread is now bounded twice and must satisfy both bounds: a percentage ceiling (25%) that still refuses a broken book, and an absolute ceiling on what crossing costs against the midpoint ($4). The percentage alone was the wrong instrument — an ILMN stub of 0.1747 shares quoted 191.79/212.76 on November 25, a 10.4% spread the old 8% cap refused, although crossing it costs $1.83 on a $33 position.
+
+### Exit pairs (take-profit)
+
+A reviewed buy may carry an optional `protection.takeProfitPrice` at least 1% above its limit. The attached exit then becomes a **one-cancels-other pair** at Alpaca — the same stop, plus a limit above the entry — and the broker cancels whichever leg does not fill. The position closes at the target or at the stop, on that session or a later one, **with no further research run, no further approval and no token spend**. That is what makes a day trade exit itself.
+
+- **The stop is never the optional half.** Omitting `takeProfitPrice` leaves exactly the bare GTC stop that was always there, on the proven single-order path. Only a card whose owner approved a target takes the pair path at all.
+- **Pairs are read nested.** When the stop leg executes, Alpaca cancels the take-profit parent, so the parent reports zero filled and the sale is visible only on the leg. Reading the parent alone would record a position as unsold that the broker had already sold.
+- **Both legs reporting a sale is an oversell, and is surfaced rather than averaged away.** Alpaca documents that in a fast market both can fill before the cancellation lands.
+- **Anything the observer cannot account for throws**, which sends the child to `UNKNOWN` and raises unresolved protection — visible, and blocking new buys — never a silent claim that a position is covered.
+- A pair sits at the broker as a **sell limit** whose stop is a leg, so the foreign-order checks and the coverage summary both had to learn to recognise the journal's own pairs.
+- Pairs attach only after a confirmed **whole-share** fill, so fractional buys cannot carry one.
+
+**Not yet exercised against a live broker.** Alpaca documents the OCO request but not its response, and no live order was placed to find out. Every failure mode above is fail-closed, but the first real bracket is the first real test of the response shape — put it on one small position and watch it before using pairs freely.
+
+Exits now attach the moment a fill is observed, at approval or at reconciliation, instead of waiting for the five-minute protection cron. The cron is unchanged and remains the fallback, so a failure there costs latency and never coverage. Five minutes bare is most of a day trade.
 
 ### Resting orders
 

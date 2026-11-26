@@ -2019,8 +2019,19 @@ test('valid long provider headlines do not discard unrelated holding detail sect
 });
 
 
+// Charts group points by their Eastern date, so a fixture anchored to "now"
+// straddles midnight whenever the suite runs late and silently splits into
+// more sessions than the test describes. 18:00 UTC is the middle of the
+// Eastern day under both EST and EDT, and is stepped back a day when that
+// moment has not happened yet.
+function midSessionUtc(daysBack=0){
+ const now=Date.now();
+ let at=Date.parse(new Date(now).toISOString().slice(0,10)+'T18:00:00.000Z');
+ if(at>now-60000)at-=86400000;
+ return at-daysBack*86400000;
+}
 function holdingHistorySnapshot(range='1D',symbols=['AAPL'],changes={}){
- const end=Date.now()-60000,start=end-3600000,stamp=at=>new Date(at).toISOString(),frames={'1H':'1Min','1D':'5Min','1W':'30Min','1M':'1Day','3M':'1Day','1Y':'1Week','5Y':'1Month'};
+ const end=midSessionUtc(),start=end-3600000,stamp=at=>new Date(at).toISOString(),frames={'1H':'1Min','1D':'5Min','1W':'30Min','1M':'1Day','3M':'1Day','1Y':'1Week','5Y':'1Month'};
  return {schemaVersion:1,range,checkedAt:new Date().toISOString(),canExecute:false,provider:{name:'Alpaca',feed:'iex',currency:'USD',adjustment:'split,spin-off'},window:{start:stamp(start),end:stamp(end+1),timeframe:frames[range],regularSessionOnly:['1H','1D','1W'].includes(range),sessionDate:'2026-11-17',baseline:'first_observed_bar_close',timestampMeaning:'bar_start',incompleteBars:'excluded'},status:'available',symbols:symbols.map(symbol=>({symbol,status:'available',reason:null,points:[{timestamp:stamp(start),price:100},{timestamp:stamp(start+1800000),price:103},{timestamp:stamp(end),price:102}],firstObservedAt:stamp(start),asOf:stamp(end),priceChange:2,priceChangePercent:2,paginationComplete:true,truncated:false})),
   benchmarks:[{symbol:'SPY',name:'S&P 500',proxy:true,status:'available',reason:null,points:[{timestamp:stamp(start),price:600},{timestamp:stamp(start+1800000),price:603},{timestamp:stamp(end),price:606}],firstObservedAt:stamp(start),asOf:stamp(end),priceChange:6,priceChangePercent:1,paginationComplete:true,truncated:false},
    ...['QQQ','DIA','IWM'].map(symbol=>({symbol,name:symbol,proxy:true,status:'unavailable',reason:'NO_BARS',points:[],firstObservedAt:null,asOf:null,priceChange:null,priceChangePercent:null,paginationComplete:true,truncated:false}))],...changes};
@@ -2201,10 +2212,13 @@ test('a market closure is drawn as a break, never as a line through the closed h
  // Two regular sessions a day apart. Closed time must consume no width and no
  // segment may be painted across the overnight gap.
  const data=portfolioHistorySnapshot('1W');
- const end=Date.parse(data.window.end),stamp=at=>new Date(at).toISOString();
- const at=[end-86400000-3600000,end-86400000,end-3600000,end];
+ const stamp=at=>new Date(at).toISOString();
+ // Two points in each of two Eastern days, both anchored mid-session so the
+ // pairing cannot be broken by the hour at which the suite happens to run.
+ const at=[midSessionUtc(1)-3600000,midSessionUtc(1),midSessionUtc()-3600000,midSessionUtc()];
  data.points=at.map((t,i)=>({timestamp:stamp(t),equity:2000+i*10,source:i===at.length-1?'account_snapshot':'history'}));
- data.observed={...data.observed,start:stamp(at[0])};
+ data.observed={...data.observed,start:stamp(at[0]),end:stamp(at.at(-1))};
+ data.window={...data.window,end:stamp(at.at(-1))};
  const broker={...positionSnapshot(),portfolioTotals:totalsFixture(),accountSummary:accountSummaryFixture()};
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});
  h.backend.portfolioHistory={'1W':data};await h.click('history-range-1W');
