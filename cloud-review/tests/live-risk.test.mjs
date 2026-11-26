@@ -106,7 +106,7 @@ test('protected shares, external buy orders and unknown asset classifications bl
 test('opening allowance, daily budget and close buffer remain while timed cadence is removed',()=>{
  for(const time of ['2026-11-16T14:35:00Z','2026-11-16T20:45:00Z']){const f=fixture();f.now=Date.parse(time);f.snapshot.capturedAt=f.snapshot.clock.timestamp=f.snapshot.quote.t=time;assert.throws(()=>risk.validateLiveSnapshot(f),/pacing/i);}
  const f=fixture();f.snapshot.pacing.lastApprovalAt=iso(now);assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
- const g=fixture();g.snapshot.pacing.spent=2000;assert.throws(()=>risk.validateLiveSnapshot(g),/turnover/i);
+ const g=fixture();g.snapshot.pacing.spent=5000;assert.throws(()=>risk.validateLiveSnapshot(g),/turnover/i);
  const h=fixture();h.snapshot.clock.next_close='2026-11-16T17:15:00Z';assert.throws(()=>risk.validateLiveSnapshot(h),/pacing/i);
 });
 test('cash-only configuration never changes existing holdings or protective orders',()=>{
@@ -160,29 +160,29 @@ function timed(time,{close='2026-11-16T21:00:00Z',qty='1',spent=0}={}){
 }
 test('the full daily turnover is unavailable at9:44 and entirely available at9:45, with no intraday drip',()=>{
  assert.throws(()=>risk.validateLiveSnapshot(timed('2026-11-16T14:44:00Z')),e=>e.code==='PACING_WINDOW');
- // The whole 20% is released the moment the window opens; there is no ramp.
+ // The whole 50% is released the moment the window opens; there is no ramp.
  const open=timed('2026-11-16T14:45:00Z');
  const a=risk.livePacingAllowance({equity:10000,referenceEquity:10000,spent:0,clock:open.snapshot.clock,now:open.now});
- assert.equal(a.released,2000);assert.equal(a.remaining,2000);
+ assert.equal(a.released,5000);assert.equal(a.remaining,5000);
  // Spend still reduces the allowance and still binds exactly.
- assert.doesNotThrow(()=>risk.validateLiveSnapshot(timed('2026-11-16T14:45:00Z',{qty:'2',spent:1800})));
- assert.throws(()=>risk.validateLiveSnapshot(timed('2026-11-16T14:45:00Z',{qty:'2',spent:1800.01})),e=>e.code==='TURNOVER_LIMIT');
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(timed('2026-11-16T14:45:00Z',{qty:'2',spent:4800})));
+ assert.throws(()=>risk.validateLiveSnapshot(timed('2026-11-16T14:45:00Z',{qty:'2',spent:4800.01})),e=>e.code==='TURNOVER_LIMIT');
 });
-test('the allowance is a flat20% for full and early sessions and never exceeds it',()=>{
+test('the allowance is a flat50% for full and early sessions and never exceeds it',()=>{
  assert.equal(typeof risk.livePacingAllowance,'function');
  // Same released figure early and late in the session, and for an early close.
  for(const [time,close] of [['2026-11-16T14:46:00Z','2026-11-16T21:00:00Z'],['2026-11-16T17:37:30Z','2026-11-16T21:00:00Z'],['2026-11-16T16:07:30Z','2026-11-16T18:00:00Z']]){
   const f=timed(time,{close});const a=risk.livePacingAllowance({equity:10000,referenceEquity:10000,spent:800,clock:f.snapshot.clock,now:f.now});
-  assert.equal(a.inWindow,true);assert.equal(a.released,2000);assert.equal(a.remaining,1200);
+  assert.equal(a.inWindow,true);assert.equal(a.released,5000);assert.equal(a.remaining,4200);
   // Probe the turnover edge with spend, not order size, so cash and per-name
-  // limits cannot mask it: 20% of 10000 leaves exactly 200 at spent=1800.
-  assert.doesNotThrow(()=>risk.validateLiveSnapshot(timed(time,{close,qty:'2',spent:1800})));
-  assert.throws(()=>risk.validateLiveSnapshot(timed(time,{close,qty:'2',spent:1800.01})),e=>e.code==='TURNOVER_LIMIT');
+  // limits cannot mask it: 50% of 10000 leaves exactly 200 at spent=4800.
+  assert.doesNotThrow(()=>risk.validateLiveSnapshot(timed(time,{close,qty:'2',spent:4800})));
+  assert.throws(()=>risk.validateLiveSnapshot(timed(time,{close,qty:'2',spent:4800.01})),e=>e.code==='TURNOVER_LIMIT');
  }
- // The 20% cap still exhausts, and the window still shuts 30 minutes early.
+ // The 50% cap still exhausts, and the window still shuts 30 minutes early.
  for(const [time,close] of [['2026-11-16T20:29:59Z','2026-11-16T21:00:00Z'],['2026-11-16T17:29:59Z','2026-11-16T18:00:00Z']]){
-  const f=timed(time,{close}),a=risk.livePacingAllowance({equity:10000,referenceEquity:10000,spent:2000,clock:f.snapshot.clock,now:f.now});
-  assert.equal(a.released,2000);assert.equal(a.remaining,0);assert.throws(()=>risk.validateLiveSnapshot({...f,snapshot:{...f.snapshot,pacing:{...f.snapshot.pacing,spent:2000}}}),e=>e.code==='TURNOVER_LIMIT');
+  const f=timed(time,{close}),a=risk.livePacingAllowance({equity:10000,referenceEquity:10000,spent:5000,clock:f.snapshot.clock,now:f.now});
+  assert.equal(a.released,5000);assert.equal(a.remaining,0);assert.throws(()=>risk.validateLiveSnapshot({...f,snapshot:{...f.snapshot,pacing:{...f.snapshot.pacing,spent:5000}}}),e=>e.code==='TURNOVER_LIMIT');
   f.now+=1000;f.snapshot.capturedAt=f.snapshot.clock.timestamp=f.snapshot.quote.t=iso(f.now);
   assert.throws(()=>risk.validateLiveSnapshot(f),e=>e.code==='PACING_WINDOW');
  }
@@ -193,9 +193,12 @@ test('no per-order slice cap remains: exits are bounded by shares held and buys 
  // past its 850 cash ceiling so the concentration caps are what actually bind.
  f.snapshot.account.cash='10000';f.snapshot.account.non_marginable_buying_power='10000';
  f.intent.payload.order.qty='36';assert.throws(()=>risk.validateLiveSnapshot(f),e=>e.code==='NAME_LIMIT');
- // Between the per-name cap and the order size, the flat 20% daily turnover is
- // what binds first: no single order can exceed it however large the name cap.
- f.intent.payload.order.qty='21';assert.throws(()=>risk.validateLiveSnapshot(f),e=>e.code==='TURNOVER_LIMIT');
+ // The flat daily turnover still bounds any single order however large the
+ // name cap is. At 50% the name cap binds first on a fresh day, so this probes
+ // the turnover edge with spend rather than with size.
+ f.intent.payload.order.qty='21';assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
+ f.snapshot.pacing.spent=2901;assert.throws(()=>risk.validateLiveSnapshot(f),e=>e.code==='TURNOVER_LIMIT');
+ f.snapshot.pacing.spent=0;
  f.intent.payload.order.qty='5';assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
  f.intent.payload.order.side='sell';f.snapshot.quote.bp=100;f.snapshot.quote.ap=100.01;delete f.intent.payload.protection;
  f.snapshot.positions=[{symbol:'AAPL',qty:'10',qty_available:'10',market_value:'1000'}];
@@ -211,7 +214,7 @@ test('no per-order slice cap remains: exits are bounded by shares held and buys 
 test('shared allowance uses the lesser daily reference, excludes closed or next-day sessions and rejects malformed spend',()=>{
  const f=timed('2026-11-16T17:37:30Z'),input={equity:10000,referenceEquity:9000,spent:0,clock:f.snapshot.clock,now:f.now};
  const first=risk.livePacingAllowance(input),declined=risk.livePacingAllowance({...input,equity:9000,referenceEquity:10000});
- assert.equal(first.released,1800);assert.deepEqual(first,declined);
+ assert.equal(first.released,4500);assert.deepEqual(first,declined);
  for(const clock of [{...input.clock,is_open:false},{...input.clock,next_close:'2026-11-17T21:00:00Z'}])assert.equal(risk.livePacingAllowance({...input,clock}).remaining,0);
  for(const spent of [-1,null,'',NaN])assert.throws(()=>risk.livePacingAllowance({...input,spent}));
 });

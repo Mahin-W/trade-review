@@ -1331,7 +1331,9 @@ function validTrading(value) {
 function validTradePayload(payload) {
   const order = payload?.order;
   return order && typeof order.symbol === 'string' && /^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol)
-    && ['buy', 'sell'].includes(order.side) && tradeQuantity(order.qty) && tradePrice(order.limitPrice) && order.timeInForce === 'day'
+    && ['buy', 'sell'].includes(order.side) && tradeQuantity(order.qty) && tradePrice(order.limitPrice)
+    && ['day', 'gtc'].includes(order.timeInForce)
+    && (order.timeInForce === 'gtc' ? validTimestamp(payload.restUntil) : payload.restUntil === undefined)
     && (payload.protection === undefined || validTradeProtection(payload))
     && boundedText(payload.rationale, 4000) && boundedText(payload.risk, 2000)
     && Array.isArray(payload.sources) && payload.sources.length >= 1 && payload.sources.length <= 12
@@ -1365,6 +1367,7 @@ function approveBlockReason(intent){
  if(intent.policyVersion!==state.trading.policyVersion)return 'Trading rules changed after this card was created, so it can only be declined.';
  if(!state.trading.enabled)return state.trading.blockReasons?.length?`Live submissions are blocked: ${state.trading.blockReasons.join(' ')}`:'Live submissions are blocked.';
  if(!approvedProtectionTerms(intent))return 'The reviewed protective stop terms are not valid for this buy.';
+ const expiry=restingExpiryBlockReason(intent);if(expiry)return expiry;
  if(!currentTradeEvidence(intent)){
   const e=intent.evidence;
   if(!e)return 'This card has no market-context proof, so it cannot be approved.';
@@ -1376,6 +1379,8 @@ function approveBlockReason(intent){
 }
 function validTradeIntent(intent) {
   return intent && typeof intent.id === 'string' && uuid.test(intent.id) && intent.mode === 'live' && tradeStates.has(intent.state)
+    && (intent.resting === undefined || intent.resting === restingIntent(intent))
+    && (intent.restUntil == null || (validTimestamp(intent.restUntil) && restingIntent(intent)))
     && typeof intent.payloadHash === 'string' && /^[a-f\d]{64}$/i.test(intent.payloadHash) && boundedText(intent.policyVersion, 100)
     && ['createdAt', 'expiresAt', 'updatedAt'].every(key => typeof intent[key] === 'string' && Number.isFinite(Date.parse(intent[key])))
     && validTradePayload(intent.payload) && (intent.evidence == null || validTradeEvidence(intent.evidence)) && Number.isFinite(intent.filledQty) && intent.filledQty >= 0
@@ -1390,7 +1395,39 @@ function sameTradePayload(left, right) {
 }
 function sameManualOrder(left,right){
  return ['symbol','side','qty','limitPrice','timeInForce'].every(key=>left.order[key]===right.order[key])
+  && left.restUntil===right.restUntil
   && ['type','stopPrice','timeInForce','extendedHours'].every(key=>left.protection?.[key]===right.protection?.[key]);
+}
+// A resting card is one the broker will hold across sessions. Nothing else
+// about review changes, so this is the only place the distinction is drawn.
+const restingIntent=intent=>intent?.payload?.order?.timeInForce==='gtc';
+const RESTING_MAX_DAYS=10;
+// The server measures the ten days from the moment it writes the approval, a
+// little after the owner taps. The margin keeps a deliberate "latest possible"
+// choice from being refused for arriving a second late.
+const restingLatest=()=>Date.now()+RESTING_MAX_DAYS*86400000-300000;
+function restingLocalValue(iso){
+ const at=Date.parse(iso);
+ if(!Number.isFinite(at))return '';
+ const local=new Date(at-new Date(at).getTimezoneOffset()*60000);
+ return local.toISOString().slice(0,16);
+}
+function restingChosenInstant(intent){
+ const field=document.getElementById(`rest-until-${intent.id}`);
+ const raw=field?.value;
+ if(!raw)return null;
+ const at=Date.parse(raw);
+ if(!Number.isFinite(at))return null;
+ return new Date(Math.floor(at/1000)*1000).toISOString();
+}
+function restingExpiryBlockReason(intent){
+ if(!restingIntent(intent))return null;
+ const chosen=restingChosenInstant(intent);
+ if(chosen===null)return 'Set a resting expiry date and time before approving.';
+ const at=Date.parse(chosen);
+ if(at<=Date.now())return 'The resting expiry must be in the future.';
+ if(at>restingLatest())return `A resting order cannot last more than ${RESTING_MAX_DAYS} days.`;
+ return null;
 }
 
 function tradeStatus(intent) {
@@ -1486,6 +1523,12 @@ function tradeStatusText(intent) {
   }[tradeStatus(intent)];
 }
 
+function applyApproveBlockReason(note, intent) {
+  const blocked = intent ? approveBlockReason(intent) : 'This card is no longer available.';
+  note.textContent = blocked ? `Approve unavailable — ${blocked}` : '';
+  note.hidden = !blocked;
+}
+
 function tradeAvailable() {
   return state.ready && state.auth?.authenticated && !state.offline && !state.tradeError && Boolean(state.trading?.configured);
 }
@@ -1505,7 +1548,11 @@ function updateTradeControls() {
   document.querySelectorAll('.trade-actions button').forEach(button => {
     const intent = state.intents.find(item => item.id === button.dataset.intentId);
     button.disabled = !canEdit || !intent || tradeStatus(intent) !== 'PENDING'
-      || (button.dataset.decision === 'approve' && (!currentTradingPolicy() || !state.trading.enabled || intent.policyVersion !== state.trading.policyVersion || !currentTradeEvidence(intent) || !approvedProtectionTerms(intent)));
+      || (button.dataset.decision === 'approve' && (!currentTradingPolicy() || !state.trading.enabled || intent.policyVersion !== state.trading.policyVersion || !currentTradeEvidence(intent) || !approvedProtectionTerms(intent) || restingExpiryBlockReason(intent) !== null));
+  });
+  document.querySelectorAll('.resting-expiry-input').forEach(input => { input.disabled = !canEdit; });
+  document.querySelectorAll('.approve-blocked').forEach(note => {
+    applyApproveBlockReason(note, state.intents.find(item => item.id === note.dataset.intentId));
   });
   document.querySelectorAll('.order-controls button').forEach(button=>{
     const intent=state.intents.find(item=>item.id===button.dataset.intentId);
@@ -1548,12 +1595,17 @@ function tradeCard(intent) {
   detail(details, 'Account', state.trading?.accountLabel || 'Existing Alpaca live account');
   detail(details, 'Quantity', `${order.qty} shares`);
   detail(details, 'Limit price', `USD ${order.limitPrice}`);
-  detail(details, 'Order terms', 'DAY limit · Regular session');
+  if(restingIntent(intent)){
+    detail(details,'Order terms','GTC resting limit · Regular session · Held across sessions');
+    detail(details,'Proposed expiry',`${readableTime(intent.payload.restUntil)} (${intent.payload.restUntil})`);
+    if(intent.restUntil)detail(details,'Approved expiry',`${readableTime(intent.restUntil)} (${intent.restUntil})`);
+  } else detail(details, 'Order terms', 'DAY limit · Regular session');
   if(validTradeProtection(intent.payload)){
     detail(details,'Approved protective trigger',`USD ${intent.payload.protection.stopPrice} · GTC sell stop`);
     detail(details,'Protective quantity','Confirmed purchased whole shares only');
   }
   card.append(details);
+  if(restingIntent(intent))card.append(element('p','proposal-disclaimer','This is a resting order. Approving it sends a GTC limit order that Alpaca holds until the price is reached, you cancel it, or its expiry passes — which can be on a later day, after news you have not seen. There is no fresh quote or risk check at the moment it fills. This app cancels it at the approved expiry; if its scheduled checks are down, the order stays live at Alpaca until they resume or you cancel it there.'));
   if(hasResearch)card.append(reviewText(attached?'Attached analysis':'Why this trade',intent.payload.rationale));
   else card.append(element('p','tiny-note','Owner-entered manual order. Review the exact terms before sending.'));
   const supporting=element('details','trade-supporting');supporting.append(element('summary','',hasResearch?'Risks, sources and checks':'Order checks'));
@@ -1578,14 +1630,16 @@ function tradeCard(intent) {
   } else proof.append(element('p', '', 'This older review has no account-context proof. It can be declined but cannot be approved.'));
   if(hasResearch)proof.append(element('p', 'tiny-note', 'Source publication times are supplied and unverified. Account context does not verify the thesis or source content.'));
   supporting.append(proof);card.append(supporting);
-  if (intent.state === 'REJECTED' && ['WIDE_QUOTE','PRICE_MOVED','STALE_DATA'].includes(intent.reason)) {
+  if (intent.state === 'REJECTED' && ['WIDE_QUOTE','PRICE_MOVED','STALE_DATA','RESTING_MARKETABLE','RESTING_EXPIRED'].includes(intent.reason)) {
     if (approvedAt && localQuoteRejection(intent)) card.append(element('p', 'tiny-note', intent.reason === 'STALE_DATA'
       ? 'Blocked by the quote or account-data checks in effect when you approved.'
       : 'Blocked by the quote checks in effect when you approved.'));
     const explanation = {
       WIDE_QUOTE:'The IEX quote failed the spread check: the bid and ask were too far apart, or the bid was above the ask.',
       PRICE_MOVED:'The available quote was outside the approved price bounds.',
-      STALE_DATA:'The quote or account data was too old to pass the approval-time checks.'
+      STALE_DATA:'The quote or account data was too old to pass the approval-time checks.',
+      RESTING_MARKETABLE:'A resting limit must sit away from the current quote. This one would have filled immediately, which needs a same-session order instead.',
+      RESTING_EXPIRED:'The approved resting expiry had already passed when the order was about to be sent.'
     }[intent.reason];
     card.append(element('p', 'tiny-note', explanation));
     card.append(element('p', 'tiny-note', intent.reason === 'WIDE_QUOTE'
@@ -1600,15 +1654,32 @@ function tradeCard(intent) {
     const expiry = element('div', 'proposal-expiry');
     const time = element('time'); time.dateTime = tradeDeadline(intent); time.dataset.tradeExpires = tradeDeadline(intent);
     expiry.append(element('span', '', 'Approval window'), time); card.append(expiry);
-    const blocked = approveBlockReason(intent);
-    if (blocked) card.append(element('p', 'tiny-note approve-blocked', `Approve unavailable — ${blocked}`));
+    if(restingIntent(intent)){
+      const field=element('div','proposal-expiry resting-expiry');
+      const label=element('label','','How long this order may rest');
+      label.htmlFor=`rest-until-${intent.id}`;
+      const input=document.createElement('input');
+      input.type='datetime-local';input.id=`rest-until-${intent.id}`;input.className='resting-expiry-input';
+      input.value=restingLocalValue(intent.payload.restUntil);
+      input.min=restingLocalValue(Date.now()+60000);
+      input.max=restingLocalValue(restingLatest());
+      input.addEventListener('change',()=>{updateTradeControls();});
+      field.append(label,input);
+      card.append(field,element('p','tiny-note',`Claude proposed ${readableTime(intent.payload.restUntil)}. Change it to any time within ${RESTING_MAX_DAYS} days; what you approve is what binds the order.`));
+    }
+    const blockedNote = element('p', 'tiny-note approve-blocked');
+    blockedNote.dataset.intentId = intent.id;
+    applyApproveBlockReason(blockedNote, intent);
+    card.append(blockedNote);
     const actions = element('div', 'trade-actions');
     for (const [decision, label] of [['decline', 'Decline'], ['approve', 'Approve & send to Alpaca']]) {
       const button = element('button', 'button ' + (decision === 'approve' ? 'button-primary' : 'button-secondary'), label);
       button.type = 'button'; button.dataset.intentId = intent.id; button.dataset.decision = decision;
       button.addEventListener('click', () => void decideTrade(intent, decision)); actions.append(button);
     }
-    card.append(actions, element('p', 'proposal-disclaimer', 'Approval immediately attempts this exact order on your live account, subject to current checks.'));
+    card.append(actions, element('p', 'proposal-disclaimer', restingIntent(intent)
+      ? 'Approval immediately places this exact resting order on your live account, subject to current checks, and it may fill on any session until its expiry.'
+      : 'Approval immediately attempts this exact order on your live account, subject to current checks.'));
   }
   if(['SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED'].includes(intent.state)){
     const actions=element('div','order-controls');
@@ -1779,11 +1850,16 @@ async function decideTrade(intent, decision) {
   const current = state.intents.find(item => item.id === intent.id);
   if (!current || current.payloadHash !== intent.payloadHash || tradeStatus(current) !== 'PENDING' || !sameTradePayload(current.payload, intent.payload) || !sameTradeEvidence(current.evidence, intent.evidence)) return;
   if (decision === 'approve' && (!currentTradingPolicy() || !state.trading.enabled || intent.policyVersion !== state.trading.policyVersion || !currentTradeEvidence(intent) || !currentTradeEvidence(current) || !approvedProtectionTerms(current))) return;
+  // The expiry sent is the one read back out of the control the owner can see,
+  // so an approval can never bind a life the owner was not looking at.
+  const restUntil = decision === 'approve' && restingIntent(current) ? restingChosenInstant(current) : null;
+  if (decision === 'approve' && restingIntent(current) && (restUntil === null || restingExpiryBlockReason(current) !== null)) return;
   await perform(async () => {
     try {
-      const result = await api(`/api/trade-intents/${encodeURIComponent(intent.id)}/decision`, {decision,payloadHash:intent.payloadHash});
+      const result = await api(`/api/trade-intents/${encodeURIComponent(intent.id)}/decision`, restUntil === null ? {decision,payloadHash:intent.payloadHash} : {decision,payloadHash:intent.payloadHash,restUntil});
       if (!validTradeIntent(result.intent) || result.intent.id !== intent.id || result.intent.payloadHash !== intent.payloadHash
         || !sameTradePayload(result.intent.payload, intent.payload) || !sameTradeEvidence(result.intent.evidence, intent.evidence) || !validTrading(result.trading)
+        || (restUntil !== null && result.intent.restUntil !== restUntil)
         || (decision === 'decline' ? result.intent.state !== 'DECLINED' : ['PENDING', 'DECLINED'].includes(result.intent.state))) throw new Error('Unverified response');
       state.trading = result.trading;
       state.intents = state.intents.map(item => item.id === intent.id ? result.intent : item);

@@ -143,6 +143,8 @@ async function makeHarness({ enrolled = false, authenticated = false, fragment =
       if (selector === '.order-controls button') return trades.filter((el) => el.tagName === 'BUTTON' && el.parent?.className === 'order-controls');
       if (selector === '.protection-actions button') return descendants(this.getElementById('protection-coverage')).filter(el=>el.tagName==='BUTTON'&&el.parent?.className==='protection-actions');
       if (selector === 'time[data-trade-expires]') return trades.filter((el) => el.tagName === 'TIME' && el.dataset.tradeExpires);
+      if (selector === '.resting-expiry-input') return trades.filter((el) => el.className === 'resting-expiry-input');
+      if (selector === '.approve-blocked') return trades.filter((el) => el.className === 'tiny-note approve-blocked');
       throw new Error(`Unexpected selector: ${selector}`);
     },
     addEventListener: (name, callback) => documentEvents.set(name, callback),

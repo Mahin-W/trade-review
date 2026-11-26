@@ -58,6 +58,20 @@ test('camel-case paper wrapper delegates to the same restricted body', async () 
   assert.deepEqual(sent,body);
 });
 
+// A resting order is the same restricted limit body with a longer life. The
+// transport must carry the caller's exact time in force and must refuse a
+// response that came back with a different one, or a reviewed same-session
+// order could silently become an order that outlives its session.
+test('a resting submit carries gtc through unchanged and refuses a mismatched echo', async () => {
+  const resting={...body,time_in_force:'gtc'},echoed={...order,time_in_force:'gtc'};
+  let call;
+  const broker=make(async(url,init)=>{call={url,init};return json(echoed);});
+  assert.deepEqual(await broker.submitLimitOrder(resting),echoed);
+  assert.deepEqual(JSON.parse(call.init.body),resting);
+  await assert.rejects(make(async()=>json(order)).submitLimitOrder(resting),failure('INVALID_RESPONSE'));
+  await assert.rejects(make(async()=>json(echoed)).submitLimitOrder(body),failure('INVALID_RESPONSE'));
+});
+
 test('live submit is blocked before any request', async () => {
   let calls=0;
   const broker=make(async()=>{calls++;return json(order);},{mode:'live'});
@@ -69,7 +83,7 @@ test('live submit is blocked before any request', async () => {
 test('rejects excess-precision/negative/unsafe quantity, invalid prices, side, extra fields and execution modes', async () => {
   let calls=0;
   const broker=make(async()=>{calls++;return json(order);});
-  for (const change of [{qty:'1.1234567891'},{qty:'0.0000000001'},{qty:'1000000.000000001'},{qty:0},{qty:'02'},{qty:'-1'},{qty:'1e3'},{qty:Number.MAX_SAFE_INTEGER},{limit_price:'NaN'},{limit_price:'0'},{limit_price:'100.001'},{limit_price:'0.00001'},{side:'short'},{symbol:'BTC/USD'},{symbol:'../AAPL'},{type:'market'},{time_in_force:'gtc'},{extended_hours:true},{notional:'100'},{client_order_id:''},{client_order_id:null},{client_order_id:undefined},{client_order_id:123},{client_order_id:'x'.repeat(49)}]) {
+  for (const change of [{qty:'1.1234567891'},{qty:'0.0000000001'},{qty:'1000000.000000001'},{qty:0},{qty:'02'},{qty:'-1'},{qty:'1e3'},{qty:Number.MAX_SAFE_INTEGER},{limit_price:'NaN'},{limit_price:'0'},{limit_price:'100.001'},{limit_price:'0.00001'},{side:'short'},{symbol:'BTC/USD'},{symbol:'../AAPL'},{type:'market'},{time_in_force:'opg'},{time_in_force:'ioc'},{time_in_force:'fok'},{time_in_force:'cls'},{time_in_force:''},{time_in_force:'DAY'},{time_in_force:null},{extended_hours:true},{notional:'100'},{client_order_id:''},{client_order_id:null},{client_order_id:undefined},{client_order_id:123},{client_order_id:'x'.repeat(49)}]) {
     await assert.rejects(broker.submitLimitOrder({...body,...change}),failure('INVALID_ORDER','NOT_SUBMITTED'));
   }
   assert.equal(calls,0);

@@ -1,8 +1,8 @@
 import { createAlpacaClient } from './alpaca.mjs';
 import { ReviewError } from './errors.mjs';
-import { createTradeIntentStore, tradeOrderAmounts, normalizeTradePayload, validateProtectivePlan } from './trade-intents.mjs';
+import { createTradeIntentStore, tradeOrderAmounts, normalizeTradePayload, validateProtectivePlan, isRestingOrder, RESTING_POOL_LIMIT } from './trade-intents.mjs';
 import { createLiveExecutionEngine } from './live-execution.mjs';
-import { LIVE_POLICY, CASH_ONLY_ACTIVATION_VERSION, cashOnlyConfiguration, eligibleLiveAccount, easternParts, livePacingAllowance, liveApprovalSpacingMinutes, validateLiveQuote, validateLiveOrderQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
+import { LIVE_POLICY, CASH_ONLY_ACTIVATION_VERSION, cashOnlyConfiguration, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveQuote, validateLiveOrderQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
 import { activationFailure } from './activation-diagnostics.mjs';
 import { createContextProofStore } from './context-proof.mjs';
 import {createProtectionStore} from './protection-store.mjs';
@@ -175,15 +175,21 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   const start=new Date(Date.parse(day+'T00:00:00.000Z')).toISOString(),end=new Date(Date.parse(day+'T00:00:00.000Z')+2*86400000).toISOString();
   // D1 executes a batch in order: the immutable daily reference is inserted
   // before it and both bounded fill histories are read in the same transaction.
-  const [,referenceRows,rows,claudeRows,protective]=await env.DB.batch([
+  const [,referenceRows,rows,claudeRows,protective,restingFills,restingOpen]=await env.DB.batch([
    env.DB.prepare("INSERT INTO live_daily_reference(account_id,mode,trading_date,reference_equity,captured_at) VALUES(?,'live',?,?,?) ON CONFLICT(account_id,mode,trading_date) DO NOTHING").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,day,equity,snapshot.capturedAt),
    env.DB.prepare("SELECT reference_equity FROM live_daily_reference WHERE account_id=? AND mode='live' AND trading_date=?").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,day),
    // The daily turnover allowance paces CLAUDE's churn. Orders the owner wrote
    // themselves are approved one by one by a human and are outside it: they
    // neither consume the allowance nor are capped by it.
-   env.DB.prepare("SELECT payload,approved_at,filled_qty,filled_average_price,filled_notional_cents,(SELECT MAX(CAST(a.notional_cents AS INTEGER)) FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id) AS audited_cents FROM trade_intents WHERE account_id=? AND mode='live' AND client_order_id IS NOT NULL AND EXISTS(SELECT 1 FROM claude_trade_receipts c WHERE c.intent_id=trade_intents.id) AND (state!='REJECTED' OR filled_qty>0 OR EXISTS(SELECT 1 FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id AND CAST(a.notional_cents AS INTEGER)>0)) AND id!=? AND approved_at>=? AND approved_at<? ORDER BY approved_at DESC LIMIT 500").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,intent.id,start,end),
+   env.DB.prepare("SELECT payload,approved_at,resting,filled_qty,filled_average_price,filled_notional_cents,(SELECT MAX(CAST(a.notional_cents AS INTEGER)) FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id) AS audited_cents FROM trade_intents WHERE account_id=? AND mode='live' AND client_order_id IS NOT NULL AND EXISTS(SELECT 1 FROM claude_trade_receipts c WHERE c.intent_id=trade_intents.id) AND (state!='REJECTED' OR filled_qty>0 OR EXISTS(SELECT 1 FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id AND CAST(a.notional_cents AS INTEGER)>0)) AND id!=? AND approved_at>=? AND approved_at<? ORDER BY approved_at DESC LIMIT 500").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,intent.id,start,end),
    env.DB.prepare("SELECT 1 AS present FROM claude_trade_receipts WHERE intent_id=?").bind(intent.id),
-   env.DB.prepare('SELECT filled_notional_cents,last_fill_at FROM trade_protective_orders WHERE account_id=? AND filled_qty>0 AND last_fill_at>=? AND last_fill_at<? LIMIT 500').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,start,end)
+   env.DB.prepare('SELECT filled_notional_cents,last_fill_at FROM trade_protective_orders WHERE account_id=? AND filled_qty>0 AND last_fill_at>=? AND last_fill_at<? LIMIT 500').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,start,end),
+   // A resting order is charged on the Eastern day it filled, which is not its
+   // approval day, so this is keyed on the first observed fill rather than on
+   // approval. Both reads cover every resting order regardless of who wrote it:
+   // the budget bounds resting capital, not only Claude's share of it.
+   env.DB.prepare("SELECT payload,filled_at,filled_qty,filled_average_price,filled_notional_cents,(SELECT MAX(CAST(a.notional_cents AS INTEGER)) FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id) AS audited_cents FROM trade_intents WHERE account_id=? AND mode='live' AND resting=1 AND filled_at IS NOT NULL AND filled_at>=? AND filled_at<? AND id!=? ORDER BY filled_at DESC LIMIT 100").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,start,end,intent.id),
+   env.DB.prepare("SELECT payload FROM trade_intents WHERE account_id=? AND mode='live' AND resting=1 AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED') AND id!=? LIMIT ?").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,intent.id,RESTING_POOL_LIMIT+2)
   ]);
   const reference=referenceRows.results[0];
   if(rows.results.length>=500)fail('PACING_HISTORY_INCOMPLETE');
@@ -194,7 +200,9 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    if(approved>at)fail('PACING_HISTORY_INVALID');
    if(row.filled_qty>0&&row.filled_average_price===null&&row.audited_cents===null)fail('PACING_HISTORY_UNVERIFIED');
    const reviewed=cents(JSON.parse(row.payload).order),observed=row.filled_notional_cents===null?0n:BigInt(row.filled_notional_cents),audited=BigInt(row.audited_cents??0),actual=observed>audited?observed:audited;
-   used+=actual>reviewed?actual:reviewed;
+   // A resting order never competed for same-session capacity, so it is not
+   // charged here. It still counts as an approval for spacing purposes.
+   if(row.resting!==1)used+=actual>reviewed?actual:reviewed;
    if(lastApprovalAt===null||approved>Date.parse(lastApprovalAt))lastApprovalAt=row.approved_at;
   }
   if(protective.results.length>=500)fail('PACING_HISTORY_INCOMPLETE');
@@ -208,7 +216,29 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   for(const row of protective.results){if(!instant(row.last_fill_at)||Date.parse(row.last_fill_at)>at)fail('PACING_HISTORY_INVALID');if(easternParts(Date.parse(row.last_fill_at)).date===day)protectiveNotional+=BigInt(row.filled_notional_cents);}
   if(protectiveNotional>BigInt(Number.MAX_SAFE_INTEGER))fail('PACING_HISTORY_INVALID');
   if(used>BigInt(Number.MAX_SAFE_INTEGER))fail('PACING_HISTORY_INVALID');
-  return {referenceEquity:decimal(reference?.reference_equity),spent:Number(used)/100,protectiveSpent:Number(protectiveNotional)/100,lastApprovalAt,pacedByTurnover:claudeRows.results.length>0};
+  if(restingFills.results.length>=100||restingOpen.results.length>RESTING_POOL_LIMIT+1)fail('PACING_HISTORY_INCOMPLETE');
+  let restingUsed=0n;
+  for(const row of restingFills.results){
+   if(!instant(row.filled_at)||Date.parse(row.filled_at)>at)fail('PACING_HISTORY_INVALID');
+   if(easternParts(Date.parse(row.filled_at)).date!==day)continue;
+   if(row.filled_qty>0&&row.filled_average_price===null&&row.audited_cents===null)fail('PACING_HISTORY_UNVERIFIED');
+   const reviewed=cents(JSON.parse(row.payload).order),observed=row.filled_notional_cents===null?0n:BigInt(row.filled_notional_cents),audited=BigInt(row.audited_cents??0),actual=observed>audited?observed:audited;
+   restingUsed+=actual>reviewed?actual:reviewed;
+  }
+  let restingCommitted=0n;
+  for(const row of restingOpen.results)restingCommitted+=cents(JSON.parse(row.payload).order);
+  if(restingUsed>BigInt(Number.MAX_SAFE_INTEGER)||restingCommitted>BigInt(Number.MAX_SAFE_INTEGER))fail('PACING_HISTORY_INVALID');
+  return {referenceEquity:decimal(reference?.reference_equity),spent:Number(used)/100,protectiveSpent:Number(protectiveNotional)/100,
+   restingSpent:Number(restingUsed)/100,restingCommitted:Number(restingCommitted)/100,lastApprovalAt,pacedByTurnover:claudeRows.results.length>0};
+ }
+ // The journal's own record of which open broker orders it placed and still
+ // owns. The risk check needs this to tell a reviewed resting order apart from
+ // a foreign one, and it must never be derived from what the broker reports.
+ async function restingOrderIds(){
+  const rows=await env.DB.prepare("SELECT client_order_id FROM trade_intents WHERE account_id=? AND mode='live' AND resting=1 AND client_order_id IS NOT NULL AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED') ORDER BY created_at,id LIMIT ?")
+   .bind(env.ALPACA_EXPECTED_ACCOUNT_ID,RESTING_POOL_LIMIT+2).all();
+  if(rows.results.length>RESTING_POOL_LIMIT+1)fail('RESTING_POOL_INCONSISTENT',503);
+  return rows.results.map(row=>row.client_order_id);
  }
  function engine(journal,privileged=false){
   const transport=client(privileged),selected=policy();
@@ -231,7 +261,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     return {...after,asset,quote:quotes[symbol],clock,configuration,mode:'live',capturedAt:new Date(started).toISOString(),coherent:true,writerVerified:true};
    }};
   return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,now,
-   async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);if(input.intent.payload.order.side==='buy')input.snapshot.protectionReady=(await protectionState(input.snapshot.orders)).protectionReady;requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
+   async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);input.snapshot.restingClientOrderIds=await restingOrderIds();if(input.intent.payload.order.side==='buy')input.snapshot.protectionReady=(await protectionState(input.snapshot.orders)).protectionReady;requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
  }
  async function recoveryJournal(intent){
   if(intent.accountId!==env.ALPACA_EXPECTED_ACCOUNT_ID||intent.mode!=='live')fail('WRONG_ACCOUNT');
@@ -242,6 +272,20 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   try{
    const journal=store(),active=await journal.listActiveIntents(),intents=[],audits=[];
    for(const intent of active)intents.push(await engine(await recoveryJournal(intent)).reconcile(intent.id));
+   // Alpaca holds a GTC order for months, so the owner's approved expiry is
+   // only real if this withdraws the order. The cancel is retried on every
+   // cycle while the order is still open past its expiry, because a single
+   // failed attempt must not silently leave the order live; withdrawing an
+   // order is idempotent, unlike placing one. The audit row is written once.
+   for(let index=0;index<intents.length;index++){
+    const intent=intents[index];
+    if(!intent?.resting||!['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(intent.state)||!intent.brokerOrderId)continue;
+    if(typeof intent.restUntil!=='string'||!(Date.parse(intent.restUntil)<=time()))continue;
+    await env.DB.prepare('INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING')
+     .bind(`rest-expire:${intent.id}`,env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER,intent.id,'expire_resting','The approved resting expiry passed, so the order is withdrawn at the broker.',intent.payloadHash,new Date(time()).toISOString()).run();
+    try{await client(true).cancelOrder(intent.brokerOrderId);}catch{/* A refused withdrawal is retried on the next cycle; the journal stays truthful either way. */}
+    intents[index]=await engine(await recoveryJournal(intent)).reconcile(intent.id);
+   }
    const recent=await journal.listAuditIntents({now:time(),limit:1});
    for(const intent of recent){if(intents.some(value=>value.id===intent.id))continue;const result=await engine(await recoveryJournal(intent)).audit(intent.id);audits.push({intentId:intent.id,...result.audit});}
    await recordReconciliation(true);return {intents,audits};
@@ -347,7 +391,9 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   }
  }
  async function decide(id,input){
-  if(typeof id!=='string'||id.length>128||!input||Object.getPrototypeOf(input)!==Object.prototype||Reflect.ownKeys(input).length!==2||!Object.hasOwn(input,'decision')||!Object.hasOwn(input,'payloadHash')||!['approve','decline'].includes(input.decision)||typeof input.payloadHash!=='string'||!/^[a-f0-9]{64}$/.test(input.payloadHash))fail('INVALID_DECISION',400);
+  const decisionKeys=Object.hasOwn(input??{},'restUntil')?3:2;
+  if(typeof id!=='string'||id.length>128||!input||Object.getPrototypeOf(input)!==Object.prototype||Reflect.ownKeys(input).length!==decisionKeys||!Object.hasOwn(input,'decision')||!Object.hasOwn(input,'payloadHash')||!['approve','decline'].includes(input.decision)||typeof input.payloadHash!=='string'||!/^[a-f0-9]{64}$/.test(input.payloadHash))fail('INVALID_DECISION',400);
+  if(decisionKeys===3&&(input.decision!=='approve'||typeof input.restUntil!=='string'||input.restUntil.length>40))fail('INVALID_DECISION',400);
   const journal=store(),repeat=intent=>intent?.payloadHash===input.payloadHash&&intent.approval?.payloadHash===input.payloadHash&&intent.approval?.reviewerId===OWNER&&intent.approval?.decision===input.decision;
   let intent=await journal.getIntent(id,{now:time()});
   if(!intent)fail('NOT_FOUND',404);
@@ -375,19 +421,30 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
  async function draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes},at,selected){
   const current=await pacing({id:''},{account,capturedAt:new Date(at).toISOString()},at),equity=Number(decimal(account.equity));
   const {referenceEquity:reference,inWindow,released,remaining,sliceMaximum}=livePacingAllowance({equity,referenceEquity:current.referenceEquity,spent:current.spent,clock,now:at,policy:selected}),buffer=Math.max(5,equity*.005);
+  const rest=liveRestingAllowance({referenceEquity:reference,spent:current.restingSpent,committed:current.restingCommitted,policy:selected});
+  const restingOpen=active.filter(intent=>intent.resting),restingIds=new Set(restingOpen.map(intent=>intent.clientOrderId));
+  const restingPoolFull=restingOpen.length>=selected.restingPoolLimit;
   const cash=Math.max(0,Math.floor(Math.min(Number(decimal(account.cash)),Number(decimal(account.non_marginable_buying_power)))*100)/100-buffer);
   const money=value=>(Math.floor(Math.max(0,value)*100+1e-7)/100).toFixed(2);
   const spacing=liveApprovalSpacingMinutes(selected);
   const next=spacing>0&&current.lastApprovalAt?new Date(Date.parse(current.lastApprovalAt)+spacing*60000).toISOString():null;
   const blockers=[];if(!trading.enabled)blockers.push(trading.paused?'OWNER_PAUSED':!trading.monitoringReady?'RECONCILIATION_STALE':'LIVE_TRADING_DISABLED');
-  if(!inWindow)blockers.push('PACING_WINDOW');if(next&&Date.parse(next)>at)blockers.push('PACING_WAIT');if(active.length)blockers.push('ACTIVE_ORDER');
+  if(!inWindow)blockers.push('PACING_WINDOW');if(next&&Date.parse(next)>at)blockers.push('PACING_WAIT');
+  // An open resting order reserves its own cash or shares at the broker and
+  // does not occupy the single same-session slot, so it is not an ACTIVE_ORDER.
+  // It still blocks its own symbol, which the per-symbol reasons below cover.
+  if(active.some(intent=>!intent.resting))blockers.push('ACTIVE_ORDER');
   if(!trading.protectionReady)blockers.push('PROTECTION_UNRESOLVED');
   if(configuration.suspend_trade===true)blockers.push('TRADING_SUSPENDED');if(!eligibleLiveAccount(account)||!cashOnlyConfiguration(configuration))blockers.push('ACCOUNT_BLOCKED');
-  if(orders.some(o=>o.side!=='sell'||!['stop','stop_limit','trailing_stop'].includes(o.type)||!['new','accepted','partially_filled','pending_new'].includes(o.status)))blockers.push('EXTERNAL_ORDER');
+  if(orders.some(o=>!(['new','accepted','partially_filled','pending_new'].includes(o.status)&&((o.type==='limit'&&restingIds.has(o.client_order_id))||(o.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(o.type))))))blockers.push('EXTERNAL_ORDER');
   let gross=0,unknown=0;const sectors=new Map();for(const p of positions){const value=Number(decimal(p.market_value));gross+=value;const sector=selected.allowedAssets[p.symbol]?.sector;if(sector)sectors.set(sector,(sectors.get(sector)||0)+value);else unknown+=value;}
   return {indicative:true,pendingDraftsReserveFunds:false,checkedAt:new Date(at).toISOString(),cashBuffer:money(buffer),cashAvailableAfterBuffer:money(cash),
    turnover:{referenceEquity:money(reference),spent:money(current.spent),protectiveExcluded:money(current.protectiveSpent),released:money(released),remaining:money(remaining),sliceMaximum:money(sliceMaximum),nextSubmissionAt:next},
-   blockers,activeOrder:active.length>0,assetPolicy:Object.entries(selected.allowedAssets).map(([symbol,meta])=>({symbol,sector:meta.sector,kind:meta.kind})),
+   resting:{maxDays:selected.restingMaxDays,poolLimit:selected.restingPoolLimit,open:restingOpen.length,poolFull:restingPoolFull,
+    allowance:{referenceEquity:money(reference),filledToday:money(current.restingSpent),committed:money(current.restingCommitted),released:money(rest.released),remaining:money(rest.remaining)}},
+   // Means the same thing as the ACTIVE_ORDER blocker: one same-session order
+   // is in flight. An open resting order is reported under resting.open.
+   blockers,activeOrder:active.some(intent=>!intent.resting),assetPolicy:Object.entries(selected.allowedAssets).map(([symbol,meta])=>({symbol,sector:meta.sector,kind:meta.kind})),
    symbols:symbols.map(symbol=>{const meta=selected.allowedAssets[symbol],position=positions.find(p=>p.symbol===symbol),reasons=[...blockers],sellBlockers=[];
     // The spread guard applies to sells as much as buys, so a wide quote must
     // zero the sellable quantity too. Reporting shares as sellable here made
@@ -403,8 +460,14 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     }
     if(orders.some(o=>o.symbol===symbol))reasons.push('PROTECTED_POSITION');if(configuration.closing_transactions_only===true)reasons.push('CLOSING_ONLY');
     if(selected.transition){const initial=selected.transition.inventory.find(row=>row.symbol===symbol);if(initial)reasons.push('TRANSITION_ORIGINAL_BUY');if(!transitionInventoryAllows(selected,symbol,position?.qty))sellBlockers.push('TRANSITION_INVENTORY');}
-    const headroom=Math.max(0,Math.min(cash,equity*selected.grossPercent/100-gross,equity*selected.namePercent/100-Number(position?.market_value??0),equity*selected.sectorPercent/100-(sectors.get(meta.sector)||0)-unknown,remaining,sliceMaximum));
-    return {symbol,sector:meta.sector,kind:meta.kind,buyMaximumNotional:money(reasons.length?0:headroom),sellAvailableQty:sellBlockers.length||sellQuoteBlocked?'0':decimal(position?.qty_available??'0'),blockers:reasons,...(selected.transition?{sellBlockers}:{})};})};
+    const exposure=Math.min(cash,equity*selected.grossPercent/100-gross,equity*selected.namePercent/100-Number(position?.market_value??0),equity*selected.sectorPercent/100-(sectors.get(meta.sector)||0)-unknown);
+    const headroom=Math.max(0,Math.min(exposure,remaining,sliceMaximum));
+    // A resting buy draws on its own allowance instead of the same-session one,
+    // so its headroom shares every exposure limit but not the intraday pacing.
+    const restingHeadroom=Math.max(0,Math.min(exposure,rest.remaining));
+    return {symbol,sector:meta.sector,kind:meta.kind,buyMaximumNotional:money(reasons.length?0:headroom),sellAvailableQty:sellBlockers.length||sellQuoteBlocked?'0':decimal(position?.qty_available??'0'),blockers:reasons,
+     restingBuyMaximumNotional:money(reasons.length||restingPoolFull?0:restingHeadroom),restingSellAvailableQty:sellBlockers.length||sellQuoteBlocked||restingPoolFull?'0':decimal(position?.qty_available??'0'),
+     ...(selected.transition?{sellBlockers}:{})};})};
  }
  async function context(symbols=[]){
   if(!Array.isArray(symbols)||symbols.length>5||new Set(symbols).size!==symbols.length||symbols.some(symbol=>typeof symbol!=='string'||!Object.hasOwn(LIVE_POLICY.allowedAssets,symbol)))fail('INVALID_CONTEXT_SYMBOLS',400);

@@ -1,5 +1,5 @@
 import { ReviewError } from './errors.mjs';
-import { tradeOrderAmounts, meetsMinimumBuy, validateProtectivePlan } from './trade-intents.mjs';
+import { tradeOrderAmounts, meetsMinimumBuy, validateProtectivePlan, isRestingOrder, RESTING_MAX_DAYS, RESTING_POOL_LIMIT } from './trade-intents.mjs';
 import { QUOTE_MAX_AGE_MS, SYSTEM_MAX_AGE_MS, FUTURE_SKEW_MS, ABSOLUTE_MAX_AGE_MS } from './freshness.mjs';
 
 // Server-owned classifications, never supplied by a proposal. Unknown holdings
@@ -25,15 +25,33 @@ const etfGroups=new Set(['diversified_equity','government_bonds','gold']);
 const assets=Object.fromEntries(Object.entries(groups).flatMap(([sector,symbols])=>symbols.split(' ').map(symbol=>[symbol,Object.freeze({sector,kind:etfGroups.has(sector)?'unleveraged_etf':'equity',leveraged:false})])));
 export const CASH_ONLY_ACTIVATION_VERSION='phone-live-v1-20261116';
 // Turnover is a flat daily cap, not an intraday drip: initialTurnoverPercent
-// equals dailyTurnoverPercent, so the full 20% allowance is available as soon
-// as the pacing window opens. slicePercent is 100 to retire the per-order cap;
-// a single order is still bound by cash, the 5% per-name and 25% sector limits
-// on buys, and available shares on sells.
+// equals dailyTurnoverPercent, so the whole allowance is available as soon as
+// the pacing window opens. slicePercent is 100 to retire the per-order cap;
+// a single order is still bound by cash, the per-name and sector limits on
+// buys, and available shares on sells.
 // namePercent is 35 so a whole single share of a higher-priced name is buyable
 // on a small account; sectorPercent must stay above it or the sector cap would
 // bind first and silently reproduce the per-name block it replaces.
-export const LIVE_POLICY=Object.freeze({version:'phone-live-v4-20261119',grossPercent:80,namePercent:35,sectorPercent:50,
- dailyTurnoverPercent:20,initialTurnoverPercent:20,slicePercent:100,openDelayMinutes:15,closeBufferMinutes:30,minIntervalMinutes:0,
+//
+// dailyTurnoverPercent is 50 for short-horizon compounding: the allowance is
+// pacing, not a risk limit, and at 20% it had blocked exactly one card in the
+// seven sessions to 2026-11-25 while nine were refused for PRICE_MOVED. It is
+// raised to remove the ceiling rather than because the ceiling was the problem.
+// grossPercent is 90 rather than higher on purpose. Every point of gross is
+// cash that a resting buy cannot reserve, and a resting order holds its cash at
+// the broker for days, so being fully invested and waiting below the market are
+// directly in tension. 90 deploys more while leaving a tenth for resting bids.
+// Per-name and sector limits are deliberately unchanged: they are the risk
+// limits, not the pacing, and loosening them concentrates rather than
+// accelerates.
+// restingTurnoverPercent is a second, independent daily budget for orders the
+// broker holds across sessions. It is deliberately larger than the same-session
+// allowance and deliberately separate from it: a resting order competes for
+// neither the intraday pacing nor the capacity Claude needs to react today, and
+// is charged to the Eastern day it actually fills on.
+export const LIVE_POLICY=Object.freeze({version:'phone-live-v5-20261125',grossPercent:90,namePercent:35,sectorPercent:50,
+ restingTurnoverPercent:30,restingMaxDays:RESTING_MAX_DAYS,restingPoolLimit:RESTING_POOL_LIMIT,
+ dailyTurnoverPercent:50,initialTurnoverPercent:50,slicePercent:100,openDelayMinutes:15,closeBufferMinutes:30,minIntervalMinutes:0,
  quoteMaxAgeMilliseconds:QUOTE_MAX_AGE_MS,systemMaxAgeMilliseconds:SYSTEM_MAX_AGE_MS,maxQuoteSpreadPercent:1,
  // A tiny leftover position can be permanently unsellable: on IEX an odd lot of
  // a high-priced name quotes several percent wide, so the 1% guard strands it.
@@ -80,7 +98,14 @@ export function validateLiveOrderQuote(payload,quote,now){
  const order=payload?.order,{price,qty}=tradeOrderAmounts(order);
  const {bid,ask}=quoteNumbers(quote,now);
  spreadCheck({bid,ask},spreadLimitFor(order.side==='sell'?qty:0,bid));
- check(order.side==='buy'?ask<=price:bid>=price,'PRICE_MOVED','The current quote is outside the reviewed price limit.');
+ // A same-session order must be marketable right now. A resting order is the
+ // opposite instrument: it exists to wait for a price the market is not at, so
+ // its limit must sit strictly away from the current quote. A resting buy
+ // priced at or through the ask would fill instantly at a price the owner never
+ // meant to pay today, which is what a same-session card is for.
+ if(isRestingOrder(payload)){
+  check(order.side==='buy'?price<bid:price>ask,'RESTING_MARKETABLE','A resting limit must sit away from the current quote; use a same-session order to trade at the current price.');
+ }else check(order.side==='buy'?ask<=price:bid>=price,'PRICE_MOVED','The current quote is outside the reviewed price limit.');
  if(order.side==='buy'){
   try{validateProtectivePlan(payload);}catch{fail('PROTECTION_REQUIRED','A new buy requires whole shares and an exact reviewed GTC stop.');}
   check(Number(payload.protection.stopPrice)<bid,'PROTECTION_PRICE','The reviewed protective stop must be below the current bid.');
@@ -116,6 +141,18 @@ export function livePacingAllowance({equity,referenceEquity,spent,clock,now,poli
  const released=inWindow?reference*(policy.initialTurnoverPercent+(policy.dailyTurnoverPercent-policy.initialTurnoverPercent)*fraction)/100:0;
  return {referenceEquity:reference,inWindow,released,remaining:Math.max(0,released-used),sliceMaximum:reference*policy.slicePercent/100};
 }
+// The resting allowance is a separate daily budget. Open resting orders are
+// charged against it alongside today's resting fills, because the fill day is
+// unknowable at approval: without charging the open ones, the same 30% could be
+// committed on Monday and spent again on Tuesday when Monday's order lands.
+// A partly filled order is therefore counted on both sides, which overstates
+// rather than understates what is committed.
+export function liveRestingAllowance({referenceEquity,spent,committed,policy=LIVE_POLICY}){
+ const reference=n(referenceEquity,'Daily reference equity',{positive:true});
+ const used=n(spent,'Used resting allowance')+n(committed,'Committed resting notional');
+ const released=reference*policy.restingTurnoverPercent/100;
+ return {referenceEquity:reference,released,used,remaining:Math.max(0,released-used)};
+}
 export function transitionInventoryAllows(policy,symbol,heldQty){
  if(!policy.transition)return true;
  const initial=policy.transition.inventory.find(row=>row.symbol===symbol);
@@ -143,6 +180,15 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  // This policy permits no shorts, so only a sell can close a position. The
  // available-share checks below still require that sell to be fully covered.
  check(s.configuration.closing_transactions_only!==true||o.side==='sell','CLOSING_ONLY','The account is restricted to closing existing positions.');
+ // A resting order is submitted during a session like any other, but it is only
+ // admissible while the expiry the owner approved is still ahead of it.
+ const resting=isRestingOrder(intent.payload);
+ if(resting){
+  check(intent.resting===true&&typeof intent.restUntil==='string'&&intent.restUntil===intent.approval?.restUntil,'RESTING_EXPIRY_UNVERIFIED','The approved resting expiry could not be verified.');
+  const until=Date.parse(intent.restUntil);
+  check(Number.isFinite(until)&&until>now,'RESTING_EXPIRED','The approved resting expiry has passed.');
+  check(until-Date.parse(intent.approval.approvedAt)<=policy.restingMaxDays*86400000,'RESTING_EXPIRY_UNVERIFIED',`A resting expiry cannot exceed ${policy.restingMaxDays} days after approval.`);
+ }else check(intent.resting!==true&&intent.restUntil==null,'RESTING_EXPIRY_UNVERIFIED','A same-session order cannot carry a resting expiry.');
  const meta=policy.allowedAssets[o.symbol];check(meta,'ASSET_UNVERIFIED','Asset classification is not in the verified trading policy.');
  check(s.asset?.symbol===o.symbol&&s.asset.status==='active'&&s.asset.tradable===true&&(s.asset.class??s.asset.asset_class)==='us_equity'&&['NYSE','NASDAQ','ARCA','AMEX','BATS'].includes(s.asset.exchange),'ASSET_UNAVAILABLE','Asset is not an eligible listed US equity.');
  check(!Object.hasOwn(s.configuration,'fractional_trading')||typeof s.configuration.fractional_trading==='boolean','INVALID_DATA','Account fractional trading permission is invalid.');
@@ -151,11 +197,19 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  if(!Number.isInteger(qty))check(s.asset.fractionable===true&&s.configuration.fractional_trading!==false,'FRACTIONAL_UNAVAILABLE','Fractional orders are unavailable for this asset or account.');
  validateLiveOrderQuote(intent.payload,s.quote,now);
  check(Array.isArray(s.positions)&&Array.isArray(s.orders),'INVALID_DATA','Holdings and open orders are unavailable.');
- // The journal permits one discretionary active order. Existing native sell
- // stops remain broker-managed. Any other open order requires reconciliation.
+ // The journal permits one discretionary active same-session order plus the
+ // bounded set of reviewed resting orders it has already dispatched. Existing
+ // native sell stops remain broker-managed. Every other open order, including a
+ // limit order this journal cannot name, requires reconciliation. The reviewed
+ // list is the journal's own, never anything read back from the broker.
+ const reviewedResting=new Set(Array.isArray(s.restingClientOrderIds)?s.restingClientOrderIds.filter(value=>typeof value==='string'):[]);
+ check(reviewedResting.size<=(policy.restingPoolLimit??RESTING_POOL_LIMIT),'INVALID_DATA','Reviewed resting orders exceed the bounded pool.');
  for(const order of s.orders){
-  check(order.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(order.type)&&['new','accepted','partially_filled','pending_new'].includes(order.status),'EXTERNAL_ORDER','An existing order must be resolved before another trade.');
-  check(order.symbol!==o.symbol,'PROTECTED_POSITION','A protective order already reserves this position; manage it in Alpaca before selling or adding.');
+  const resting=order.type==='limit'&&typeof order.client_order_id==='string'&&reviewedResting.has(order.client_order_id);
+  check((resting||(order.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(order.type)))&&['new','accepted','partially_filled','pending_new'].includes(order.status),'EXTERNAL_ORDER','An existing order must be resolved before another trade.');
+  // An open order of either kind already reserves this symbol's cash or shares
+  // at the broker, so a second order on the same name is never admitted.
+  check(order.symbol!==o.symbol,'PROTECTED_POSITION','An existing order already reserves this position; manage it in Alpaca before selling or adding.');
  }
  let gross=0,unknown=0;const sectors=new Map(),positions=new Map();
  for(const p of s.positions){
@@ -188,8 +242,14 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  // approval conservatively preserves ten minutes between actual submissions.
  if(pacing.lastApprovalAt!==null){const last=typeof pacing.lastApprovalAt==='string'&&/^\d{4}-\d{2}-\d{2}T/.test(pacing.lastApprovalAt)?Date.parse(pacing.lastApprovalAt):NaN;check(Number.isFinite(last)&&last<=now&&now-last>=liveApprovalSpacingMinutes(policy)*60000,'PACING_WAIT',`Trading pacing requires ${liveApprovalSpacingMinutes(policy)} minutes between approvals.`);}
  // Only Claude-drafted orders are paced by the daily turnover allowance; an
- // order the owner wrote and approved themselves is not capped by it.
- if(pacing.pacedByTurnover!==false)check(notional<=allowance.remaining,'TURNOVER_LIMIT','The order exceeds the turnover allowance released so far today.');
+ // order the owner wrote and approved themselves is not capped by it. A resting
+ // order is paced by its own allowance instead of this one, never by both.
+ if(resting){
+  if(pacing.pacedByTurnover!==false){
+   const rest=liveRestingAllowance({referenceEquity:allowance.referenceEquity,spent:pacing.restingSpent,committed:pacing.restingCommitted,policy});
+   check(notional<=rest.remaining,'RESTING_TURNOVER_LIMIT',`The order exceeds the ${policy.restingTurnoverPercent}% daily resting allowance, counting today's resting fills and every open resting order.`);
+  }
+ }else if(pacing.pacedByTurnover!==false)check(notional<=allowance.remaining,'TURNOVER_LIMIT','The order exceeds the turnover allowance released so far today.');
  check(notional<=allowance.sliceMaximum,'SLICE_LIMIT',`The order exceeds the ${policy.slicePercent}% per-order pacing limit.`);
  return {reservedCash:o.side==='buy'?notional:0,remainingQty:qty,
   validUntil:Math.min(Math.min(Date.parse(s.capturedAt),Date.parse(s.clock.timestamp))+(policy.systemMaxAgeMilliseconds??SYSTEM_MAX_AGE_MS),Date.parse(s.quote.t)+(policy.quoteMaxAgeMilliseconds??QUOTE_MAX_AGE_MS),Date.parse(s.clock.next_close)-policy.closeBufferMinutes*60000,policy.transition?Date.parse(policy.transition.expiresAt):Infinity)};

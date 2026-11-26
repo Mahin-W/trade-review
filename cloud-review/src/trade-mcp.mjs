@@ -15,7 +15,11 @@ const number = z.number().finite().min(0).max(1e12);
 const payloadSchema = z.strictObject({
   order: z.strictObject({ symbol, side: z.enum(['buy', 'sell']),
     qty: z.string().regex(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,9})?$/),
-    limitPrice: z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/), timeInForce: z.literal('day') }),
+    limitPrice: z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/), timeInForce: z.enum(['day','gtc']) }),
+  // Required for a gtc order and forbidden otherwise. This is the expiry being
+  // proposed; the owner may edit it before approving, and their value is what
+  // binds the order.
+  restUntil: z.string().max(40).optional(),
   protection:z.strictObject({type:z.literal('stop'),stopPrice:z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/),timeInForce:z.literal('gtc'),extendedHours:z.literal(false)}).optional(),
   rationale: z.string().min(1).max(TRADE_INTENT_LIMITS.rationaleCharacters),
   risk: z.string().min(1).max(TRADE_INTENT_LIMITS.riskCharacters),
@@ -38,8 +42,10 @@ const contextSchema = z.object({
     'minIntervalMinutes', 'openDelayMinutes', 'closeBufferMinutes'].map(name => [name, z.number().finite().min(0).max(name==='dailyTurnoverPercent'?120:100)]))),
   drafting:z.object({indicative:z.literal(true),pendingDraftsReserveFunds:z.literal(false),checkedAt:time,cashBuffer:decimal,cashAvailableAfterBuffer:decimal,
     turnover:z.object({referenceEquity:decimal,spent:decimal,protectiveExcluded:decimal,released:decimal,remaining:decimal,sliceMaximum:decimal,nextSubmissionAt:time.nullable()}),
+    resting:z.object({maxDays:z.number().int().min(1).max(30),poolLimit:z.number().int().min(0).max(20),open:z.number().int().min(0).max(20),poolFull:z.boolean(),
+     allowance:z.object({referenceEquity:decimal,filledToday:decimal,committed:decimal,released:decimal,remaining:decimal})}),
     blockers:z.array(blocker).max(16),activeOrder:z.boolean(),assetPolicy:z.array(z.object(assetInfo)).max(256),
-    symbols:z.array(z.object({...assetInfo,buyMaximumNotional:decimal,sellAvailableQty:decimal,blockers:z.array(blocker).max(16),sellBlockers:z.array(blocker).max(16).optional()})).max(5)}).optional(),
+    symbols:z.array(z.object({...assetInfo,buyMaximumNotional:decimal,sellAvailableQty:decimal,restingBuyMaximumNotional:decimal,restingSellAvailableQty:decimal,blockers:z.array(blocker).max(16),sellBlockers:z.array(blocker).max(16).optional()})).max(5)}).optional(),
   protection:z.object({automaticNewPositionProtection:z.boolean(),unresolvedProtection:z.number().int().nonnegative().optional(),pendingProtectionShares:decimal.optional(),guaranteedFill:z.literal(false),positions:z.array(z.object({symbol,heldQty:decimal,protectedQty:decimal.nullable(),unprotectedQty:decimal.nullable(),coverage:z.enum(['none','partial','full','unknown']),orderTypes:z.array(z.enum(['stop','stop_limit','trailing_stop'])).max(3),guaranteedFill:z.literal(false)})).max(1000)}).optional(),
   allowedSymbols: z.array(symbol).max(256),
   clock: z.object({ isOpen: z.boolean(), timestamp: time, nextOpen: time, nextClose: time }),
@@ -101,7 +107,7 @@ export async function registerTradeTools(server, { env, now = Date.now, tradingF
       .bind(OWNER, env.ALPACA_EXPECTED_ACCOUNT_ID, requestKey).first();
   }
   server.registerTool('get_trade_context', {
-    description: 'Use the active research lease after saving public research. Read owner-authorized holdings, cash, fresh IEX quotes, indicative released turnover and per-symbol limits/blockers, protection coverage and the current risk policy. Returns a server contextReceipt valid for creating a proposal for its symbols within two minutes. Empty symbols reads the portfolio without order coverage. Source URLs and narrative claims are not verified. Cannot approve or execute.',
+    description: 'Use the active research lease after saving public research. Read owner-authorized holdings, cash, fresh IEX quotes, indicative released turnover, the separate resting-order allowance and per-symbol limits/blockers, protection coverage and the current risk policy. Returns a server contextReceipt valid for creating a proposal for its symbols within two minutes. Empty symbols reads the portfolio without order coverage. Source URLs and narrative claims are not verified. Cannot approve or execute.',
     inputSchema: z.strictObject({ ...runFields, symbols: z.array(symbol).max(5).refine(values => new Set(values).size === values.length) }),
     annotations: annotations(true)
   }, async input => {
@@ -118,7 +124,7 @@ export async function registerTradeTools(server, { env, now = Date.now, tradingF
     } catch (error) { return failed(contextSubject,error); }
   });
   server.registerTool('create_trade_proposal', {
-    description: 'Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.',
+    description: 'Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. timeInForce day is a same-session order and must be marketable against the current quote. timeInForce gtc is a resting order the broker holds across sessions until it fills or its expiry: supply restUntil, a UTC instant within drafting.resting.maxDays, and price a resting buy strictly below the bid or a resting sell strictly above the ask. The owner may edit restUntil before approving. Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.',
     inputSchema: z.strictObject({ ...runFields, requestKey: key, contextReceiptId:z.string().uuid().optional(), payload: payloadSchema }), annotations: annotations(false)
   }, async input => {
     try {

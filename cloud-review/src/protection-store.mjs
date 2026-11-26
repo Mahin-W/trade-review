@@ -54,7 +54,9 @@ function parent(row){
 function protectedBuy(item){
   const o=item?.payload?.order,p=item?.payload?.protection;
   if(item?.mode!=='live'||o?.side!=='buy'||!p)return false;
-  if(!/^[1-9]\d{0,8}$/.test(o.qty)||! /^[A-Z][A-Z0-9.-]{0,14}$/.test(o.symbol)||o.timeInForce!=='day'
+  // A resting buy is protected on the same terms; only its own life differs, so
+  // a GTC entry that fills days later still demands its exact reviewed stop.
+  if(!/^[1-9]\d{0,8}$/.test(o.qty)||! /^[A-Z][A-Z0-9.-]{0,14}$/.test(o.symbol)||!['day','gtc'].includes(o.timeInForce)
     ||Object.keys(p).length!==4||p.type!=='stop'||p.timeInForce!=='gtc'||p.extendedHours!==false)return false;
   try{
     const stop=decimal(p.stopPrice,4),limit=decimal(o.limitPrice,4);

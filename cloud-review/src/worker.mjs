@@ -204,7 +204,11 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
       const tradeDecision=url.pathname.match(/^\/api\/trade-intents\/([a-f0-9-]{36})\/decision$/);
       if(tradeDecision){
         method(request,'POST');
-        if(Object.keys(body).sort().join(',')!=='decision,payloadHash')throw new ReviewError(400,'Use the exact reviewed hash and an explicit decision.');
+        // restUntil is the owner's own edit of a resting card's hard expiry. It
+        // is accepted only alongside an approval; the journal rejects it on any
+        // card that is not resting, and binds it into the approval record.
+        const decisionFields=Object.keys(body).sort().join(',');
+        if(decisionFields!=='decision,payloadHash'&&decisionFields!=='decision,payloadHash,restUntil')throw new ReviewError(400,'Use the exact reviewed hash and an explicit decision.');
         const trading=await tradingFactory(env,{now,owner:user.id});
         return json(await withTradeAccess(await trading.decide(tradeDecision[1],body),env,user.id));
       }

@@ -53,7 +53,7 @@ test('start receipt shows remaining shared budget and resumable phases after fai
  const f=fixture(t),stage=await publicStage(f),input={runKey:stage.lease.runKey,scheduledHour:10,attemptKey:'recovery'};
  await f.guard({...stage.lease,symbols:[]},{operation:'context'});await f.guard({...stage.lease,symbols:['AAPL']},{operation:'context'});
  const replay=await f.runs.start(input);assert.equal(replay.runToken,stage.started.runToken);assert.equal(replay.expiresAt,stage.started.expiresAt);
- assert.deepEqual(replay.budget,{used:{market:0,context:2,proposal:0},remaining:{market:2,context:1,proposal:3}});
+ assert.deepEqual(replay.budget,{used:{market:0,context:2,proposal:0},remaining:{market:3,context:1,proposal:5}});
  assert.equal(replay.publicResearchSaved,true);assert.equal(replay.privateStarted,true);
  await f.runs.complete({...stage.lease,outcome:'failed',failureReason:'DATA_UNAVAILABLE'});
  const second=await f.runs.start({...input,attemptKey:'second'});assert.notEqual(second.runToken,stage.started.runToken);assert.deepEqual(second.budget,replay.budget);
@@ -106,9 +106,12 @@ test('proposal pre-commit failures stay charged while exact durable replay recov
  const saved=await tools.invoke('create_trade_proposal',input);assert.equal(saved.created,true);
  const replay=await tools.invoke('create_trade_proposal',input);assert.equal(replay.created,false);assert.deepEqual(replay.receipt,saved.receipt);assert.equal(createCalls,2);
  assert.equal((await f.db.prepare('SELECT used_proposal FROM research_runs').first()).used_proposal,2);
- const third=await tools.invoke('create_trade_proposal',{...input,requestKey:'third-call',payload:{...input.payload,rationale:'Another synthetic fixture.'}});assert.equal(third.created,true);
- assert.equal((await tools.invoke('create_trade_proposal',{...input,requestKey:'fourth-call',payload:{...input.payload,rationale:'Fourth synthetic fixture.'}})).status,429);
- assert.equal((await f.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n,2);assert.equal(createCalls,3);
+ for(const label of ['third','fourth','fifth']){
+  const extra=await tools.invoke('create_trade_proposal',{...input,requestKey:`${label}-call`,payload:{...input.payload,rationale:`${label} synthetic fixture.`}});
+  assert.equal(extra.created,true,label);
+ }
+ assert.equal((await tools.invoke('create_trade_proposal',{...input,requestKey:'sixth-call',payload:{...input.payload,rationale:'Sixth synthetic fixture.'}})).status,429);
+ assert.equal((await f.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n,4);assert.equal(createCalls,5);
 });
 test('delayed morning and hourly work have distinct slots and a lease cannot be stolen by another attempt',async t=>{
  const f=fixture(t),morning=scheduledResearchSlot(AT,9),hourly=scheduledResearchSlot(AT,10);
@@ -189,8 +192,7 @@ test('partial coverage cannot manufacture successful opens or complete no-change
 test('a failed attempt keeps its own receipt after a later attempt succeeds and shares the consumed budget',async t=>{
  const f=fixture(t),slot=scheduledResearchSlot(AT,10),one=await f.runs.start({runKey:slot.runKey,scheduledHour:10,attemptKey:'one'});
  const first={runKey:slot.runKey,runToken:one.runToken};
- await f.guard({...first,symbols:['SPY']},{operation:'market'});
- await f.guard({...first,symbols:['SPY']},{operation:'market'});
+ for(let call=0;call<3;call++)await f.guard({...first,symbols:['SPY']},{operation:'market'});
  const failed=await f.runs.complete({...first,outcome:'failed',failureReason:'DATA_UNAVAILABLE'});
  const two=await f.runs.start({runKey:slot.runKey,scheduledHour:10,attemptKey:'two'});
  await assert.rejects(f.guard({runKey:slot.runKey,runToken:two.runToken,symbols:['SPY']},{operation:'market'}),e=>e.status===429);

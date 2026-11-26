@@ -10,6 +10,10 @@ const hourly=read('integrations/claude-intraday-instructions.txt');
 const morning=read('integrations/claude-morning-instructions.txt');
 const all=[hourly,morning,...schedule.tasks.filter(t=>t.scheduledHour!==9).map(t=>read('integrations/'+t.promptFile))];
 const each=patterns=>{for(const text of all)for(const pattern of patterns)assert.match(text,pattern);};
+// The morning task proposes nothing, so card-drafting mechanics belong only to
+// the hourly template and the six files generated from it.
+const hourlyFiles=[hourly,...schedule.tasks.filter(t=>t.scheduledHour!==9).map(t=>read('integrations/'+t.promptFile))];
+const eachHourly=patterns=>{for(const text of hourlyFiles)for(const pattern of patterns)assert.match(text,pattern);};
 const section=(text,start,end)=>text.slice(text.indexOf(start),end?text.indexOf(end):undefined);
 
 function protectionContract(text){
@@ -20,10 +24,11 @@ function protectionContract(text){
 }
 
 test('canonical scheduled prompts stay compact without extra model cadence',()=>{
- // Raised from 8200/8000 when volatility-scaled stop sizing was added: the
-// alternative was deleting the optional market-context section the owner
-// asked for. This is a bloat budget, not a platform limit.
- for(const [file,max] of [['claude-intraday-instructions.txt',8600],['claude-morning-instructions.txt',8200]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+ // Raised from 8600/8200 when resting orders, bid-based exit pricing and the
+// wider churn objective were added. This is a bloat budget, not a platform
+// limit: integrations/claude-morning-live-backup-20261123.txt is a prompt that
+// actually ran at 14991 characters, so the ceiling here is editorial.
+ for(const [file,max] of [['claude-intraday-instructions.txt',10400],['claude-morning-instructions.txt',8600]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
 });
@@ -74,12 +79,12 @@ test('report first, every-holding pass next, selected candidate context last',()
  each([/create_research_draft even if quiet BEFORE private access/,/get_trade_context\(\{runKey,runToken,symbols:\[\]\}\), even without buys/,/After durable report/,/portfolioReview\.scope=private_portfolio_research\/portfolioReview\.canExecute=false/,/absent\/wrong=>DATA_UNAVAILABLE/,/dated snapshot\/status\/holdingsCount\/returnedCount\/usableCount\/unavailableSymbols\/quoteIssueSymbols/,/EVERY holding: hold\/trim\/sell from quantities\/available shares\/protection\/quotes\/returns\/SPY/,/Count unavailable; partial not full coverage\/empty not buy instruction/,/NO public web\/search\/market\/report\/external queries/]);
 });
 test('supported holdings exits and allocation transition remain practical and constrained',()=>{
- each([/Sustained SPY underperformance is relative weakness and a valid exit/,/absolute loss alone is not/,/sub-scale/,/Never invent entry thesis\/date\/age\/origin\/legacy shares/,/allocation objective/,/80%/,/target.*not minimum\/promise/,/Both sells and buys consume gross turnover/,/cash\/whole-share\/name-sector\/protection\/open orders/,/never raise/,/Transition profile only if returned.*active/,/No reused cash\/prospective sale proceeds/]);
+ each([/Sustained SPY underperformance is relative weakness and a valid exit/,/absolute loss alone is not/,/sub-scale/,/Never invent entry thesis\/date\/age\/origin\/legacy shares/,/allocation objective/,/90%/,/target.*not minimum\/promise/,/Both sells and buys consume gross turnover/,/cash\/whole-share\/name-sector\/protection\/open orders/,/never raise/,/Transition profile only if returned.*active/,/No reused cash\/prospective sale proceeds/]);
  const exits=section(hourly,'EXIT PLAN:','CANDIDATE CONTEXT:');
  assert.match(exits,/Exits before buys; no inertia\/headline requirement: broken thesis\/SPY weakness\/better allocation/);
  assert.match(exits,/explain holds\/blockers/);
  assert.match(morning,/snapshot cannot identify legacy lots\/original entry dates/);
- assert.match(morning,/current invested percentage and dollar gap toward 80% from verified equity\/held values/);
+ assert.match(morning,/current invested percentage and dollar gap toward 90% from verified equity\/held values/);
 });
 test('selected context recovery stays inside returned budget and cannot repeat portfolio or reset quotas',()=>{
  const context=section(hourly,'CANDIDATE CONTEXT:','CARDS:');
@@ -107,8 +112,8 @@ test('narrow private evidence is limited to supported held sells and never publi
  assert.match(context,/Never buy\/other run\/absent symbol\/public report\/coverage\/browser open/);
 });
 test('successful cards mean durable unique receipts rather than failed attempts or forced activity',()=>{
- each([/three distinct proposals if evidence\/capacity support|three distinct actionable proposals\/day if evidence\/capacity support/,/not minimum\/fill promise/,/durable unique same-day receipts|durable unique same-day card receipts/,/progress unknown|daily progress unknown/i,/Failed tool attempts are not successful cards/,/split.*recycled.*expired/]);
- assert.match(hourly,/Draft supported exact cards, not watchlist-only; <=3 total buys\/sells\/trims, zero valid after assessment/);
+ each([/five distinct proposals per slot if evidence\/capacity support|five distinct actionable proposals\/day if evidence\/capacity support/,/Trade every horizon the evidence supports/,/turnover is capacity, not a target/,/Never manufacture a thesis to fill the count/,/not minimum\/fill promise/,/durable unique same-day receipts|durable unique same-day card receipts/,/progress unknown|daily progress unknown/i,/Failed tool attempts are not successful cards/,/split.*recycled.*expired/]);
+ assert.match(hourly,/Draft supported exact cards, not watchlist-only; <=5 total buys\/sells\/trims, zero valid after assessment/);
  assert.match(hourly,/create_trade_proposal: lease\/stable distinct requestKey\/contextReceiptId\/exact payload before contextReceipt\.createBefore \(10min\)/);
  assert.match(hourly,/get_trade_proposal_receipt\/replay same key\/receipt\/payload, no key evasion/);
 });
@@ -136,7 +141,7 @@ test('terminal receipts require completed workflow and zero-card reasons remain 
  assert.match(morning,/ranked exits\/retains\/new ideas with reasons, investment gap\/binding constraints/);
 });
 test('bounded public work and compact private summaries preserve subscription efficiency',()=>{
- assert.match(hourly,/Max 5 searches\/6 attempted opens\/2 compact market calls\/5 sources\/300-word report\/3 candidates/);
+ assert.match(hourly,/Max 5 searches\/6 attempted opens\/3 compact market calls\/5 sources\/300-word report\/5 candidates/);
  assert.match(morning,/Max 6 searches\/8 attempted opens\/3 compact market calls\/5 sources\/400-word report\/3 research candidates/);
  each([/No extra model run\/cadence/]);
  assert.match(hourly,/PRIVATE: reviewed\/total\/hold\/exit\/unavailable/);
@@ -160,4 +165,41 @@ test('every prompt sizes the stop from volatility rather than yesterday low',()=
  // movement: all four real stop-outs triggered within 24 hours, one after 1.4
  // hours on a 1.2% stop.
  each([/STOP DISTANCE/,/volatility20d\.valuePercent\/15\.87/,/2 daily moves below entry/,/never closer than 2%/]);
+});
+
+// Three ILMN exits were refused PRICE_MOVED on 2026-11-25: the limits sat at
+// 198.95-202.29 against a 199.73 bid, so the mid was unreachable on a 6.3%
+// IEX spread. Execution compares the bid to the reviewed limit, so a sell
+// priced anywhere above the bid cannot fill however good the thesis is.
+test('exits are priced off the bid, because that is what execution compares',()=>{
+ eachHourly([/EXIT PRICING/,/at or below the FRESH BID, never the mid or ask/,/execution needs bid>=limit/,
+  /three ILMN exits were refused PRICE_MOVED at 198\.95-202\.29 against a 199\.73 bid/,
+  /Round down to valid precision/,/tiny full exit \(<=\$60 at the bid\) may cross a wider spread/]);
+});
+
+// A resting order is the one card that can fill on a later session, with no
+// fresh quote and no risk recheck at the moment it executes. Every clause here
+// is load-bearing: the side rule, the separate budget and the stated risk.
+test('resting orders are explained as held-across-sessions orders with their own budget',()=>{
+ eachHourly([/RESTING ORDERS/,/timeInForce:"gtc" with restUntil/,/UTC ISO, <= drafting\.resting\.maxDays after approval/,
+  /broker HOLDS across sessions until it fills or that expiry/,
+  /the owner may edit the expiry before approving/,
+  /resting buy strictly below the bid, resting sell strictly above the ask/,/RESTING_MARKETABLE/,
+  /drafting\.resting\.allowance\.remaining/,/separate 30% daily budget charged on the day it FILLS/,
+  /never the same-session turnover/,/restingBuyMaximumNotional\/restingSellAvailableQty/,
+  /drafting\.resting\.poolFull/,/reserves its symbol/,
+  /NO fresh quote or risk recheck, possibly days later on news not yet seen/,
+  /timeInForce:"day" whenever the current price is what you want/]);
+ // The morning task must not invite resting cards it has no quota to create.
+ assert.doesNotMatch(morning,/RESTING ORDERS/);
+});
+
+// The prompt's stated caps must equal the server's enforced caps, or a run
+// spends its slot drafting cards the gateway will refuse.
+test('the stated per-slot budget matches the quota the server actually enforces',async()=>{
+ const policy=await import('../src/live-risk.mjs');
+ eachHourly([/5 candidates/,/<=5 total buys\/sells\/trims/]);
+ assert.match(hourly,new RegExp(`separate ${policy.LIVE_POLICY.restingTurnoverPercent}% daily budget`));
+ assert.match(hourly,/gap to90% target/);
+ assert.equal(policy.LIVE_POLICY.grossPercent,90,'the 90% target in the prompt is the policy gross cap');
 });

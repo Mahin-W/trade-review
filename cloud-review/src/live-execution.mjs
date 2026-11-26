@@ -1,4 +1,4 @@
-import { hashTradeIntent, tradeClientOrderIdFor, tradeOrderAmounts, filledNotionalCents, validateProtectivePlan } from './trade-intents.mjs';
+import { hashTradeIntent, tradeClientOrderIdFor, tradeOrderAmounts, filledNotionalCents, validateProtectivePlan, isRestingOrder } from './trade-intents.mjs';
 import { validateContextEvidence, supportedLiveReviewDuration } from './context-proof.mjs';
 
 const ACTIVE = new Set(['SUBMITTING', 'UNKNOWN', 'ACKNOWLEDGED', 'PARTIALLY_FILLED']);
@@ -8,7 +8,9 @@ const BROKER_TERMINAL = new Set(['filled', 'canceled', 'expired', 'rejected']);
 // These quote checks can reject only before the broker POST. A missing legacy
 // dispatch timestamp alone is not proof: unknown/generic broker rejections and
 // every hint of an attempted dispatch or observed fill stay unresolved.
-const LOCAL_QUOTE_REJECTIONS = new Set(['WIDE_QUOTE', 'PRICE_MOVED', 'STALE_DATA']);
+// RESTING_MARKETABLE and RESTING_EXPIRED are the resting analogues: both are
+// raised by the same local preflight, strictly before the one permitted POST.
+const LOCAL_QUOTE_REJECTIONS = new Set(['WIDE_QUOTE', 'PRICE_MOVED', 'STALE_DATA', 'RESTING_MARKETABLE', 'RESTING_EXPIRED']);
 function localPreDispatchRejection(intent){
   return intent.state==='REJECTED'&&LOCAL_QUOTE_REJECTIONS.has(intent.reason)&&
     intent.dispatchStartedAt===null&&intent.brokerOrderId===null&&intent.brokerStatus===null&&
@@ -42,7 +44,7 @@ function outcome(order, intent, clientOrderId) {
     typeof order.id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(order.id) &&
     order.symbol === approved.symbol && order.side === approved.side && order.asset_class === 'us_equity' &&
     (intent.brokerOrderId == null || intent.brokerOrderId === order.id) &&
-    ['simple', ''].includes(order.order_class) && order.type === 'limit' && order.time_in_force === 'day' &&
+    ['simple', ''].includes(order.order_class) && order.type === 'limit' && order.time_in_force === approved.timeInForce &&
     order.extended_hours === false && (order.legs == null || (Array.isArray(order.legs) && order.legs.length === 0)) &&
     order.take_profit == null && order.stop_loss == null && order.replaced_by == null && order.replaces == null,
   'BROKER_MISMATCH');
@@ -105,6 +107,11 @@ export function createLiveExecutionEngine({ store, broker, accountId, policyVers
     requireThat(intent.policyVersion === policyVersion, 'POLICY_CHANGED');
     const current = clock(), approved = timestamp(intent.approval.approvedAt);
     requireThat(approved <= current && current - approved <= 60000 && current < timestamp(intent.expiresAt), 'APPROVAL_EXPIRED');
+    if (isRestingOrder(intent.payload)) {
+      requireThat(intent.resting === true && typeof intent.restUntil === 'string' &&
+        intent.restUntil === intent.approval.restUntil, 'RESTING_EXPIRY_UNVERIFIED');
+      requireThat(current < timestamp(intent.restUntil), 'RESTING_EXPIRED');
+    } else requireThat(intent.resting !== true && intent.restUntil == null && intent.approval.restUntil === undefined, 'RESTING_EXPIRY_UNVERIFIED');
     try {validateContextEvidence(intent.evidence,{symbol:intent.payload.order.symbol,now:current});}
     catch {throw new LiveExecutionError('CONTEXT_EXPIRED');}
   }
@@ -164,7 +171,7 @@ export function createLiveExecutionEngine({ store, broker, accountId, policyVers
       let response;
       try {
         response = await broker.submitLimitOrder({ symbol: order.symbol, side: order.side, qty: order.qty,
-          limit_price: order.limitPrice, type: 'limit', time_in_force: 'day', extended_hours: false, client_order_id: clientOrderId });
+          limit_price: order.limitPrice, type: 'limit', time_in_force: order.timeInForce, extended_hours: false, client_order_id: clientOrderId });
       } catch (error) {
         if (error?.outcome === 'REJECTED' || error?.outcome === 'NOT_SUBMITTED') return rejected(intent, clientOrderId, 'BROKER_REJECTED');
         return unknown(intent, clientOrderId, 'SUBMISSION_UNCERTAIN');

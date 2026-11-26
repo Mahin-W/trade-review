@@ -11,7 +11,7 @@ const env=changes=>({ALPACA_EXPECTED_ACCOUNT_ID:'account',LIVE_TRANSITION_CONFIG
 function selected(input=env(),at=START+60000){assert.equal(typeof transition.effectiveLivePolicy,'function','temporary policy selector must exist');return transition.effectiveLivePolicy(input,at);}
 test('temporary policy is immutable, fixed to Nov18 and ends at exact noon',()=>{
  const policy=selected();assert.notEqual(policy.version,LIVE_POLICY.version);assert.ok(policy.version.length<=100);
- assert.deepEqual([policy.grossPercent,policy.namePercent,policy.sectorPercent,policy.dailyTurnoverPercent,policy.initialTurnoverPercent,policy.slicePercent,policy.minIntervalMinutes],[80,10,50,120,120,10,0]);
+ assert.deepEqual([policy.grossPercent,policy.namePercent,policy.sectorPercent,policy.dailyTurnoverPercent,policy.initialTurnoverPercent,policy.slicePercent,policy.minIntervalMinutes],[90,10,50,120,120,10,0]);
  assert.ok(Object.isFrozen(policy)&&Object.isFrozen(policy.transition)&&Object.isFrozen(policy.transition.inventory)&&Object.isFrozen(policy.transition.inventory[0]));
  for(const at of [START-1,START+59999,END,END+1,Date.parse('2026-11-19T15:00:00Z')])assert.equal(selected(env(),at),LIVE_POLICY);
  assert.equal(selected(env(),END-1).version,policy.version);
@@ -26,7 +26,10 @@ test('transition immediately releases120%, retains conservative reference and al
  const allowance=livePacingAllowance({equity:10000,referenceEquity:9000,spent:3000,clock,now:START+60000,policy});
  assert.equal(allowance.released,10800);assert.equal(allowance.remaining,7800);assert.equal(allowance.sliceMaximum,900);
  assert.equal(livePacingAllowance({equity:9000,referenceEquity:10000,spent:3000,clock,now:START+60000,policy}).remaining,7800);
- assert.equal(livePacingAllowance({equity:10000,referenceEquity:10000,spent:3000,clock,now:END,policy:LIVE_POLICY}).remaining,0);
+ // Spend carries into the base policy, which exhausts at its own smaller
+ // release rather than the transition's.
+ assert.equal(livePacingAllowance({equity:10000,referenceEquity:10000,spent:3000,clock,now:END,policy:LIVE_POLICY}).remaining,2000);
+ assert.equal(livePacingAllowance({equity:10000,referenceEquity:10000,spent:5000,clock,now:END,policy:LIVE_POLICY}).remaining,0);
  const early={is_open:true,next_close:'2026-11-18T16:30:00.000Z'};
  assert.equal(livePacingAllowance({equity:10000,referenceEquity:10000,spent:0,clock:early,now:Date.parse('2026-11-18T16:00:00Z'),policy}).inWindow,false);
 });
@@ -46,21 +49,21 @@ test('transition sells only remaining original inventory and blocks repurchasing
  f.snapshot.positions[0].qty='20';f.intent.payload.order.qty='20';assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='INSUFFICIENT_SHARES');
  f.intent.payload.order={...f.intent.payload.order,symbol:'AAPL',qty:'1'};f.snapshot.asset.symbol='AAPL';f.snapshot.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='TRANSITION_INVENTORY');
 });
-test('transition retains80% gross and the base50% sector cap while holding new names to10%',()=>{
+test('transition retains the base gross and50% sector caps while holding new names to10%',()=>{
  const f=snapshot();f.intent.payload.order.qty='10';assert.doesNotThrow(()=>validateLiveSnapshot(f));f.intent.payload.order.qty='11';assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='NAME_LIMIT');
- f.intent.payload.order.qty='9';f.snapshot.positions=[{symbol:'SPY',qty:'71',qty_available:'71',market_value:'7100'}];assert.doesNotThrow(()=>validateLiveSnapshot(f));f.snapshot.positions[0].market_value='7100.01';assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='GROSS_LIMIT');
+ f.intent.payload.order.qty='9';f.snapshot.positions=[{symbol:'SPY',qty:'81',qty_available:'81',market_value:'8100'}];assert.doesNotThrow(()=>validateLiveSnapshot(f));f.snapshot.positions[0].market_value='8100.01';assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='GROSS_LIMIT');
  f.snapshot.positions=[{symbol:'PLTR',qty:'41',qty_available:'41',market_value:'4100'}];assert.doesNotThrow(()=>validateLiveSnapshot(f));f.snapshot.positions[0].market_value='4100.01';assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='SECTOR_LIMIT');
 });
-test('active transition leaves the research proposal quota at three per run',async()=>{
+test('active transition leaves the research proposal quota at five per run',async()=>{
  const db=database(),at=Date.parse('2026-11-18T15:05:00.000Z'),portfolioEnv={...env(),DB:db},calendarForDate=async date=>[{date,open:'09:30',close:'16:00'}];
  try{
   assert.notEqual(selected(portfolioEnv,at).version,LIVE_POLICY.version);
   const runs=createResearchRuns(db,{now:()=>at,calendarForDate,portfolioEnv}),slot=scheduledResearchSlot(at,10),started=await runs.start({runKey:slot.runKey,scheduledHour:10,attemptKey:'transition-quota'}),lease={runKey:slot.runKey,runToken:started.runToken},url='https://www.sec.gov/';
-  assert.equal(started.limits.proposal,3);
+  assert.equal(started.limits.proposal,5);
   const report={runKey:slot.runKey,title:'Synthetic public evidence',report:'Source-backed fixture only.',asOf:new Date(at).toISOString(),sources:[{title:'SEC',url}]},coverage={windowStart:started.coverageWindowStart,windowEnd:new Date(at).toISOString(),searches:1,sourceOpens:1,unavailableSources:0,sources:[{url,accessedAt:new Date(at).toISOString()}]};
   const saved=await createResearch(db,'owner',report,at,{lease,beforeCreate:()=>runs.prepareReport({...lease,...report,coverage})});await runs.recordReport({...lease,...report,coverage},saved.report);
-  const guard=createResearchRunGuard(db,{now:()=>at,portfolioEnv});for(let i=0;i<3;i++)await guard({...lease,payload:{sources:report.sources}},{operation:'proposal'});
-  await assert.rejects(guard({...lease,payload:{sources:report.sources}},{operation:'proposal'}),e=>e.status===429);assert.equal((await db.prepare('SELECT used_proposal FROM research_runs').first()).used_proposal,3);
+  const guard=createResearchRunGuard(db,{now:()=>at,portfolioEnv});for(let i=0;i<5;i++)await guard({...lease,payload:{sources:report.sources}},{operation:'proposal'});
+  await assert.rejects(guard({...lease,payload:{sources:report.sources}},{operation:'proposal'}),e=>e.status===429);assert.equal((await db.prepare('SELECT used_proposal FROM research_runs').first()).used_proposal,5);
  }finally{db.close();}
 });
 

@@ -18,7 +18,11 @@ export function scheduledResearchSlot(at,scheduledHour){
 }
 export function manualResearchRunKey(at){return `manual-${new Date(at).toISOString().replaceAll('-','').slice(0,11)}-${crypto.randomUUID()}`;}
 export function validResearchRunKey(key){return typeof key==='string'&&(/^(?:research)-\d{8}T\d{2}$/.test(key)||/^manual-\d{8}T\d{2}-[a-f0-9-]{36}$/i.test(key));}
-function limits(row){return row.kind==='scheduled'&&row.scheduled_hour===9?{webSearches:6,sourceOpens:8,market:3,context:2,proposal:0,reportWords:400,sources:5}:row.kind==='scheduled'?{webSearches:5,sourceOpens:6,market:2,context:3,proposal:3,reportWords:300,sources:5}:{webSearches:6,sourceOpens:8,market:3,context:3,proposal:3,reportWords:400,sources:5};}
+// The 9 AM run is a pre-open briefing and proposes nothing. Hourly runs carry
+// five proposals and three market reads rather than three and two, so a single
+// slot can act on more than one name; the money is still bounded by the daily
+// turnover allowance and every card still needs its own approval.
+function limits(row){return row.kind==='scheduled'&&row.scheduled_hour===9?{webSearches:6,sourceOpens:8,market:3,context:2,proposal:0,reportWords:400,sources:5}:row.kind==='scheduled'?{webSearches:5,sourceOpens:6,market:3,context:3,proposal:5,reportWords:300,sources:5}:{webSearches:6,sourceOpens:8,market:3,context:3,proposal:5,reportWords:400,sources:5};}
 function progress(row){
  const cap=limits(row),used={market:row.used_market,context:row.used_context,proposal:row.used_proposal};
  return {budget:{used,remaining:Object.fromEntries(Object.entries(used).map(([operation,count])=>[operation,Math.max(0,cap[operation]-count)]))},publicResearchSaved:Boolean(row.public_report_id&&row.coverage),privateStarted:row.private_started===1};

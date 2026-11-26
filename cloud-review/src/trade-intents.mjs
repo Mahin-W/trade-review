@@ -109,11 +109,41 @@ function journalQuantity(units) {
   return number;
 }
 
+const RESTING_TIF=['day','gtc'];
+/** A GTC limit order the broker holds across sessions until it fills or this
+ * app cancels it at the owner's approved expiry. Nothing else distinguishes it
+ * from a same-session card: the same hashed envelope, review and approval. */
+export const isRestingOrder=payload=>payload?.order?.timeInForce==='gtc';
+// Ten days is the ceiling on how long an approval may outlive its reasoning.
+export const RESTING_MAX_DAYS=10;
+// Matches the journal's own pool trigger. Bounded so one read always sees every
+// open resting order; the money is bounded separately by the risk allowance.
+export const RESTING_POOL_LIMIT=5;
+/** Exact UTC millisecond instant, normalized so the hashed proposal, the value
+ * shown for review and the value the owner approves are byte-identical. */
+export function normalizeRestUntil(value) {
+  text(value, 40, 'Resting expiry');
+  const at = Date.parse(value);
+  if (!Number.isFinite(at) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value) ||
+      at <= 0 || at > Date.parse('9999-12-31T00:00:00.000Z')) bad('A UTC resting expiry instant is required.');
+  return new Date(at).toISOString();
+}
+/** The owner's edited expiry, checked against the same bounds the journal
+ * trigger enforces, so a rejected edit fails before any approval is written. */
+export function approvedRestUntil(payload, value, approvedAt) {
+  const proposed = isRestingOrder(payload) ? payload.restUntil : undefined;
+  if (proposed === undefined) { if (value !== undefined) bad('A same-session order cannot carry a resting expiry.'); return null; }
+  const at = normalizeRestUntil(value === undefined ? proposed : value), approved = Date.parse(timestamp(approvedAt));
+  if (Date.parse(at) <= approved) bad('A resting expiry must be later than its approval.');
+  if (Date.parse(at) - approved > RESTING_MAX_DAYS * 86400000) bad(`A resting expiry cannot exceed ${RESTING_MAX_DAYS} days after approval.`);
+  return at;
+}
+
 /** Exact cent-rounded cash and share remainders; no binary subtraction/sizing. */
 export function tradeOrderAmounts(order, filledQty = '0') {
   shape(order, ['symbol', 'side', 'qty', 'limitPrice', 'timeInForce']);
   if (typeof order.symbol !== 'string' || !/^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol) ||
-      !['buy', 'sell'].includes(order.side) || order.timeInForce !== 'day') bad('Only valid equity DAY limit orders are supported.');
+      !['buy', 'sell'].includes(order.side) || !RESTING_TIF.includes(order.timeInForce)) bad('Only valid equity DAY or GTC limit orders are supported.');
   const quantity = decimalUnits(order.qty, 9);
   if (quantity <= 0n || quantity > BigInt(TRADE_INTENT_LIMITS.maximumQuantity) * SHARE_SCALE) bad('Quantity is outside supported bounds.');
   const priceUnits = decimalUnits(order.limitPrice, 4);
@@ -170,16 +200,19 @@ export function validateProtectivePlan(payload,{required=true}={}) {
 }
 
 function validatePayload(input) {
-  shape(input, ['order', 'rationale', 'risk', 'sources'], ['protection']);
+  shape(input, ['order', 'rationale', 'risk', 'sources'], ['protection', 'restUntil']);
   const order = input.order;
   tradeOrderAmounts(order);
+  const resting = order.timeInForce === 'gtc';
+  if (resting !== own(input, 'restUntil')) bad(resting ? 'A GTC order requires a proposed resting expiry.' : 'A same-session order cannot carry a resting expiry.');
   if (!Array.isArray(input.sources) || input.sources.length < 1 || input.sources.length > TRADE_INTENT_LIMITS.sources) bad('One to twelve sources are required.');
   const sources = Array.from(input.sources, source => {
     shape(source, ['title', 'url'], ['publishedAt']);
     return { title: text(source.title, TRADE_INTENT_LIMITS.sourceTitleCharacters, 'Source title'), url: sourceURL(source.url),
       ...(own(source, 'publishedAt') ? { publishedAt: normalizeSourceTimestamp(source.publishedAt) } : {}) };
   });
-  const value = { order: { symbol: order.symbol, side: order.side, qty: order.qty, limitPrice: order.limitPrice, timeInForce: 'day' },
+  const value = { order: { symbol: order.symbol, side: order.side, qty: order.qty, limitPrice: order.limitPrice, timeInForce: order.timeInForce },
+    ...(resting ? { restUntil: normalizeRestUntil(input.restUntil) } : {}),
     rationale: text(input.rationale, TRADE_INTENT_LIMITS.rationaleCharacters, 'Rationale', true),
     risk: text(input.risk, TRADE_INTENT_LIMITS.riskCharacters, 'Risk', true), sources,
     ...(own(input,'protection')?{protection:validateProtectivePlan(input)}:{}) };
@@ -227,6 +260,7 @@ function present(row) {
     payload: JSON.parse(row.payload), evidence: row.evidence ? JSON.parse(row.evidence) : null, payloadHash: row.payload_hash, createdAt: row.created_at, expiresAt: row.expires_at,
     approval: row.approval ? JSON.parse(row.approval) : null, state: row.state, clientOrderId: row.client_order_id,
     reservedCash: row.reserved_cash, remainingQty: row.remaining_qty, filledQty: row.filled_qty,
+    resting: row.resting === 1, restUntil: row.rest_until ?? null, filledAt: row.filled_at ?? null,
     dispatchStartedAt: row.dispatch_started_at ?? null, filledAveragePrice: row.filled_average_price ?? null, filledNotionalCents: row.filled_notional_cents ?? null,
     brokerOrderId: row.broker_order_id, brokerStatus: row.broker_status, reason: row.reason, updatedAt: row.updated_at };
 }
@@ -259,9 +293,9 @@ export function createTradeIntentStore(db, binding) {
         evidence, createdAt, expiresAt: clock(now + (mode==='live'?TRADE_INTENT_LIMITS.reviewMilliseconds:TRADE_INTENT_LIMITS.paperReviewMilliseconds)) };
       const payloadHash = await hashTradeIntent(intent);
       const row = await db.prepare(`INSERT INTO trade_intents
-        (id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,state,updated_at,evidence)
-        VALUES(?,?,?,?,?,?,?,?,?,'PENDING',?,?) RETURNING *`)
-        .bind(intent.id, ...scope, policyVersion, body, payloadHash, createdAt, intent.expiresAt, createdAt,evidence?JSON.stringify(evidence):null).first();
+        (id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,state,updated_at,evidence,resting)
+        VALUES(?,?,?,?,?,?,?,?,?,'PENDING',?,?,?) RETURNING *`)
+        .bind(intent.id, ...scope, policyVersion, body, payloadHash, createdAt, intent.expiresAt, createdAt,evidence?JSON.stringify(evidence):null,isRestingOrder(value)?1:0).first();
       return present(row);
     },
 
@@ -293,10 +327,10 @@ export function createTradeIntentStore(db, binding) {
       // untracked card. Concurrent batches observe the first durable receipt.
       try { await db.batch([
         db.prepare(`INSERT INTO trade_intents
-          (id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,state,updated_at,evidence)
-          SELECT ?,?,?,?,?,?,?,?,?,'PENDING',?,? WHERE NOT EXISTS
+          (id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,state,updated_at,evidence,resting)
+          SELECT ?,?,?,?,?,?,?,?,?,'PENDING',?,?,? WHERE NOT EXISTS
           (SELECT 1 FROM claude_trade_receipts WHERE owner=? AND account_id=? AND mode=? AND request_key=?)`)
-          .bind(intent.id, ...scope, policyVersion, body, payloadHash, createdAt, intent.expiresAt, createdAt,evidence?JSON.stringify(evidence):null, ...scope, requestKey),
+          .bind(intent.id, ...scope, policyVersion, body, payloadHash, createdAt, intent.expiresAt, createdAt,evidence?JSON.stringify(evidence):null,isRestingOrder(value)?1:0, ...scope, requestKey),
         db.prepare(`INSERT INTO claude_trade_receipts(owner,account_id,mode,request_key,payload_hash,intent_id)
           SELECT ?,?,?,?,?,id FROM trade_intents WHERE id=? AND owner=? AND account_id=? AND mode=?
           ON CONFLICT(owner,account_id,mode,request_key) DO NOTHING`)
@@ -328,7 +362,7 @@ export function createTradeIntentStore(db, binding) {
     },
 
     async decideExplicit(id, input) {
-      shape(input, ['payloadHash', 'decision', 'reviewerId'], ['now']);
+      shape(input, ['payloadHash', 'decision', 'reviewerId'], ['now', 'restUntil']);
       const { payloadHash, decision, reviewerId, now = Date.now() } = input;
       if (reviewerId !== owner) throw new ReviewError(403, 'The authenticated owner must make this decision.');
       hash(payloadHash);
@@ -337,11 +371,16 @@ export function createTradeIntentStore(db, binding) {
       await expire(at);
       const item=await integrity(await read(id));
       if(mode==='live'&&decision==='approve')validateContextEvidence(item?.evidence,{symbol:item?.payload.order.symbol,now});
-      const approval = { decision, payloadHash, reviewerId, approvedAt: at };
-      const row = await db.prepare(`UPDATE trade_intents SET state=?,approval=?,approved_at=?,updated_at=?
+      // Claude's proposed expiry is only a recommendation. What binds the order
+      // is the value in this approval record, which the owner may have edited,
+      // so a resting card is authorized for exactly the life the owner chose.
+      if(decision!=='approve'&&own(input,'restUntil'))bad('A declined card cannot set a resting expiry.');
+      const restUntil = decision === 'approve' ? approvedRestUntil(item?.payload, own(input,'restUntil') ? input.restUntil : undefined, at) : null;
+      const approval = { decision, payloadHash, reviewerId, approvedAt: at, ...(restUntil ? { restUntil } : {}) };
+      const row = await db.prepare(`UPDATE trade_intents SET state=?,approval=?,approved_at=?,updated_at=?,rest_until=?
         WHERE owner=? AND account_id=? AND mode=? AND id=? AND payload_hash=? AND state='PENDING'
         AND created_at<=? AND expires_at>? AND (?='decline' OR policy_version=?) RETURNING *`)
-        .bind(decision === 'approve' ? 'APPROVED' : 'DECLINED', JSON.stringify(approval), at, at,
+        .bind(decision === 'approve' ? 'APPROVED' : 'DECLINED', JSON.stringify(approval), at, at, restUntil,
           ...scope, id, payloadHash, at, at, decision, policyVersion).first();
       if (!row) throw new ReviewError(409, 'This intent expired, changed, was already reviewed, or uses an inactive policy.');
       return present(row);
@@ -357,6 +396,9 @@ export function createTradeIntentStore(db, binding) {
       const { qty, notional } = tradeOrderAmounts(item.payload.order);
       if (clientOrderId !== await tradeClientOrderIdFor(item) || remainingQty !== qty ||
           reservedCash !== (item.payload.order.side === 'buy' ? notional : 0)) bad('Reservation must exactly match the reviewed order and stable client ID.');
+      if (item.resting !== isRestingOrder(item.payload)) bad('The stored resting classification does not match its reviewed order.');
+      if (item.resting && (item.restUntil === null || item.approval?.restUntil !== item.restUntil ||
+          Date.parse(item.restUntil) <= Date.parse(claimedAt))) return false;
       const earliest = new Date(Date.parse(claimedAt) - TRADE_INTENT_LIMITS.claimMilliseconds).toISOString();
       // Single conditional UPDATE owns the reservation. A preceding read does
       // not lock cash; a unique partial index independently enforces exclusivity.
@@ -367,7 +409,8 @@ export function createTradeIntentStore(db, binding) {
         AND json_extract(approval,'$.decision')='approve' AND json_extract(approval,'$.payloadHash')=payload_hash
         AND json_extract(approval,'$.reviewerId')=owner
         AND NOT EXISTS (SELECT 1 FROM trade_intents blocker WHERE blocker.account_id=? AND blocker.mode=?
-          AND blocker.state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED')) RETURNING id`)
+          AND (blocker.state IN ('SUBMITTING','UNKNOWN')
+            OR (blocker.resting=0 AND blocker.state IN ('ACKNOWLEDGED','PARTIALLY_FILLED')))) RETURNING id`)
         .bind(clientOrderId, reservedCash, remainingQty, claimedAt, ...scope, id, expectedHash,
           policyVersion, earliest, claimedAt, claimedAt, claimedAt, accountId, mode).first();
       return Boolean(row);
@@ -405,6 +448,7 @@ export function createTradeIntentStore(db, binding) {
         reserved_cash=CASE WHEN ?='UNKNOWN' THEN MAX(reserved_cash,?) ELSE ? END,
         remaining_qty=CASE WHEN ?='UNKNOWN' THEN MAX(remaining_qty,?) ELSE ? END,
         filled_qty=COALESCE(?,filled_qty),filled_average_price=COALESCE(?,filled_average_price),
+        filled_at=CASE WHEN filled_at IS NULL AND COALESCE(?,filled_qty)>0 THEN ? ELSE filled_at END,
         filled_notional_cents=CASE WHEN ? IS NULL THEN filled_notional_cents ELSE CAST(MAX(COALESCE(CAST(filled_notional_cents AS INTEGER),0),CAST(? AS INTEGER)) AS TEXT) END,
         broker_order_id=COALESCE(?,broker_order_id),
         broker_status=COALESCE(?,broker_status),reason=?,updated_at=?
@@ -415,7 +459,7 @@ export function createTradeIntentStore(db, binding) {
         AND (?!='SUBMITTING' OR state='SUBMITTING')
         AND (?!='ACKNOWLEDGED' OR (state!='PARTIALLY_FILLED' AND COALESCE(?,filled_qty)=0)) RETURNING *`)
         .bind(state, state, reservedCash, reservedCash, state, remainingQty, remainingQty, filled,
-          input.filledAveragePrice ?? null, observedNotional, observedNotional, input.brokerOrderId ?? null, input.brokerStatus ?? null, input.reason ?? null, updatedAt,
+          input.filledAveragePrice ?? null, filled, updatedAt, observedNotional, observedNotional, input.brokerOrderId ?? null, input.brokerStatus ?? null, input.reason ?? null, updatedAt,
           ...scope, id, updatedAt, filled, filled, input.clientOrderId ?? null, input.clientOrderId ?? null,
           input.brokerOrderId ?? null, input.brokerOrderId ?? null, state, state, filled).first();
       return row ? present(row) : read(id);
@@ -475,8 +519,10 @@ export function createTradeIntentStore(db, binding) {
 
     async listActiveIntents() {
       const rows = await db.prepare(`SELECT * FROM trade_intents WHERE account_id=? AND mode=?
-        AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED') LIMIT 2`).bind(accountId, mode).all();
-      if (rows.results.length > 1) throw new ReviewError(503, 'The account execution journal is inconsistent.');
+        AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED')
+        ORDER BY resting,created_at,id LIMIT ?`).bind(accountId, mode, RESTING_POOL_LIMIT + 2).all();
+      if (rows.results.length > RESTING_POOL_LIMIT + 1 ||
+          rows.results.filter(row => row.resting !== 1).length > 1) throw new ReviewError(503, 'The account execution journal is inconsistent.');
       return Promise.all(rows.results.map(row => integrity(present(row))));
     },
 
@@ -487,7 +533,8 @@ export function createTradeIntentStore(db, binding) {
       return rows.results.map(row => {
         const item = present(row);
         return { id: item.id, state: item.state, symbol: item.payload.order.symbol, side: item.payload.order.side,
-          remainingQty: item.remainingQty, reservedCash: item.reservedCash, clientOrderId: item.clientOrderId };
+          remainingQty: item.remainingQty, reservedCash: item.reservedCash, clientOrderId: item.clientOrderId,
+          resting: item.resting, restUntil: item.restUntil };
       });
     }
   };
