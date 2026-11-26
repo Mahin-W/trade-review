@@ -85,8 +85,11 @@ test('an obsolete in-flight failure alert cannot mark its later recovery generat
   // Recovery is no longer pushed, so the in-flight alert must not be able to
   // mark the NEXT failure episode's generation as already notified.
   h.state.now+=1000;await watchdog.observe({component:'requests',ok:true});release();await dispatch;
-  // A later, separate episode past the flap window raises its own alert.
-  h.state.now+=2*3600000;await watchdog.observe({component:'requests',ok:false,code:'REQUEST_FAILED'});
+  // A later, separate episode raises its own alert once it has persisted. A
+  // re-opened incident no longer pushes on the transition alone, so the
+  // episode has to reach three consecutive failures to be heard from again.
+  h.state.now+=2*3600000;
+  for(let attempt=0;attempt<3;attempt++){h.state.now+=1000;await watchdog.observe({component:'requests',ok:false,code:'REQUEST_FAILED'});}
   const next=watchdog.dispatchAlerts();release=null;while(sent.length<2||!release)await new Promise(resolve=>setImmediate(resolve));release();await next;
   assert.equal(sent[0].healthState,'problem');assert.equal(sent[1].healthState,'problem');
   assert.equal(sent.some(message=>message.healthState==='recovered'),false,'a self-recovery is never pushed');

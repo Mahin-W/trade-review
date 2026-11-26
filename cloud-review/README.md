@@ -4,7 +4,9 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — November 26, 2026, exit pairs and open churn:** Worker `247e39aa-d335-4a98-895e-934f7bfc95bb` is deployed after **951 unit tests, four isolated native runtime checks and the release gate**, digest `f665f6400fea529a881f87c8b4fec5c605f2b27a07bfd063e27e498771abec9d`. Migration `0024_take_profit_exits.sql` is applied remotely and the new column was verified present in production.
+**Current operational release — November 26, 2026, quiet health alerts:** Worker `f8f5e77b-8b4f-4d1f-8555-21c58ddc3d98` is deployed after **957 unit tests, four isolated native runtime checks and the release gate**, digest `68b441e9244b23439573fa4d1b405850778bbec2c4b910150051765cad225e2c`. Migration `0025_sustained_health_alerts.sql` is applied remotely and the three health triggers were verified in production. See **Health alerts** below.
+
+**Preceding release — November 26, 2026, exit pairs and open churn:** Worker `247e39aa-d335-4a98-895e-934f7bfc95bb`, **951 unit tests**, digest `f665f6400fea529a881f87c8b4fec5c605f2b27a07bfd063e27e498771abec9d`. Migration `0024_take_profit_exits.sql` is applied remotely and the new column was verified present in production.
 
 This release **removes the day-trade guard** shipped hours earlier in `66eb05b8` (see below — it enforced a rule that no longer exists), adds optional **take-profit exit pairs**, raises **daily turnover from 50% to 150%**, and attaches a position's exit the moment its fill is observed rather than on the next five-minute cron. Policy version is `phone-live-v6-20261126`.
 
@@ -82,6 +84,19 @@ New buys obey 90% gross exposure, 35% per name and 50% per sector ceilings. Cove
 Daily gross turnover is capped at **150% of reference equity**, with no per-order cap. A same-day round trip spends the allowance twice, once entering and once exiting, so 50% was a cap on day trading rather than pacing for it. A consequence worth knowing: with a 35% per-name cap and a 90% gross cap, entries alone can no longer exhaust the allowance — only round trips can. The whole allowance is available from the 9:45 Eastern start until 30 minutes before the official close; there is no intraday ramp. Orders cannot submit outside that window. There is no timed delay between approvals. Sales and purchases both consume turnover. The separate per-name, sector, cash and exposure limits still apply, and on a fresh day the 35% per-name cap binds before the daily allowance does — no single order can exhaust it. Neither model selection nor these controls promises profit or index outperformance.
 
 Turnover was raised from 20% to 50% on November 25, 2026 and to 150% on November 26, at the owner's request, for short-horizon compounding. It is worth recording what the measurement showed: across the seven sessions to that date, 22 cards were blocked and exactly **one** was blocked by `TURNOVER_LIMIT`. Nine were refused `PRICE_MOVED`, four expired unapproved, four hit `WIDE_QUOTE` and three `STALE_DATA`. The cap was raised to remove a ceiling, not because the ceiling was what limited activity. Gross exposure went to 90% rather than higher on purpose: every point of gross is cash a resting buy cannot reserve.
+
+### Health alerts
+
+A health check that fails once and passes on the next cycle is not news. Migration 0022 stopped pushing recoveries; a problem still pushed on **every re-open**, and an intermittent fault re-opens constantly. `requests/research-protocol` reached generation 628 — roughly 314 cycles. The protection check reached 14 in eight days, three of them on the morning of November 26: a market holiday, nothing trading, and both protective stops healthy at the broker the whole time.
+
+The watchdog already damps its own re-opens to once an hour, but `protection.mjs` bumps generation on every transition, so the damping now lives at the notification layer where it covers every writer:
+
+- **A problem nobody has seen before still alerts on its first failed check.** An incident row exists once per component and subject, so this is the alert worth having.
+- **A missed research slot still alerts immediately.** Its subject carries the run key, so every missed morning is a new incident, not a re-open — the 75-minute **Run now** window is not spent waiting.
+- **A re-open must persist.** Three consecutive failed observations, the same bar `createBackupMonitor` has always used, before the same incident pushes again. A fault that flaps never reaches three; one that genuinely returns does, and says so once.
+- **A sustained fault is announced once**, not every cycle.
+
+Nothing is hidden. The health page and the status endpoint report a component as failing from its first failed observation, and `protectionReady` still blocks new buys immediately. Only the repeat push waits. One implementation note: `INSERT OR IGNORE` inside a trigger is overridden by the conflict policy of the statement that fired it, and both writers here are upserts, so the deduplication is an explicit `NOT EXISTS` guard rather than a conflict clause.
 
 ### Day trades and the intraday margin rule
 
