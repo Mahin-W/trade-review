@@ -131,8 +131,16 @@ function policy(now,input,baseline) {
 
 export function createResearchMcpHandler({onCreated,now=Date.now,tradingFactory,onTradeCreated,onOperationalFailure,onOperationalSuccess,calendarForDate,runGuard}={}) {
   return async function handleResearchMcp(request,env) {
-    const observeFailure=async(error,subject='research-protocol')=>{
-      if((error instanceof ReviewError?error.status:503)<500||!onOperationalFailure)return;
+    // requests/research-protocol reached generation 639 -- roughly that many
+    // fail-then-recover cycles -- while every scheduled run kept completing and
+    // nothing was reproducible from outside. The incident recorded THAT it
+    // failed and never WHY, so the cause stayed invisible for weeks. This logs
+    // the reason before recording it: bounded, no credential, no request body.
+    const observeFailure=async(error,subject='research-protocol',origin=null)=>{
+      const status=error instanceof ReviewError?error.status:503;
+      if(status<500||!onOperationalFailure)return;
+      try{console.log(JSON.stringify({event:'research_protocol_failed',subject,origin,status,
+        name:error?.name??null,message:String(error?.message??'').slice(0,300)}));}catch{/* Diagnostics never change the outcome. */}
       try{await onOperationalFailure({component:'requests',subject,ok:false,code:'REQUEST_FAILED'},env);}catch{/* Monitoring cannot hide the original failure. */}
     };
     const observeSuccess=async subject=>{if(onOperationalSuccess)try{await onOperationalSuccess({component:'requests',subject,ok:true},env);}catch{/* Do not replace a durable result. */}};
@@ -221,13 +229,14 @@ export function createResearchMcpHandler({onCreated,now=Date.now,tradingFactory,
       },{legacy:'stateless',maxRequestBodySize:BODY_LIMIT,maxSubscriptions:0,keepAliveMs:0});
       const response=await handler.fetch(request);
       const outgoing=await envelope(response.clone());
-      if(response.status>=500)await observeFailure(new ReviewError(response.status,'Research protocol failed.'));
+      if(response.status>=500)await observeFailure(new ReviewError(response.status,'Research protocol failed.'),'research-protocol',`http-${response.status}:${incoming?.method??'unknown'}`);
       else if(response.status>=400||CLIENT_PROTOCOL_ERRORS.has(outgoing?.error?.code)||(!invoked&&outgoing?.result?.isError))await observeInput(false,inputSubject);
-      else if(outgoing?.error)await observeFailure(new ReviewError(503,'Research protocol failed.'));
+      else if(outgoing?.error)await observeFailure(new ReviewError(503,'Research protocol failed.'),'research-protocol',
+        `envelope:${incoming?.method??'unknown'}:code=${outgoing.error?.code??'none'}:${String(outgoing.error?.message??outgoing.error).slice(0,80)}`);
       else if(!invoked&&(outgoing||response.status===202)){await observeInput(true);await observeSuccess('research-protocol');}
       return secured(response);
     } catch(error) {
-      await observeFailure(error);
+      await observeFailure(error,'research-protocol','handler-threw');
       return failure(error instanceof ReviewError?error.status:503,error instanceof ReviewError?error.message:'Research connector is temporarily unavailable.');
     }
   };
