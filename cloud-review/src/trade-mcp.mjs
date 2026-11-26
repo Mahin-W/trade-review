@@ -20,7 +20,10 @@ const payloadSchema = z.strictObject({
   // proposed; the owner may edit it before approving, and their value is what
   // binds the order.
   restUntil: z.string().max(40).optional(),
-  protection:z.strictObject({type:z.literal('stop'),stopPrice:z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/),timeInForce:z.literal('gtc'),extendedHours:z.literal(false)}).optional(),
+  protection:z.strictObject({type:z.literal('stop'),stopPrice:z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/),timeInForce:z.literal('gtc'),extendedHours:z.literal(false),
+   // Optional upper exit leg. Supplying it makes the attached exit a
+   // one-cancels-other pair instead of a bare stop; omitting it changes nothing.
+   takeProfitPrice:z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/).optional()}).optional(),
   rationale: z.string().min(1).max(TRADE_INTENT_LIMITS.rationaleCharacters),
   risk: z.string().min(1).max(TRADE_INTENT_LIMITS.riskCharacters),
   sources: z.array(z.strictObject({ title: z.string().min(1).max(TRADE_INTENT_LIMITS.sourceTitleCharacters),
@@ -39,10 +42,9 @@ const contextSchema = z.object({
     policyVersion: z.string().min(1).max(100), requiresCashOnlyActivation: z.boolean(), checkedAt: time,protectionReady:z.boolean().optional(),unresolvedProtection:z.number().int().nonnegative().optional(),paused:z.boolean().optional(),monitoringReady:z.boolean().optional(),executionDiscrepancy:z.boolean().optional(),blockReasons:z.array(z.string().max(256)).max(16).optional(),transition:z.object({id:z.literal('transition-20261118-noon-v1'),active:z.literal(true),activatedAt:time,expiresAt:time,inventoryHash:z.string().regex(/^[a-f0-9]{64}$/)}).optional() }),
   positions: z.array(z.object({ symbol, qty: decimal, qtyAvailable: decimal, marketValue: decimal })).max(1000),
   limits: z.object(Object.fromEntries(['grossPercent', 'namePercent', 'sectorPercent', 'dailyTurnoverPercent', 'slicePercent',
-    'minIntervalMinutes', 'openDelayMinutes', 'closeBufferMinutes'].map(name => [name, z.number().finite().min(0).max(name==='dailyTurnoverPercent'?120:100)]))),
+    'minIntervalMinutes', 'openDelayMinutes', 'closeBufferMinutes'].map(name => [name, z.number().finite().min(0).max(name==='dailyTurnoverPercent'?400:100)]))),
   drafting:z.object({indicative:z.literal(true),pendingDraftsReserveFunds:z.literal(false),checkedAt:time,cashBuffer:decimal,cashAvailableAfterBuffer:decimal,
     turnover:z.object({referenceEquity:decimal,spent:decimal,protectiveExcluded:decimal,released:decimal,remaining:decimal,sliceMaximum:decimal,nextSubmissionAt:time.nullable()}),
-    dayTrades:z.object({used:z.number().int().min(0).max(1000),limit:z.number().int().min(0).max(100),remaining:z.number().int().min(0).max(100),equityFloor:decimal,ruleApplies:z.boolean()}),
     resting:z.object({maxDays:z.number().int().min(1).max(30),poolLimit:z.number().int().min(0).max(20),open:z.number().int().min(0).max(20),poolFull:z.boolean(),
      allowance:z.object({referenceEquity:decimal,filledToday:decimal,committed:decimal,released:decimal,remaining:decimal})}),
     blockers:z.array(blocker).max(16),activeOrder:z.boolean(),assetPolicy:z.array(z.object(assetInfo)).max(256),
@@ -125,7 +127,7 @@ export async function registerTradeTools(server, { env, now = Date.now, tradingF
     } catch (error) { return failed(contextSubject,error); }
   });
   server.registerTool('create_trade_proposal', {
-    description: 'Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. timeInForce day is a same-session order and must be marketable against the current quote. timeInForce gtc is a resting order the broker holds across sessions until it fills or its expiry: supply restUntil, a UTC instant within drafting.resting.maxDays, and price a resting buy strictly below the bid or a resting sell strictly above the ask. The owner may edit restUntil before approving. Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.',
+    description: 'Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. Supply protection.takeProfitPrice to attach a one-cancels-other exit pair instead of a bare stop: the broker then sells at the target or the stop, whichever comes first, with no further run or approval. timeInForce day is a same-session order and must be marketable against the current quote. timeInForce gtc is a resting order the broker holds across sessions until it fills or its expiry: supply restUntil, a UTC instant within drafting.resting.maxDays, and price a resting buy strictly below the bid or a resting sell strictly above the ask. The owner may edit restUntil before approving. Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.',
     inputSchema: z.strictObject({ ...runFields, requestKey: key, contextReceiptId:z.string().uuid().optional(), payload: payloadSchema }), annotations: annotations(false)
   }, async input => {
     try {

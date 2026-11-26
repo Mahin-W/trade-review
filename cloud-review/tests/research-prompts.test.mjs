@@ -28,7 +28,7 @@ test('canonical scheduled prompts stay compact without extra model cadence',()=>
 // wider churn objective were added. This is a bloat budget, not a platform
 // limit: integrations/claude-morning-live-backup-20261123.txt is a prompt that
 // actually ran at 14991 characters, so the ceiling here is editorial.
- for(const [file,max] of [['claude-intraday-instructions.txt',11300],['claude-morning-instructions.txt',8900]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+ for(const [file,max] of [['claude-intraday-instructions.txt',11000],['claude-morning-instructions.txt',9200]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
 });
@@ -204,15 +204,15 @@ test('the stated per-slot budget matches the quota the server actually enforces'
  assert.equal(policy.LIVE_POLICY.grossPercent,90,'the 90% target in the prompt is the policy gross cap');
 });
 
-// Claude is told to be aggressive, so it must also be told the one budget that
-// cannot be widened by changing a policy constant: the regulator's.
-test('the pattern-day-trader budget is explained wherever cards are drafted',()=>{
- eachHourly([/DAY-TRADE BUDGET/,/margin account held at 1x/,/\$25,000 pattern-day-trader floor/,
-  /FOURTH same-day round trip inside five business days/,
-  /drafting\.dayTrades\{used,remaining,limit,ruleApplies\}/,/DAY_TRADE_LIMIT/,
-  /its own protective stop can fire the same session/,
-  /PREFER POSITIONS HELD OVERNIGHT/,/a resting order costs no day trade/,
-  /Exiting a position opened on an earlier day is never a day trade and is never blocked/]);
- assert.match(morning,/DAY-TRADE BUDGET/);
- assert.match(morning,/pattern-day-trader floor/);
+
+// The scheduled models were trained before FINRA retired the rule, so silence
+// is not neutral here: left unsaid, a run will refuse a same-session round trip
+// it is perfectly free to make. The prompt has to contradict the training.
+test('the prompts state that the pattern-day-trader rule is retired',()=>{
+ each([/DAY TRADES:/,/FINRA retired the pattern-day-trader rule on 2026-06-04/,
+  /Same-day round trips are UNLIMITED/,/\$25,000 equity minimum is gone/,
+  /Do NOT self-limit on PDT grounds/,
+  /requires a debit balance or a short, and this profile permits neither/]);
+ // And nothing anywhere may reintroduce a count that no longer exists.
+ for(const text of all)assert.doesNotMatch(text,/DAY_TRADE_LIMIT|day-trade budget/i);
 });

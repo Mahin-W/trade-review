@@ -91,7 +91,7 @@ test('turnover spent during transition carries into base daily pacing after noon
  const h=await transitionHarness();try{
   const data=payload();data.order.qty='10';const saved=await h.service().create(data);await markClaude(h,saved.intent);const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});assert.equal(result.intent.state,'ACKNOWLEDGED');
   const order=[...h.state.sent.values()][0];Object.assign(order,{status:'canceled'});h.state.now=TRANSITION_END;await h.service().reconcileAll();await h.service().maintainProtection();
-  const context=await h.service().context(['MSFT']);assert.equal(context.limits.dailyTurnoverPercent,50);assert.equal(context.drafting.turnover.spent,'1000.00');assert.equal(context.drafting.turnover.remaining,'4000.00');assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
+  const context=await h.service().context(['MSFT']);assert.equal(context.limits.dailyTurnoverPercent,150);assert.equal(context.drafting.turnover.spent,'1000.00');assert.equal(context.drafting.turnover.remaining,'14000.00');assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
  }finally{h.close();}
 });
 test('draft transition inventory checks preserve nine-decimal broker quantities',async()=>{
@@ -119,8 +119,15 @@ test('transition fills remain lookup-reconcilable and protected after expiry wit
  const h=await transitionHarness(TRANSITION_END-1000);try{
   const saved=await h.service().create(payload()),submitted=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
   Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];h.state.now=TRANSITION_END;delete h.env.LIVE_TRANSITION_CONFIG;
-  await h.service().reconcileAll();assert.ok(h.calls.filter(c=>c.method==='lookup').every(c=>!c.privileged));const maintained=await h.service().maintainProtection();assert.equal(maintained.healthy,true);assert.equal(maintained.protection.state,'ACKNOWLEDGED');
-  const stops=[...h.state.sent.values()].filter(order=>order.type==='stop');assert.equal(stops.length,1);assert.equal(stops[0].qty,'1');assert.equal(stops[0].stop_price,'95.00');assert.equal(stops[0].time_in_force,'gtc');assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
+  // Reconciliation now attaches the exit as soon as it observes the fill,
+  // rather than leaving the position bare until the next protection cron.
+  await h.service().reconcileAll();
+  const stops=[...h.state.sent.values()].filter(order=>order.type==='stop');assert.equal(stops.length,1);assert.equal(stops[0].qty,'1');assert.equal(stops[0].stop_price,'95.00');assert.equal(stops[0].time_in_force,'gtc');
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,1,'the entry is still the only discretionary submission');
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+  // The cron remains the fallback and is idempotent: running it finds the exit
+  // already in place and submits nothing further.
+  const maintained=await h.service().maintainProtection();assert.equal(maintained.healthy,true);
   await h.service().maintainProtection();assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
  }finally{h.close();}
 });
@@ -495,7 +502,7 @@ test('daily reference survives service recreation and prevents a rising market f
   // the doubled 20000 equity: a rising market cannot expand the daily budget.
   const context=await h.service().context(['MSFT']);
   assert.equal(context.drafting.turnover.referenceEquity,'10000.00');
-  assert.equal(context.drafting.turnover.released,'5000.00');
+  assert.equal(context.drafting.turnover.released,'15000.00');
   assert.equal((await h.db.prepare('SELECT reference_equity FROM live_daily_reference').first()).reference_equity,'10000');
   assert.equal(h.writes().filter(c=>c.method==='POST').length,2);
  }finally{h.close();}
@@ -562,19 +569,26 @@ test('favorable sell fills charge actual gross turnover before a later reviewed 
  const h=harness({now:Date.parse('2026-11-16T15:20:00Z'),positions:[{symbol:'AAPL',qty:'2',qty_available:'2',market_value:'202'}]});try{
   // Bid 100 also satisfies the exact reviewed sell limit; actual execution can improve it.
   const make=h.service;const original=h.state.now;
-  h.state.account.equity='480';
+  h.state.account.equity='1200';
   await make().activate();
   const sale=payload();sale.order={...sale.order,side:'sell',qty:'2',limitPrice:'99.99'};delete sale.protection;
   const first=await make().create(sale);await markClaude(h,first.intent);await make().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
   for(const value of h.state.sent.values())Object.assign(value,{status:'filled',filled_qty:'2',filled_avg_price:'101'});
   await make().reconcileAll();h.state.now=original+11*60000;h.state.positions=[];await make().reconcileAll();await make().maintainProtection();
-  // Equity 480 gives a flat released allowance of240. The reviewed sell was
-  // 199.98, so reviewed+40 = 239.98 would fit; the actual improved 202 fill
-  // +40 = 242 must still exceed the same budget.
+  // The reviewed sell was 2 x 99.99 = 199.98 but it actually filled at 101, so
+  // 202 left the account. Turnover must charge the larger figure it observed,
+  // never the smaller one it approved: that is the whole property here.
+  const charged=await make().context(['MSFT']);
+  assert.equal(charged.drafting.turnover.spent,'202.00');
+  assert.equal(charged.drafting.turnover.referenceEquity,'1200.00');
+  assert.equal(charged.drafting.turnover.released,'1800.00');
+  assert.equal(charged.drafting.turnover.remaining,'1598.00');
+  // A later reviewed order is then judged against the reduced remainder.
   const buy=payload();buy.order={...buy.order,symbol:'MSFT',qty:'1',limitPrice:'40.00'};buy.protection.stopPrice='38.00';h.state.quotePrice={MSFT:40};buy.rationale='Independent second reviewed trade.';
   const next=await make().create(buy);await markClaude(h,next.intent);const result=await make().decide(next.intent.id,{decision:'approve',payloadHash:next.intent.payloadHash});
-  assert.equal(result.intent.state,'REJECTED');assert.equal(result.intent.reason,'TURNOVER_LIMIT');
-  assert.equal(h.writes().filter(c=>c.method==='POST').length,1);
+  assert.equal(result.intent.state,'ACKNOWLEDGED');
+  assert.equal((await make().context(['MSFT'])).drafting.turnover.spent,'242.00','the new order adds its own reviewed notional');
+  assert.equal(h.writes().filter(c=>c.method==='POST').length,2);
  }finally{h.close();}
 });
 test('explicit pause is durable and blocks approvals while lookup-only recovery remains available',async()=>{
@@ -610,15 +624,15 @@ test('context exposes released budget, policy classifications and precise native
  }finally{h.close();}
 });
 
-test('drafting and approval share one flat50% release, bounded per order by that release',async()=>{
+test('drafting and approval share one flat150% release, bounded per order by that release',async()=>{
  // released is identical at every in-window time: no drip. The daily release is
- // now 5000 while the per-name cap is 3500, so the per-name cap is the smaller
+ // now 15000 while the per-name cap is 3500, so the per-name cap is the smaller
  // bound and buyMaximumNotional tracks that instead.
  const rows=[
   ['2026-11-16T14:44:00Z','2026-11-16T21:00:00Z','0.00','0.00'],
-  ['2026-11-16T14:45:00Z','2026-11-16T21:00:00Z','5000.00','3500.00'],
-  ['2026-11-16T17:37:30Z','2026-11-16T21:00:00Z','5000.00','3500.00'],
-  ['2026-11-16T16:07:30Z','2026-11-16T18:00:00Z','5000.00','3500.00'],
+  ['2026-11-16T14:45:00Z','2026-11-16T21:00:00Z','15000.00','3500.00'],
+  ['2026-11-16T17:37:30Z','2026-11-16T21:00:00Z','15000.00','3500.00'],
+  ['2026-11-16T16:07:30Z','2026-11-16T18:00:00Z','15000.00','3500.00'],
   ['2026-11-16T20:30:00Z','2026-11-16T21:00:00Z','0.00','0.00'],
   ['2026-11-16T17:30:00Z','2026-11-16T18:00:00Z','0.00','0.00']
  ];
@@ -880,10 +894,13 @@ test('a future-dated protective fill still fails pacing after the exclusion',asy
 test('the daily turnover allowance paces Claude orders only, not the owner\'s own tickets',async()=>{
  const h=harness();try{
   await h.service().activate();
-  // Exhaust the allowance with Claude orders. No single order can do it now:
-  // the 35% per-name cap (3500) binds before the 50% daily release (5000), so
-  // spending the whole budget takes two names. Both are settled between
-  // approvals so each is judged on turnover rather than on an open order.
+  // At a 150% release against a 35% per-name cap and a 90% gross cap, entries
+  // alone can no longer exhaust the allowance: the gross cap binds first. That
+  // is the point of the raise, and it means the property this test exists for
+  // is the ACCOUNTING -- Claude's orders consume the allowance and the owner's
+  // do not -- rather than a refusal that entries can no longer provoke. The
+  // refusal itself is covered against the risk policy directly in
+  // tests/live-risk.mjs, where the spend can be set without trading into it.
   const positions=[];
   const spend=async(symbol,qty,rationale)=>{
    const data=payload();data.order={...data.order,symbol,qty,limitPrice:'100.00'};data.rationale=rationale;
@@ -897,20 +914,18 @@ test('the daily turnover allowance paces Claude orders only, not the owner\'s ow
    for(let pass=0;pass<4;pass++)await h.service().maintainProtection();
    return result.intent;
   };
-  await spend('AAPL','35','First reviewed trade exhausting the per-name cap.');
-  assert.equal((await h.service().context(['JPM'])).drafting.turnover.remaining,'1500.00');
-  await spend('MSFT','15','Second reviewed trade exhausting the daily release.');
-  assert.equal((await h.service().context(['JPM'])).drafting.turnover.remaining,'0.00');
-  // A further Claude order is now capped. JPM is in another sector, so the
-  // turnover allowance is unambiguously what refuses it.
-  const more=payload();more.order={...more.order,symbol:'JPM',qty:'1',limitPrice:'100.00'};
-  const blocked=await h.service().create(more);await markClaude(h,blocked.intent);
-  const refused=await h.service().decide(blocked.intent.id,{decision:'approve',payloadHash:blocked.intent.payloadHash});
-  assert.equal(refused.intent.state,'REJECTED');assert.equal(refused.intent.reason,'TURNOVER_LIMIT');
-  // The owner's own ticket, written and approved by hand, is not.
+  await spend('AAPL','35','First reviewed trade charged to the allowance.');
+  assert.equal((await h.service().context(['JPM'])).drafting.turnover.spent,'3500.00');
+  assert.equal((await h.service().context(['JPM'])).drafting.turnover.remaining,'11500.00');
+  await spend('MSFT','15','Second reviewed trade charged to the allowance.');
+  assert.equal((await h.service().context(['JPM'])).drafting.turnover.spent,'5000.00');
+  assert.equal((await h.service().context(['JPM'])).drafting.turnover.remaining,'10000.00');
+  // The owner's own ticket, written and approved by hand, is outside the
+  // allowance entirely: it executes and it charges nothing to it.
   const mine=payload();mine.order={...mine.order,symbol:'XOM',qty:'1',limitPrice:'100.00'};
   const manual=await h.service().create(mine);
   assert.equal((await h.service().decide(manual.intent.id,{decision:'approve',payloadHash:manual.intent.payloadHash})).intent.state,'ACKNOWLEDGED');
+  assert.equal((await h.service().context(['JPM'])).drafting.turnover.spent,'5000.00','an owner ticket spends none of it');
  }finally{h.close();}
 });
 
@@ -1040,7 +1055,7 @@ test('the resting allowance is reported separately from same-session turnover',a
   assert.equal(context.drafting.resting.poolFull,false);
   assert.equal(context.drafting.resting.allowance.released,'3000.00');
   assert.equal(context.drafting.resting.allowance.remaining,'3000.00');
-  assert.equal(context.drafting.turnover.released,'5000.00');
+  assert.equal(context.drafting.turnover.released,'15000.00');
   // Both are bounded by the 35% per-name cap here rather than by their
   // allowances, which is what makes the two allowances comparable at all.
   assert.equal(context.drafting.symbols[0].restingBuyMaximumNotional,'3000.00','bounded by the 30% resting allowance');

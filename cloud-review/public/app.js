@@ -1343,10 +1343,15 @@ function validTradePayload(payload) {
 
 function validTradeProtection(payload) {
   const p=payload?.protection;
+  const keys=p?Object.keys(p):[];
   return payload?.order?.side==='buy' && /^[1-9]\d*$/.test(payload.order.qty)
-    && p && Object.keys(p).length===4 && p.type==='stop' && p.timeInForce==='gtc' && p.extendedHours===false
-    && tradePrice(p.stopPrice) && Number(p.stopPrice)<Number(payload.order.limitPrice);
+    && p && keys.length>=4 && keys.length<=5 && p.type==='stop' && p.timeInForce==='gtc' && p.extendedHours===false
+    && tradePrice(p.stopPrice) && Number(p.stopPrice)<Number(payload.order.limitPrice)
+    && (keys.length===4 || (p.takeProfitPrice!==undefined && tradePrice(p.takeProfitPrice) && Number(p.takeProfitPrice)>Number(payload.order.limitPrice)));
 }
+// An exit pair sells at the target or the stop, whichever the market reaches
+// first, with no further approval. The card has to say so in those words.
+const exitPair=intent=>intent?.payload?.protection?.takeProfitPrice!==undefined;
 function validManualPayload(payload){
  const order=payload?.order;
  return order&&typeof order.symbol==='string'&&/^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol)
@@ -1396,7 +1401,7 @@ function sameTradePayload(left, right) {
 function sameManualOrder(left,right){
  return ['symbol','side','qty','limitPrice','timeInForce'].every(key=>left.order[key]===right.order[key])
   && left.restUntil===right.restUntil
-  && ['type','stopPrice','timeInForce','extendedHours'].every(key=>left.protection?.[key]===right.protection?.[key]);
+  && ['type','stopPrice','timeInForce','extendedHours','takeProfitPrice'].every(key=>left.protection?.[key]===right.protection?.[key]);
 }
 // A resting card is one the broker will hold across sessions. Nothing else
 // about review changes, so this is the only place the distinction is drawn.
@@ -1602,6 +1607,11 @@ function tradeCard(intent) {
   } else detail(details, 'Order terms', 'DAY limit · Regular session');
   if(validTradeProtection(intent.payload)){
     detail(details,'Approved protective trigger',`USD ${intent.payload.protection.stopPrice} · GTC sell stop`);
+    if(exitPair(intent)){
+      detail(details,'Approved take-profit',`USD ${intent.payload.protection.takeProfitPrice} · GTC sell limit`);
+      const limit=Number(order.limitPrice),target=Number(intent.payload.protection.takeProfitPrice),stop=Number(intent.payload.protection.stopPrice);
+      detail(details,'Exit pair',`+${((target-limit)/limit*100).toFixed(2)}% target against −${((limit-stop)/limit*100).toFixed(2)}% stop · reward:risk ${((target-limit)/(limit-stop)).toFixed(2)}:1`);
+    }
     detail(details,'Protective quantity','Confirmed purchased whole shares only');
   }
   card.append(details);
@@ -1610,6 +1620,7 @@ function tradeCard(intent) {
   else card.append(element('p','tiny-note','Owner-entered manual order. Review the exact terms before sending.'));
   const supporting=element('details','trade-supporting');supporting.append(element('summary','',hasResearch?'Risks, sources and checks':'Order checks'));
   if(hasResearch)supporting.append(reviewText('Risks',intent.payload.risk,true));
+  if(exitPair(intent))card.append(element('p','proposal-disclaimer','Your approval also authorizes a one-cancels-other exit pair after confirmed whole-share fills: Alpaca holds the take-profit limit and the stop together and cancels whichever does not fill. It can sell on any session, including this one, at either price without a further approval or any fresh check. In a fast market both sides can fill before the cancellation lands.'));
   if(validTradeProtection(intent.payload))card.append(element('p','proposal-disclaimer','Your approval also authorizes separate GTC sell stop orders at this exact trigger after confirmed whole-share fills. Protection is not active during the delay before Alpaca accepts the stop. Stops trigger during regular hours and become market orders; the sale price can be worse than the trigger. Broker expiry limits apply. An earlier discretionary exit requires another approval.'));
   else if(order.side==='buy')card.append(element('p','proposal-disclaimer','A protective stop was not approved in this older review. Decline and request a new protected buy review.'));
   const sources = element('ul', 'research-sources');

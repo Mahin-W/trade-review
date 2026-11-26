@@ -36,7 +36,7 @@ function fillCents(filled,average){
 function child(row){
   if(!row)return null;
   return {id:row.id,parentId:row.parent_id,parentPayloadHash:row.parent_payload_hash,owner:row.owner,accountId:row.account_id,fromQty:row.from_qty,toQty:row.to_qty,qty:row.qty,
-    symbol:row.symbol,stopPrice:row.stop_price,clientOrderId:row.client_order_id,state:row.state,dispatchStartedAt:row.dispatch_started_at,
+    symbol:row.symbol,stopPrice:row.stop_price,takeProfitPrice:row.take_profit_price??null,clientOrderId:row.client_order_id,state:row.state,dispatchStartedAt:row.dispatch_started_at,
     brokerOrderId:row.broker_order_id,brokerStatus:row.broker_status,reason:row.reason,filledQty:row.filled_qty,reservedQty:row.reserved_qty,
     filledAveragePrice:row.filled_average_price,filledNotionalCents:row.filled_notional_cents,lastFillAt:row.last_fill_at,
     createdAt:row.created_at,updatedAt:row.updated_at,lastCheckedAt:row.last_checked_at};
@@ -56,11 +56,18 @@ function protectedBuy(item){
   if(item?.mode!=='live'||o?.side!=='buy'||!p)return false;
   // A resting buy is protected on the same terms; only its own life differs, so
   // a GTC entry that fills days later still demands its exact reviewed stop.
+  // The optional fifth key is a take-profit, which adds an upper exit leg; the
+  // stop below is required either way and is never the optional half.
+  const keys=Object.keys(p);
   if(!/^[1-9]\d{0,8}$/.test(o.qty)||! /^[A-Z][A-Z0-9.-]{0,14}$/.test(o.symbol)||!['day','gtc'].includes(o.timeInForce)
-    ||Object.keys(p).length!==4||p.type!=='stop'||p.timeInForce!=='gtc'||p.extendedHours!==false)return false;
+    ||keys.length<4||keys.length>5||p.type!=='stop'||p.timeInForce!=='gtc'||p.extendedHours!==false
+    ||(keys.length===5&&!Object.hasOwn(p,'takeProfitPrice')))return false;
   try{
     const stop=decimal(p.stopPrice,4),limit=decimal(o.limitPrice,4);
-    return stop>0n&&stop<limit&&(stop<10000n||(p.stopPrice.split('.')[1]?.length??0)<=2);
+    if(!(stop>0n&&stop<limit&&(stop<10000n||(p.stopPrice.split('.')[1]?.length??0)<=2)))return false;
+    if(!Object.hasOwn(p,'takeProfitPrice'))return true;
+    const target=decimal(p.takeProfitPrice,4);
+    return target>limit&&(target<10000n||(p.takeProfitPrice.split('.')[1]?.length??0)<=2);
   }catch{return false;}
 }
 async function verifiedParent(item){
@@ -106,8 +113,8 @@ export function createProtectionStore(db,{accountId,owner='owner',now=()=>Date.n
       if(to<=from)return null;
       const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(`protective-stop-v1:${item.payloadHash}:${from}:${to}`)));
       const clientId='trp-'+Array.from(digest,v=>v.toString(16).padStart(2,'0')).join('').slice(0,40),id=crypto.randomUUID(),at=instant(now());
-      const row=await db.prepare(`INSERT INTO trade_protective_orders(id,parent_id,owner,account_id,from_qty,to_qty,qty,symbol,stop_price,client_order_id,state,reserved_qty,created_at,updated_at,last_checked_at)
-        SELECT ?,t.id,t.owner,t.account_id,?,?,?,json_extract(t.payload,'$.order.symbol'),json_extract(t.payload,'$.protection.stopPrice'),?,'CLAIMED',?,?,?,?
+      const row=await db.prepare(`INSERT INTO trade_protective_orders(id,parent_id,owner,account_id,from_qty,to_qty,qty,symbol,stop_price,take_profit_price,client_order_id,state,reserved_qty,created_at,updated_at,last_checked_at)
+        SELECT ?,t.id,t.owner,t.account_id,?,?,?,json_extract(t.payload,'$.order.symbol'),json_extract(t.payload,'$.protection.stopPrice'),json_extract(t.payload,'$.protection.takeProfitPrice'),?,'CLAIMED',?,?,?,?
         FROM trade_intents t WHERE t.id=? AND t.owner=? AND t.account_id=? AND t.mode='live' AND t.payload_hash=?
         AND CAST(t.filled_qty AS INTEGER)>=? AND t.client_order_id IS NOT NULL
         AND t.state IN ('UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED')

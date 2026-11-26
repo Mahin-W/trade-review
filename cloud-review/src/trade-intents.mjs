@@ -180,12 +180,17 @@ export function meetsMinimumBuy(order) {
 // 2% of the reviewed limit. Chosen as the loosest value that still rejects a
 // stop inside a liquid name's normal daily range.
 export const MIN_STOP_DISTANCE_BASIS_POINTS=200;
+// A take-profit closer than this to the entry is not a target, it is a round
+// trip waiting to happen on ordinary noise: the exit pair would fill almost at
+// once and give the spread back on both sides. One percent is the floor, not a
+// recommendation; the distance that suits the name is the model's judgement.
+export const MIN_TAKE_PROFIT_BASIS_POINTS=100;
 export function validateProtectivePlan(payload,{required=true}={}) {
   const order=payload?.order;tradeOrderAmounts(order);
   const plan=payload.protection;
   if(order.side==='sell'){if(plan!==undefined)bad('A sell cannot attach a new protective stop.');return null;}
   if(plan===undefined){if(required)bad('A buy requires an exact reviewed protective stop.');return null;}
-  shape(plan,['type','stopPrice','timeInForce','extendedHours']);
+  shape(plan,['type','stopPrice','timeInForce','extendedHours'],['takeProfitPrice']);
   if(plan.type!=='stop'||plan.timeInForce!=='gtc'||plan.extendedHours!==false)bad('Only a regular-session GTC stop-market is supported.');
   if(!/^[1-9]\d{0,8}$/.test(order.qty))bad('Protected new buys require whole shares.');
   const price=decimalUnits(plan.stopPrice,4),limit=decimalUnits(order.limitPrice,4);
@@ -196,7 +201,14 @@ export function validateProtectivePlan(payload,{required=true}={}) {
   // floor, not a target; sizing from the name's own volatility is the model's
   // job and lives in the scheduled-task prompts.
   if(limit-price<(limit*BigInt(MIN_STOP_DISTANCE_BASIS_POINTS))/10000n)bad(`The exact stop must sit at least ${MIN_STOP_DISTANCE_BASIS_POINTS/100}% below the buy limit.`);
-  return {type:'stop',stopPrice:plan.stopPrice,timeInForce:'gtc',extendedHours:false};
+  // The optional half. Its presence turns the exit into a one-cancels-other
+  // pair at the broker; its absence leaves exactly the stop that was always
+  // there. The stop is never the optional half.
+  if(!own(plan,'takeProfitPrice'))return {type:'stop',stopPrice:plan.stopPrice,timeInForce:'gtc',extendedHours:false};
+  const target=decimalUnits(plan.takeProfitPrice,4);
+  if(target<=limit||(target>=10000n&&(plan.takeProfitPrice.split('.')[1]?.length??0)>2))bad('The exact take-profit must have supported precision and be above the buy limit.');
+  if(target-limit<(limit*BigInt(MIN_TAKE_PROFIT_BASIS_POINTS))/10000n)bad(`The exact take-profit must sit at least ${MIN_TAKE_PROFIT_BASIS_POINTS/100}% above the buy limit.`);
+  return {type:'stop',stopPrice:plan.stopPrice,timeInForce:'gtc',extendedHours:false,takeProfitPrice:plan.takeProfitPrice};
 }
 
 function validatePayload(input) {

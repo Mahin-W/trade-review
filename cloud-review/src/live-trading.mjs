@@ -117,6 +117,17 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    async canSubmit(child){requireGates();if(!activeRow(await activation(),time()))fail('ACTIVATION_REQUIRED');const issue=await env.DB.prepare("SELECT a.id FROM trade_execution_audits a WHERE a.intent_id=? AND a.discrepancy=1 AND NOT EXISTS(SELECT 1 FROM trade_operator_actions o WHERE o.id='audit:'||a.id) LIMIT 1").bind(child.parentId).first();if(issue)fail('EXECUTION_DISCREPANCY');}});
  }
  async function maintainProtection(){if(!configured())return {processed:false,protection:null,healthy:false,unresolvedProtection:1};return protectionCoordinator().maintain();}
+ // A confirmed buy fill is the moment the position becomes exposed. Waiting for
+ // the five-minute protection cron leaves it with neither a stop nor a target
+ // for up to five minutes, which is most of a day trade. This attaches the exit
+ // immediately instead; the cron stays exactly as it was and remains the
+ // fallback, so a failure here costs latency and never coverage. It is
+ // best-effort by construction: the durable approval result must never depend
+ // on it, so every outcome is swallowed.
+ async function attachExitNow(intent){
+  if(intent?.payload?.order?.side!=='buy'||!(intent.filledQty>0))return;
+  try{await maintainProtection();}catch{/* The cron reattempts on its own schedule. */}
+ }
  async function cancelProtection(id,input){
   exactInput(input,['payloadHash','protectionId']);const intent=await owned(id,input.payloadHash),coordinator=protectionCoordinator();
   let child=await coordinator.store.get(input.protectionId);if(!child||child.parentId!==id)fail('NOT_FOUND',404);
@@ -129,7 +140,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   child=await coordinator.reconcile(child);
   return {intent,protection:safeChild(child),cancel:{requested:Boolean(claimed),confirmed:child.state==='CANCELED'},trading:await status()};
  }
- function safeChild(c){return Object.fromEntries(['id','parentId','parentPayloadHash','symbol','qty','stopPrice','state','filledQty','filledAveragePrice','lastFillAt','reservedQty','brokerStatus','reason','createdAt','updatedAt','dispatchStartedAt'].map(k=>[k,c[k]]));}
+ function safeChild(c){return Object.fromEntries(['id','parentId','parentPayloadHash','symbol','qty','stopPrice','takeProfitPrice','state','filledQty','filledAveragePrice','lastFillAt','reservedQty','brokerStatus','reason','createdAt','updatedAt','dispatchStartedAt'].map(k=>[k,c[k]]));}
  async function status(){
   const at=time(),blockReasons=gates(at);let requiresCashOnlyActivation=true,critical={monitoringReady:false,paused:false,executionDiscrepancy:false},protection={protectionReady:false,unresolvedProtection:0};
   if(configured()){
@@ -231,42 +242,14 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   return {referenceEquity:decimal(reference?.reference_equity),spent:Number(used)/100,protectiveSpent:Number(protectiveNotional)/100,
    restingSpent:Number(restingUsed)/100,restingCommitted:Number(restingCommitted)/100,lastApprovalAt,pacedByTurnover:claudeRows.results.length>0};
  }
- // Day-trade history comes from the broker, never the journal. A trade the
- // owner made directly in Alpaca counts against the same regulatory limit and
- // the journal cannot see it, and a protective stop that fired closes a
- // position just as a chosen exit does. One bounded closed-order read covers
- // every source. The window is calendar days rather than the rule's five
- // business days, so it spans at least that much and over-counts across a
- // holiday: erring toward refusing a trade, never toward permitting one.
- async function dayTradeHistory(symbols,at,selected){
-  const since=new Date(at-selected.dayTradeWindowDays*86400000).toISOString();
-  let orders;
-  try{orders=await client().getOrders({status:'closed',after:since,limit:500});}
-  catch{fail('DAY_TRADE_HISTORY_UNAVAILABLE',503);}
-  if(!Array.isArray(orders)||orders.length>=500)fail('DAY_TRADE_HISTORY_INCOMPLETE',503);
-  const today=easternParts(at).date,sessions=new Map(),sameSession=new Map();
-  for(const order of orders){
-   if(!order||typeof order.symbol!=='string'||!['buy','sell'].includes(order.side))continue;
-   const filled=Number(order.filled_qty);
-   if(!Number.isFinite(filled)||filled<=0)continue;
-   const stamp=Date.parse(order.filled_at??order.updated_at??'');
-   if(!Number.isFinite(stamp)||stamp>at+60000)fail('DAY_TRADE_HISTORY_INVALID');
-   const date=easternParts(stamp).date,key=`${date}|${order.symbol}`;
-   const entry=sessions.get(key)??{buy:0,sell:0};entry[order.side]++;sessions.set(key,entry);
-   if(date===today){const flags=sameSession.get(order.symbol)??{boughtToday:false,soldToday:false};
-    if(order.side==='buy')flags.boughtToday=true;else flags.soldToday=true;sameSession.set(order.symbol,flags);}
-  }
-  // A round trip needs one of each, so the pairs in a symbol-session are what
-  // the rule counts, not the raw number of fills.
-  let used=0;for(const entry of sessions.values())used+=Math.min(entry.buy,entry.sell);
-  const perSymbol={};
-  for(const name of symbols)perSymbol[name]=sameSession.get(name)??{boughtToday:false,soldToday:false};
-  return {used,limit:selected.dayTradeLimit,remaining:Math.max(0,selected.dayTradeLimit-used),
-   equityFloor:selected.dayTradeEquityFloor,perSymbol};
- }
  // The journal's own record of which open broker orders it placed and still
  // owns. The risk check needs this to tell a reviewed resting order apart from
  // a foreign one, and it must never be derived from what the broker reports.
+ async function protectiveExitIds(){
+  const children=await protectionStore().list();
+  return children.filter(child=>child.takeProfitPrice!=null&&child.clientOrderId&&
+   ['CLAIMED','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)).map(child=>child.clientOrderId);
+ }
  async function restingOrderIds(){
   const rows=await env.DB.prepare("SELECT client_order_id FROM trade_intents WHERE account_id=? AND mode='live' AND resting=1 AND client_order_id IS NOT NULL AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED') ORDER BY created_at,id LIMIT ?")
    .bind(env.ALPACA_EXPECTED_ACCOUNT_ID,RESTING_POOL_LIMIT+2).all();
@@ -294,7 +277,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     return {...after,asset,quote:quotes[symbol],clock,configuration,mode:'live',capturedAt:new Date(started).toISOString(),coherent:true,writerVerified:true};
    }};
   return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,now,
-   async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.dayTrades=(history=>({...history,...history.perSymbol[input.intent.payload.order.symbol]}))(await dayTradeHistory([input.intent.payload.order.symbol],input.now,effectiveLivePolicy(env,input.now)));if(input.intent.payload.order.side==='buy')input.snapshot.protectionReady=(await protectionState(input.snapshot.orders)).protectionReady;requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
+   async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.protectiveExitClientOrderIds=await protectiveExitIds();if(input.intent.payload.order.side==='buy')input.snapshot.protectionReady=(await protectionState(input.snapshot.orders)).protectionReady;requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
  }
  async function recoveryJournal(intent){
   if(intent.accountId!==env.ALPACA_EXPECTED_ACCOUNT_ID||intent.mode!=='live')fail('WRONG_ACCOUNT');
@@ -304,7 +287,14 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   if(!configured())return {intents:[],audits:[]};
   try{
    const journal=store(),active=await journal.listActiveIntents(),intents=[],audits=[];
-   for(const intent of active)intents.push(await engine(await recoveryJournal(intent)).reconcile(intent.id));
+   for(const intent of active){
+    const before=intent.filledQty,reconciled=await engine(await recoveryJournal(intent)).reconcile(intent.id);
+    intents.push(reconciled);
+    // A fill first seen by reconciliation gets the same immediate attach a fill
+    // seen at approval does: a resting order that fills days later is exposed
+    // in exactly the same way.
+    if(reconciled?.filledQty>before)await attachExitNow(reconciled);
+   }
    // Alpaca holds a GTC order for months, so the owner's approved expiry is
    // only real if this withdraws the order. The cancel is retried on every
    // cycle while the order is still open past its expiry, because a single
@@ -436,7 +426,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   const currentPolicy=policy();if(input.decision==='approve'&&intent.policyVersion!==currentPolicy.version)fail('POLICY_CHANGED');
   try{intent=await store(currentPolicy).decideExplicit(id,{...input,reviewerId:OWNER,now:time()});}
   catch(error){const current=await journal.getIntent(id,{now:time()});if(repeat(current))return {intent:current,trading:await status()};throw error;}
-  if(input.decision==='approve')intent=await engine(journal,true).execute(id);
+  if(input.decision==='approve'){intent=await engine(journal,true).execute(id);await attachExitNow(intent);}
   return {intent,trading:await status()};
  }
  function protectionSummary(positions,orders){
@@ -444,22 +434,23 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   const quantity=value=>{const tail=String(value%1000000000n).padStart(9,'0').replace(/0+$/,'');return String(value/1000000000n)+(tail?'.'+tail:'');};
   return {automaticNewPositionProtection:true,guaranteedFill:false,positions:positions.map(p=>{
    let protectedUnits=0n,heldUnits=0n,unknown=false;const types=new Set();
-   try{heldUnits=units(p.qty);for(const order of orders.filter(o=>o.symbol===p.symbol&&o.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(o.type))){
+   // A reviewed exit pair protects through its stop leg, which the broker
+   // reports as a child of an order whose own type is 'limit'. Counting only
+   // top-level stop types would report a bracketed position as uncovered.
+   const exits=orders.flatMap(o=>o.side==='sell'&&o.order_class==='oco'&&Array.isArray(o.legs)?o.legs.filter(leg=>leg&&leg.stop_price!=null):[]);
+   try{heldUnits=units(p.qty);for(const order of [...orders,...exits].filter(o=>o.symbol===p.symbol&&o.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(o.type))){
     if(!['new','accepted','partially_filled','pending_new'].includes(order.status)){unknown=true;continue;}
     const total=units(order.qty),filled=units(order.filled_qty);if(filled>total)throw Error('quantity');protectedUnits+=total-filled;types.add(order.type);
    }if(protectedUnits>heldUnits)unknown=true;}catch{unknown=true;}
    return {symbol:p.symbol,heldQty:p.qty,protectedQty:unknown?null:quantity(protectedUnits),unprotectedQty:unknown?null:quantity(heldUnits-protectedUnits),coverage:unknown?'unknown':protectedUnits===0n?'none':protectedUnits<heldUnits?'partial':'full',orderTypes:[...types].sort(),guaranteedFill:false};
   })};
  }
- async function draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,dayTrades},at,selected){
+ async function draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,protectiveExits=[]},at,selected){
   const current=await pacing({id:''},{account,capturedAt:new Date(at).toISOString()},at),equity=Number(decimal(account.equity));
   const {referenceEquity:reference,inWindow,released,remaining,sliceMaximum}=livePacingAllowance({equity,referenceEquity:current.referenceEquity,spent:current.spent,clock,now:at,policy:selected}),buffer=Math.max(5,equity*.005);
   const rest=liveRestingAllowance({referenceEquity:reference,spent:current.restingSpent,committed:current.restingCommitted,policy:selected});
   const restingOpen=active.filter(intent=>intent.resting),restingIds=new Set(restingOpen.map(intent=>intent.clientOrderId));
   const restingPoolFull=restingOpen.length>=selected.restingPoolLimit;
-  // Below the equity floor the pattern-day-trader rule binds, and a new buy
-  // needs headroom because its own protective stop can close it the same day.
-  const dayTradeBound=equity<selected.dayTradeEquityFloor&&dayTrades.remaining<=0;
   const cash=Math.max(0,Math.floor(Math.min(Number(decimal(account.cash)),Number(decimal(account.non_marginable_buying_power)))*100)/100-buffer);
   const money=value=>(Math.floor(Math.max(0,value)*100+1e-7)/100).toFixed(2);
   const spacing=liveApprovalSpacingMinutes(selected);
@@ -472,12 +463,14 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   if(active.some(intent=>!intent.resting))blockers.push('ACTIVE_ORDER');
   if(!trading.protectionReady)blockers.push('PROTECTION_UNRESOLVED');
   if(configuration.suspend_trade===true)blockers.push('TRADING_SUSPENDED');if(!eligibleLiveAccount(account)||!cashOnlyConfiguration(configuration))blockers.push('ACCOUNT_BLOCKED');
-  if(orders.some(o=>!(['new','accepted','partially_filled','pending_new'].includes(o.status)&&((o.type==='limit'&&restingIds.has(o.client_order_id))||(o.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(o.type))))))blockers.push('EXTERNAL_ORDER');
+  const exitIds=new Set(protectiveExits),working=['new','accepted','partially_filled','pending_new'];
+  const expected=o=>(o.type==='limit'&&restingIds.has(o.client_order_id)&&working.includes(o.status))
+   ||(o.side==='sell'&&o.order_class==='oco'&&exitIds.has(o.client_order_id)&&[...working,'held'].includes(o.status))
+   ||(o.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(o.type)&&working.includes(o.status));
+  if(orders.some(o=>!expected(o)))blockers.push('EXTERNAL_ORDER');
   let gross=0,unknown=0;const sectors=new Map();for(const p of positions){const value=Number(decimal(p.market_value));gross+=value;const sector=selected.allowedAssets[p.symbol]?.sector;if(sector)sectors.set(sector,(sectors.get(sector)||0)+value);else unknown+=value;}
   return {indicative:true,pendingDraftsReserveFunds:false,checkedAt:new Date(at).toISOString(),cashBuffer:money(buffer),cashAvailableAfterBuffer:money(cash),
    turnover:{referenceEquity:money(reference),spent:money(current.spent),protectiveExcluded:money(current.protectiveSpent),released:money(released),remaining:money(remaining),sliceMaximum:money(sliceMaximum),nextSubmissionAt:next},
-   dayTrades:{used:dayTrades.used,limit:dayTrades.limit,remaining:dayTrades.remaining,
-    equityFloor:money(dayTrades.equityFloor),ruleApplies:equity<selected.dayTradeEquityFloor},
    resting:{maxDays:selected.restingMaxDays,poolLimit:selected.restingPoolLimit,open:restingOpen.length,poolFull:restingPoolFull,
     allowance:{referenceEquity:money(reference),filledToday:money(current.restingSpent),committed:money(current.restingCommitted),released:money(rest.released),remaining:money(rest.remaining)}},
    // Means the same thing as the ACTIVE_ORDER blocker: one same-session order
@@ -497,8 +490,6 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
      catch(error){if(error.code!=='WIDE_QUOTE')throw error;}
     }
     if(orders.some(o=>o.symbol===symbol))reasons.push('PROTECTED_POSITION');if(configuration.closing_transactions_only===true)reasons.push('CLOSING_ONLY');
-    const session=dayTrades.perSymbol[symbol]??{boughtToday:false,soldToday:false};
-    if(dayTradeBound){reasons.push('DAY_TRADE_LIMIT');if(session.boughtToday)sellBlockers.push('DAY_TRADE_LIMIT');}
     if(selected.transition){const initial=selected.transition.inventory.find(row=>row.symbol===symbol);if(initial)reasons.push('TRANSITION_ORIGINAL_BUY');if(!transitionInventoryAllows(selected,symbol,position?.qty))sellBlockers.push('TRANSITION_INVENTORY');}
     const exposure=Math.min(cash,equity*selected.grossPercent/100-gross,equity*selected.namePercent/100-Number(position?.market_value??0),equity*selected.sectorPercent/100-(sectors.get(meta.sector)||0)-unknown);
     const headroom=Math.max(0,Math.min(exposure,remaining,sliceMaximum));
@@ -512,7 +503,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
  async function context(symbols=[]){
   if(!Array.isArray(symbols)||symbols.length>5||new Set(symbols).size!==symbols.length||symbols.some(symbol=>typeof symbol!=='string'||!Object.hasOwn(LIVE_POLICY.allowedAssets,symbol)))fail('INVALID_CONTEXT_SYMBOLS',400);
   const startedAt=time(),selected=effectiveLivePolicy(env,startedAt),read=client();
-  const [account,positions,clock,trading,orders,configuration,active,dayTrades]=await Promise.all([read.getAccount(),read.getPositions(),read.getClock(),status(),read.getOrders(),read.getAccountConfiguration(),store().listActiveIntents(),dayTradeHistory(symbols,startedAt,selected)]);
+  const [account,positions,clock,trading,orders,configuration,active,protectiveExits]=await Promise.all([read.getAccount(),read.getPositions(),read.getClock(),status(),read.getOrders(),read.getAccountConfiguration(),store().listActiveIntents(),protectiveExitIds()]);
   // Quote age is event time, so do not spend its short freshness window waiting
   // for unrelated broker/configuration reads.
   const quotes=symbols.length?await readCurrentQuotes(s=>read.getLatestQuotes(s),symbols,time):{};
@@ -529,7 +520,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   });
   const limits={};for(const key of ['grossPercent','namePercent','sectorPercent','dailyTurnoverPercent','slicePercent','minIntervalMinutes','openDelayMinutes','closeBufferMinutes'])limits[key]=selected[key];
   const output={canExecute:false,trading,asOf:clock.timestamp,cash:decimal(account.cash),equity:decimal(account.equity),positions:holdings,limits,
-   protection:{...protectionSummary(positions,orders),...await protectionState(orders)},drafting:await draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,dayTrades},time(),selected),
+   protection:{...protectionSummary(positions,orders),...await protectionState(orders)},drafting:await draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,protectiveExits},time(),selected),
    allowedSymbols:Object.keys(selected.allowedAssets).sort(),clock:{isOpen:clock.is_open,timestamp:clock.timestamp,nextOpen:clock.next_open,nextClose:clock.next_close},quotes:observations};
   requirePolicy(selected);
   const contextReceipt=await createContextProofStore(env.DB,{owner:OWNER,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,mode:'live',policyVersion:selected.version}).mint(output,{now:time(),startedAt});

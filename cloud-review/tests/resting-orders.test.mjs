@@ -223,8 +223,7 @@ function restingFixture(change={}){
    asset:{symbol:'AAPL',class:'us_equity',status:'active',tradable:true,fractionable:true,exchange:'NASDAQ'},
    // A resting buy waits below the market, so the quote sits above its limit.
    quote:{bp:105,ap:105.05,t:iso(riskNow)},
-   pacing:{referenceEquity:10000,spent:0,restingSpent:0,restingCommitted:0,lastApprovalAt:null},
-   dayTrades:{used:0,limit:3,remaining:3,equityFloor:25000,boughtToday:false,soldToday:false}},
+   pacing:{referenceEquity:10000,spent:0,restingSpent:0,restingCommitted:0,lastApprovalAt:null}},
   now:riskNow,...change};
 }
 const code=value=>error=>error.code===value;
@@ -256,12 +255,12 @@ test('a resting limit must wait away from the market instead of filling on arriv
 
 test('a resting order is charged to its own daily allowance and never to same-session turnover',()=>{
  assert.equal(risk.LIVE_POLICY.restingTurnoverPercent,30);
- assert.equal(risk.LIVE_POLICY.dailyTurnoverPercent,50);
+ assert.equal(risk.LIVE_POLICY.dailyTurnoverPercent,150);
  // Same-session turnover fully spent: a resting order is still admissible.
- const exhausted=restingFixture();exhausted.snapshot.pacing.spent=10000;
+ const exhausted=restingFixture();exhausted.snapshot.pacing.spent=20000;
  assert.doesNotThrow(()=>risk.validateLiveSnapshot(exhausted));
  // The same numbers block a same-session order, which proves the separation.
- const day=restingFixture();day.snapshot.pacing.spent=10000;
+ const day=restingFixture();day.snapshot.pacing.spent=20000;
  day.intent={...day.intent,resting:false,restUntil:null,
   payload:{...day.intent.payload,order:{...day.intent.payload.order,timeInForce:'day',limitPrice:'106.00'}}};
  delete day.intent.payload.restUntil;delete day.intent.approval.restUntil;

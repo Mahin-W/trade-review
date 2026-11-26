@@ -33,10 +33,14 @@ export const CASH_ONLY_ACTIVATION_VERSION='phone-live-v1-20261116';
 // on a small account; sectorPercent must stay above it or the sector cap would
 // bind first and silently reproduce the per-name block it replaces.
 //
-// dailyTurnoverPercent is 50 for short-horizon compounding: the allowance is
-// pacing, not a risk limit, and at 20% it had blocked exactly one card in the
-// seven sessions to 2026-11-25 while nine were refused for PRICE_MOVED. It is
-// raised to remove the ceiling rather than because the ceiling was the problem.
+// dailyTurnoverPercent is 150 because a same-day round trip spends the
+// allowance twice, once entering and once exiting. At 50 that was roughly three
+// round trips a day, which is a cap on day trading rather than pacing for it.
+// It stays finite as a circuit breaker: if anything ever loops, the account
+// stops rather than churns. It is pacing, not a risk limit, and it has almost
+// never been what blocked a card -- one of twenty-two in the seven sessions to
+// 2026-11-25, against nine refused for PRICE_MOVED. What actually bounds
+// profitable churn at this size is the IEX spread, which no setting can widen.
 // grossPercent is 90 rather than higher on purpose. Every point of gross is
 // cash that a resting buy cannot reserve, and a resting order holds its cash at
 // the broker for days, so being fully invested and waiting below the market are
@@ -49,9 +53,9 @@ export const CASH_ONLY_ACTIVATION_VERSION='phone-live-v1-20261116';
 // allowance and deliberately separate from it: a resting order competes for
 // neither the intraday pacing nor the capacity Claude needs to react today, and
 // is charged to the Eastern day it actually fills on.
-export const LIVE_POLICY=Object.freeze({version:'phone-live-v5-20261125',grossPercent:90,namePercent:35,sectorPercent:50,
+export const LIVE_POLICY=Object.freeze({version:'phone-live-v6-20261126',grossPercent:90,namePercent:35,sectorPercent:50,
  restingTurnoverPercent:30,restingMaxDays:RESTING_MAX_DAYS,restingPoolLimit:RESTING_POOL_LIMIT,
- dailyTurnoverPercent:50,initialTurnoverPercent:50,slicePercent:100,openDelayMinutes:15,closeBufferMinutes:30,minIntervalMinutes:0,
+ dailyTurnoverPercent:150,initialTurnoverPercent:150,slicePercent:100,openDelayMinutes:15,closeBufferMinutes:30,minIntervalMinutes:0,
  quoteMaxAgeMilliseconds:QUOTE_MAX_AGE_MS,systemMaxAgeMilliseconds:SYSTEM_MAX_AGE_MS,maxQuoteSpreadPercent:1,
  // A tiny leftover position can be permanently unsellable: on IEX an odd lot of
  // a high-priced name quotes several percent wide, so the 1% guard strands it.
@@ -66,11 +70,6 @@ export const LIVE_POLICY=Object.freeze({version:'phone-live-v5-20261125',grossPe
  // twice and must satisfy both: a percentage ceiling that still refuses a
  // broken book, and an absolute cost ceiling measured against the midpoint.
  dustExitMaxValue:60,dustExitSpreadPercent:25,dustExitMaxSpreadCost:4,
- // FINRA pattern-day-trader rule. This is a margin account held at 1x, not a
- // cash account, so settlement violations do not apply but PDT does: a fourth
- // day trade inside five business days flags the account while equity is under
- // the floor. The limit is the number permitted, so the fourth is refused.
- dayTradeLimit:3,dayTradeEquityFloor:25000,dayTradeWindowDays:7,
  allowedAssets:Object.freeze(assets)});
 const fail=(code,message)=>{const error=new ReviewError(409,message);error.code=code;throw error;};
 const check=(v,code,message)=>{if(!v)fail(code,message);};
@@ -222,9 +221,19 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  // list is the journal's own, never anything read back from the broker.
  const reviewedResting=new Set(Array.isArray(s.restingClientOrderIds)?s.restingClientOrderIds.filter(value=>typeof value==='string'):[]);
  check(reviewedResting.size<=(policy.restingPoolLimit??RESTING_POOL_LIMIT),'INVALID_DATA','Reviewed resting orders exceed the bounded pool.');
+ // A reviewed exit pair sits at the broker as a SELL LIMIT with the stop as its
+ // leg, so it matches none of the protective order types. Without naming the
+ // journal's own pairs here, attaching one would block every later trade.
+ const reviewedExits=new Set(Array.isArray(s.protectiveExitClientOrderIds)?s.protectiveExitClientOrderIds.filter(value=>typeof value==='string'):[]);
+ // 'held' is admissible only for an exit pair, whose take-profit parent waits
+ // in that state by design. A resting or native order in 'held' is unexplained.
+ const working=['new','accepted','partially_filled','pending_new'];
  for(const order of s.orders){
-  const resting=order.type==='limit'&&typeof order.client_order_id==='string'&&reviewedResting.has(order.client_order_id);
-  check((resting||(order.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(order.type)))&&['new','accepted','partially_filled','pending_new'].includes(order.status),'EXTERNAL_ORDER','An existing order must be resolved before another trade.');
+  const named=typeof order.client_order_id==='string';
+  const resting=order.type==='limit'&&named&&reviewedResting.has(order.client_order_id)&&working.includes(order.status);
+  const exitPair=order.side==='sell'&&order.order_class==='oco'&&named&&reviewedExits.has(order.client_order_id)&&[...working,'held'].includes(order.status);
+  const native=order.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(order.type)&&working.includes(order.status);
+  check(resting||exitPair||native,'EXTERNAL_ORDER','An existing order must be resolved before another trade.');
   // An open order of either kind already reserves this symbol's cash or shares
   // at the broker, so a second order on the same name is never admitted.
   check(order.symbol!==o.symbol,'PROTECTED_POSITION','An existing order already reserves this position; manage it in Alpaca before selling or adding.');
@@ -253,27 +262,14 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
   }
   check(qty<=(positions.get(o.symbol)?.available||0),'INSUFFICIENT_SHARES','The sell exceeds available shares; reserved shares and short sales are blocked.');
  }
- // FINRA counts a day trade as opening and closing the same security within one
- // session. This is a margin account held at 1x, not a cash account, so
- // settlement violations do not apply but the pattern-day-trader rule does:
- // below the equity floor a fourth day trade inside five business days flags
- // the account. The fourth is therefore refused outright.
- //
- // An exit of a position opened on an earlier day is never a day trade and is
- // never blocked here: whatever else is true, the account must always be able
- // to get out. A new buy does need headroom, because its own protective stop
- // can fire in the same session and complete the round trip without anyone
- // choosing to day trade.
- const dayTrades=s.dayTrades;
- check(dayTrades&&Number.isSafeInteger(dayTrades.used)&&dayTrades.used>=0&&
-  typeof dayTrades.boughtToday==='boolean'&&typeof dayTrades.soldToday==='boolean','DAY_TRADE_HISTORY_UNAVAILABLE','Day-trade history is unavailable.');
- if(equity<policy.dayTradeEquityFloor){
-  const completesRoundTrip=o.side==='sell'?dayTrades.boughtToday:dayTrades.soldToday;
-  if(completesRoundTrip||o.side==='buy'){
-   check(dayTrades.used<policy.dayTradeLimit,'DAY_TRADE_LIMIT',
-    `Only ${policy.dayTradeLimit} day trades are permitted in five business days while equity is under ${policy.dayTradeEquityFloor}; ${dayTrades.used} have already been used.`);
-  }
- }
+ // There is deliberately no day-trade count here. FINRA retired the
+ // pattern-day-trader rule on 2026-06-04 and Alpaca removed pattern_day_trader
+ // and daytrade_count from the account object on 2026-07-06; same-day round
+ // trips are unlimited. The replacement Intraday Margin Rule charges an
+ // intraday margin DEFICIT, which only arises from a debit balance or a short.
+ // This policy permits neither: purchases are bounded by settled reported cash
+ // and non-margin capacity below, and shorting is refused outright, so the new
+ // rule is satisfied by the constraints that already exist.
  const pacing=s.pacing;check(pacing,'PACING_UNAVAILABLE','Trading pacing evidence is unavailable.');
  const allowance=livePacingAllowance({equity,referenceEquity:pacing.referenceEquity,spent:pacing.spent,clock:s.clock,now,policy});
  check(allowance.inWindow,'PACING_WINDOW','Trading pacing allows orders from 9:45 AM until the final 30 minutes of the session.');

@@ -21,7 +21,44 @@ function numberText(value){
 }
 const q=value=>units(typeof value==='number'?numberText(value):value);
 const decimal=value=>{const w=value/1000000000n,f=String(value%1000000000n).padStart(9,'0').replace(/0+$/,'');return String(w)+(f?'.'+f:'');};
+// Alpaca holds a one-cancels-other pair as a take-profit parent with the stop
+// as its leg, and cancels whichever side does not fill. Fill state therefore
+// lives on whichever member executed, which is why the pair is always read
+// nested. Anything this cannot account for throws, which sends the child to
+// UNKNOWN and raises unresolved protection: visible and blocking, never a
+// silent claim that a position is covered when it is not.
+const PAIR_RESTING=new Set([...OPEN,'held','accepted','pending_new','new','calculated']);
+function pairObservation(order,child){
+ check(order&&typeof order.id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(order.id)&&order.client_order_id===child.clientOrderId&&
+  (child.brokerOrderId==null||order.id===child.brokerOrderId)&&order.symbol===child.symbol&&order.side==='sell'&&
+  order.asset_class==='us_equity'&&order.order_class==='oco'&&order.type==='limit'&&order.time_in_force==='gtc'&&
+  order.replaces==null&&order.replaced_by==null,'PROTECTION_MISMATCH');
+ check(units(order.qty)===q(child.qty)&&units(order.limit_price,4)===units(child.takeProfitPrice,4),'PROTECTION_MISMATCH');
+ const legs=Array.isArray(order.legs)?order.legs:[];
+ check(legs.length>=1&&legs.length<=3,'PROTECTION_UNRESOLVED');
+ // The stop is the half that must exist. Without it there is no protection,
+ // whatever the take-profit side reports.
+ const stop=legs.find(leg=>leg&&leg.stop_price!=null&&units(leg.stop_price,4)===units(child.stopPrice,4));
+ check(stop&&stop.symbol===child.symbol&&stop.side==='sell'&&units(stop.qty)===q(child.qty),'PROTECTION_MISMATCH');
+ const members=[order,...legs];
+ for(const member of members)check(typeof member.status==='string'&&(PAIR_RESTING.has(member.status)||['filled','canceled','expired','rejected'].includes(member.status)),'PROTECTION_UNRESOLVED');
+ // At most one side may sell. Alpaca warns both can fill in a fast market;
+ // that is a real oversell and must be surfaced, not averaged away.
+ const sold=members.filter(member=>units(member.filled_qty)>0n);
+ check(sold.length<=1,'PROTECTION_MISMATCH');
+ const fill=sold.length?units(sold[0].filled_qty):0n,total=q(child.qty);
+ check(fill<=total,'PROTECTION_MISMATCH');
+ if(fill>0n)check(units(sold[0].filled_avg_price,18)>0n,'PROTECTION_MISMATCH');
+ const terminal=members.every(member=>['filled','canceled','expired','rejected'].includes(member.status));
+ check(terminal||members.some(member=>PAIR_RESTING.has(member.status)),'PROTECTION_UNRESOLVED');
+ check(!terminal||fill===total||fill===0n||sold[0].status==='filled'||sold[0].status==='canceled','PROTECTION_MISMATCH');
+ const filled=Number(decimal(fill));check(q(filled)===fill,'PROTECTION_MISMATCH');
+ return {state:terminal?(fill===total?'FILLED':fill>0n?'CANCELED':'CANCELED'):fill>0n?'PARTIALLY_FILLED':'ACKNOWLEDGED',
+  filledQty:filled,reservedQty:terminal?0:Number(decimal(total-fill)),
+  ...(fill>0n?{filledAveragePrice:sold[0].filled_avg_price}:{}),brokerOrderId:order.id,brokerStatus:order.status};
+}
 function observation(order,child){
+ if(child.takeProfitPrice!=null)return pairObservation(order,child);
  check(order&&typeof order.id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(order.id)&&order.client_order_id===child.clientOrderId&&
   (child.brokerOrderId==null||order.id===child.brokerOrderId)&&order.symbol===child.symbol&&order.side==='sell'&&order.type==='stop'&&
   order.asset_class==='us_equity'&&['simple',''].includes(order.order_class)&&order.time_in_force==='gtc'&&order.extended_hours===false&&
@@ -79,8 +116,9 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
   ]);
  }
  async function unknown(child,reason){return store.finish(child.id,{state:'UNKNOWN',reservedQty:child.reservedQty,reason,now:clock()});}
+ const lookup=child=>broker.getOrderByClientId(child.clientOrderId,child.takeProfitPrice!=null?{nested:true}:undefined);
  async function reconcile(child){
-  try{const result=await broker.getOrderByClientId(child.clientOrderId);if(!result)return unknown(child,'PROTECTION_NOT_FOUND');return await store.finish(child.id,{...observation(result,child),now:clock()});}
+  try{const result=await lookup(child);if(!result)return unknown(child,'PROTECTION_NOT_FOUND');return await store.finish(child.id,{...observation(result,child),now:clock()});}
   catch{return unknown(child,'PROTECTION_LOOKUP_UNCERTAIN');}
  }
  async function submit(child,parent,leaseUntil){
@@ -105,7 +143,8 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
    check(snapshot.asset?.symbol===child.symbol&&(snapshot.asset.class??snapshot.asset.asset_class)==='us_equity'&&snapshot.asset.status==='active'&&snapshot.asset.tradable===true);
    check(Array.isArray(snapshot.positions)&&Array.isArray(snapshot.orders)&&snapshot.orders.length<500);
    const same=snapshot.orders.find(o=>o.client_order_id===child.clientOrderId);
-   if(same)return store.finish(child.id,{...observation(same,child),now:clock()});
+   // A pair must be re-read nested; the open-orders list carries no legs.
+   if(same)return child.takeProfitPrice!=null?reconcile(child):store.finish(child.id,{...observation(same,child),now:clock()});
    const position=snapshot.positions.filter(p=>p.symbol===child.symbol);check(position.length===1,'PROTECTION_SHARES_UNAVAILABLE');
    const available=units(position[0].qty_available),held=units(position[0].qty);check(available<=held);
    let openReserved=0n;for(const order of snapshot.orders){if(order.symbol===child.symbol&&order.side==='sell'){const total=units(order.qty),filled=units(order.filled_qty);check(filled<=total);openReserved+=total-filled;}}
@@ -121,6 +160,15 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
   if(!await store.markDispatch(child.id))return store.get(child.id);
   try{
    scope();check(clock()<deadline&&clock()<leaseUntil,'STALE_DATA');
+   if(child.takeProfitPrice!=null){
+    await broker.submitProtectiveExit({client_order_id:child.clientOrderId,symbol:child.symbol,side:'sell',qty:String(child.qty),
+     type:'limit',time_in_force:'gtc',order_class:'oco',take_profit:{limit_price:child.takeProfitPrice},stop_loss:{stop_price:child.stopPrice}});
+    // The submission response is not nested, so the pair is read back rather
+    // than interpreted from the POST: one lookup, no second order.
+    const pair=await lookup(child);
+    check(pair,'PROTECTION_NOT_FOUND');
+    return await store.finish(child.id,{...observation(pair,child),now:clock()});
+   }
    const result=await broker.submitProtectiveStop({client_order_id:child.clientOrderId,symbol:child.symbol,side:'sell',qty:String(child.qty),stop_price:child.stopPrice,type:'stop',time_in_force:'gtc',extended_hours:false});
    return await store.finish(child.id,{...observation(result,child),now:clock()});
   }catch(error){

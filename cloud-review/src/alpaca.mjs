@@ -132,6 +132,29 @@ function protectiveStop(input) {
   return {...input};
 }
 
+// A reviewed exit pair: the same stop, plus a limit above the entry, submitted
+// as one one-cancels-other order so the broker owns the mutual cancellation.
+// Two independent sell orders cannot express this, because the first would
+// reserve the shares and the second would be refused for lack of them.
+// extended_hours is deliberately absent: Alpaca does not support it for these
+// and omitting a field is safer than asserting a value for it.
+function protectiveExit(input) {
+  const keys=['client_order_id','symbol','side','qty','type','time_in_force','order_class','take_profit','stop_loss'];
+  const price=value=>typeof value==='string'&&decimal(value)&&Number(value)>0&&Number(value)<=1e9&&
+    (value.split('.')[1]?.length??0)<=(Number(value)>=1?2:4);
+  if(!object(input)||keys.some(key=>!own(input,key))||Object.keys(input).some(key=>!keys.includes(key))||
+    typeof input.client_order_id!=='string'||!CLIENT_ID.test(input.client_order_id)||
+    typeof input.symbol!=='string'||!SYMBOL.test(input.symbol)||input.side!=='sell'||
+    typeof input.qty!=='string'||!/^[1-9]\d{0,8}$/.test(input.qty)||
+    input.type!=='limit'||input.time_in_force!=='gtc'||input.order_class!=='oco'||
+    !object(input.take_profit)||Object.keys(input.take_profit).join(',')!=='limit_price'||!price(input.take_profit.limit_price)||
+    !object(input.stop_loss)||Object.keys(input.stop_loss).join(',')!=='stop_price'||!price(input.stop_loss.stop_price)||
+    Number(input.take_profit.limit_price)<=Number(input.stop_loss.stop_price))throw invalid('INVALID_ORDER');
+  return {client_order_id:input.client_order_id,symbol:input.symbol,side:'sell',qty:String(input.qty),
+    type:'limit',time_in_force:'gtc',order_class:'oco',
+    take_profit:{limit_price:input.take_profit.limit_price},stop_loss:{stop_price:input.stop_loss.stop_price}};
+}
+
 async function boundedJSON(response,signal) {
   const advertised=Number(response.headers.get('content-length'));
   if(Number.isFinite(advertised)&&advertised>MAX_BODY) throw new Error('size');
@@ -278,11 +301,21 @@ export function createAlpacaClient({keyId,secretKey,mode,expectedAccountId,allow
       for(const item of symbols){const quote=value.quotes[item];responseCheck(object(quote)&&decimal(quote.bp)&&Number(quote.bp)>=0&&decimal(quote.ap)&&Number(quote.ap)>=0&&instant(quote.t));}
       return Object.fromEntries(symbols.map(item=>[item,value.quotes[item]]));
     },
-    async getOrderByClientId(value){
+    async getOrderByClientId(value,{nested=false}={}){
       clientId(value);
-      const result=await request(`/v2/orders:by_client_order_id?${new URLSearchParams({client_order_id:value})}`,{allowMissing:true});
+      if(typeof nested!=='boolean')throw invalid('INVALID_REQUEST');
+      // A one-cancels-other exit keeps its fill on whichever leg executed, so a
+      // nested read is the only way to see that the stop leg sold the shares.
+      const query=new URLSearchParams({client_order_id:value});
+      if(nested)query.set('nested','true');
+      const result=await request(`/v2/orders:by_client_order_id?${query}`,{allowMissing:true});
       if(result===null)return null;
-      orderResponse(result);responseCheck(result.client_order_id===value);return result;
+      orderResponse(result);responseCheck(result.client_order_id===value);
+      if(result.legs!==undefined&&result.legs!==null){
+        responseCheck(Array.isArray(result.legs)&&result.legs.length<=4);
+        for(const leg of result.legs)orderResponse(leg);
+      }
+      return result;
     },
     async snapshot(value){
       symbol(value);const started=now();
@@ -305,6 +338,14 @@ export function createAlpacaClient({keyId,secretKey,mode,expectedAccountId,allow
       responseCheck(result.client_order_id===body.client_order_id&&result.symbol===body.symbol&&result.side==='sell'&&
         sameDecimal(result.qty,body.qty)&&sameDecimal(result.stop_price,body.stop_price)&&result.type==='stop'&&
         result.time_in_force==='gtc'&&result.extended_hours===false,true);
+      return result;
+    },
+    async submitProtectiveExit(input){
+      if(mode==='live'&&!allowLiveSubmission)throw new AlpacaError('LIVE_EXECUTION_DISABLED',{outcome:'NOT_SUBMITTED'});
+      const body=protectiveExit(input),result=orderResponse(await request('/v2/orders',{body}),true);
+      responseCheck(result.client_order_id===body.client_order_id&&result.symbol===body.symbol&&result.side==='sell'&&
+        sameDecimal(result.qty,body.qty)&&result.type==='limit'&&result.time_in_force==='gtc'&&
+        result.order_class==='oco'&&sameDecimal(result.limit_price,body.take_profit.limit_price),true);
       return result;
     },
     async cancelOrder(id){

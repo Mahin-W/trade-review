@@ -79,22 +79,17 @@ Daily gross turnover is capped at **50% of reference equity**, with no per-order
 
 Turnover was raised from 20% on November 25, 2026 at the owner's request, for short-horizon compounding. It is worth recording what the measurement showed: across the seven sessions to that date, 22 cards were blocked and exactly **one** was blocked by `TURNOVER_LIMIT`. Nine were refused `PRICE_MOVED`, four expired unapproved, four hit `WIDE_QUOTE` and three `STALE_DATA`. The cap was raised to remove a ceiling, not because the ceiling was what limited activity. Gross exposure went to 90% rather than higher on purpose: every point of gross is cash a resting buy cannot reserve.
 
-### Day-trade limit (pattern day trader)
+### Day trades and the intraday margin rule
 
-**This is a margin account held at 1×, not a cash account.** Alpaca reports `admin_configurations.max_margin_multiplier: "4"` with the user configuration pinned to `"1"`, so the account is margin-approved and the app restricts it. Two consequences follow, and they are the opposite of what a cash account would give you:
+**There is no day-trade limit on this account, and the app does not impose one.** FINRA retired the pattern-day-trader rule on **June 4, 2026**; Alpaca replaced it with its Intraday Margin Framework and removed `pattern_day_trader` and `daytrade_count` from the account object on July 6, 2026. Alpaca's documentation is explicit: *"The previous '4-trade limit' has been eliminated. You may enter and exit positions as frequently as you choose"*, and *"The 'pattern day trader' designation has been abolished."* The $25,000 equity minimum is gone with it.
 
-- **Settlement / good-faith violations do not apply.** A margin account may trade with unsettled proceeds. There is nothing to guard against there.
-- **FINRA's pattern-day-trader rule does apply.** While equity is under **$25,000**, a fourth day trade inside five business days flags the account, which restricts it to closing-only until the flag is resolved or equity clears the floor.
+A day-trade counter was briefly added to this repo on November 25, 2026 and removed the same day. It was built on pre-change knowledge; the missing `daytrade_count` field was read as evidence of a cash account when it was actually evidence that Alpaca had deleted the field. The guard would have refused trades for a rule that no longer exists.
 
-A day trade is opening and closing the same security within one session. The guard:
+What replaced it is an **intraday margin deficit**, which arises only from a debit balance or a short position. This profile permits neither: purchases are bounded by reported cash and non-margin buying capacity with a buffer, borrowing is prohibited, and `no_shorting` is enforced. The new rule is therefore satisfied by constraints that already existed, and nothing further was added for it.
 
-- Counts day trades from the **broker's** filled orders, not the journal, because a trade made directly in Alpaca counts against the same limit and a protective stop that fired closes a position just as a chosen exit does. A symbol-session with both a buy and a sell contributes the number of matched pairs.
-- The window is **7 calendar days** rather than the rule's five business days. That always spans at least five and over-counts across a holiday — erring toward refusing a trade, never toward permitting one.
-- Refuses the **fourth**: `DAY_TRADE_LIMIT`.
-- Refuses a **new buy** at the limit as well, not only an exit. A buy you intend to hold can still become an involuntary round trip when its own protective stop fires the same session, and FINRA counts that.
-- **Never blocks an ordinary exit.** Selling a position opened on an earlier day is not a day trade, so it stays available at any count. Whatever else is true, the account can always get out.
+The account is a **margin account held at 1×** — Alpaca reports `admin_configurations.max_margin_multiplier: "4"` with the user configuration pinned to `"1"`. It is not a cash account, so settlement and good-faith violations do not apply either; a margin account may trade with unsettled proceeds.
 
-`drafting.dayTrades` reports `used`, `remaining`, `limit` and `ruleApplies`, and the scheduled prompts tell Claude to prefer positions held overnight: a swing entry or a resting order costs no day trade, an intraday round trip costs one of three. **Aggressive same-day trading is not available in this account until equity crosses $25,000.** That is a regulatory ceiling, not a policy constant, and no setting here can widen it.
+The scheduled prompts state all of this explicitly, because the models running those tasks were trained before the rule changed and would otherwise refuse same-session round trips they are free to make.
 
 ### Stranded tiny positions
 
