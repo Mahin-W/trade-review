@@ -155,9 +155,13 @@ test('list enriches exact fills using one optional closed-order read; failure pr
   await h.service().activate();const created=await h.service().create(payload());await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash});
   const order=[...h.state.sent.values()][0];Object.assign(order,{status:'filled',filled_qty:'1',filled_avg_price:'100.00',filled_at:new Date(NOW+1000).toISOString()});h.state.closedOrders=[order];h.state.now=NOW+3000;
   h.state.positions=[{symbol:'AAPL',qty:'1.5',qty_available:'1.5',market_value:'165',current_price:'110.00',avg_entry_price:'80'}];
-  const before=h.calls.filter(c=>c.method==='POST').length,listed=await h.service().list(),intent=listed.intents.find(i=>i.id===created.intent.id);
+  const before=h.calls.filter(c=>c.method==='POST').length;
+  // Measured as a delta: approval also reads closed orders now, to count day
+  // trades, so an absolute count would stop describing what list() itself does.
+  const closedBefore=h.calls.filter(c=>c.method==='closed-orders').length;
+  const listed=await h.service().list(),intent=listed.intents.find(i=>i.id===created.intent.id);
   assert.equal(intent.state,'FILLED');assert.equal(intent.valuation.fillAveragePrice,'100.00');assert.equal(intent.valuation.filledAt,new Date(NOW+1000).toISOString());assert.equal(intent.valuation.priceChangeSinceFillPercent,10);
-  assert.equal(intent.valuation.attributableUnrealizedPl,null);assert.equal(h.calls.filter(c=>c.method==='closed-orders').length,1);
+  assert.equal(intent.valuation.attributableUnrealizedPl,null);assert.equal(h.calls.filter(c=>c.method==='closed-orders').length-closedBefore,1);
   h.state.closedError=Error('private transport detail');const unavailable=await h.service().list();assert.equal(unavailable.intents[0].state,'FILLED');assert.equal(unavailable.intents[0].valuation.fillTimeStatus,'unavailable');
   assert.equal(h.calls.filter(c=>c.method==='POST').length,before);assert.doesNotMatch(JSON.stringify(unavailable),/private transport detail/);
  }finally{h.close();}

@@ -58,7 +58,20 @@ export const LIVE_POLICY=Object.freeze({version:'phone-live-v5-20261125',grossPe
  // A full exit worth less than this may cross a wider spread, because the few
  // cents lost are smaller than the cost of holding dust forever. Sized off the
  // live BID, never the reviewed limit, so a low limit cannot fake a small exit.
- dustExitMaxValue:60,dustExitSpreadPercent:8,allowedAssets:Object.freeze(assets)});
+ //
+ // The percentage alone was the wrong instrument. ILMN's 0.1747-share stub was
+ // quoted 191.79/212.76 on 2026-11-25, a 10.4% spread that the 8% allowance
+ // refused -- yet crossing it costs $1.83, because the position is $33. What
+ // actually matters is the dollars given up, so the allowance is now bounded
+ // twice and must satisfy both: a percentage ceiling that still refuses a
+ // broken book, and an absolute cost ceiling measured against the midpoint.
+ dustExitMaxValue:60,dustExitSpreadPercent:25,dustExitMaxSpreadCost:4,
+ // FINRA pattern-day-trader rule. This is a margin account held at 1x, not a
+ // cash account, so settlement violations do not apply but PDT does: a fourth
+ // day trade inside five business days flags the account while equity is under
+ // the floor. The limit is the number permitted, so the fourth is refused.
+ dayTradeLimit:3,dayTradeEquityFloor:25000,dayTradeWindowDays:7,
+ allowedAssets:Object.freeze(assets)});
 const fail=(code,message)=>{const error=new ReviewError(409,message);error.code=code;throw error;};
 const check=(v,code,message)=>{if(!v)fail(code,message);};
 function n(value,label,{positive=false,signed=false}={}){
@@ -69,7 +82,7 @@ function fresh(value,now,label,maxAge=SYSTEM_MAX_AGE_MS){const t=Date.parse(valu
 // Draft eligibility and execution must agree on the same current IEX quote.
 // This is a preflight check, never a substitute for a fresh execution snapshot.
 export function validateLiveQuote(quote,now,{sellQty}={}){
- const {bid,ask}=quoteNumbers(quote,now);spreadCheck({bid,ask},spreadLimitFor(sellQty,bid));
+ const {bid,ask}=quoteNumbers(quote,now);spreadCheck({bid,ask},spreadLimitFor(sellQty,bid,ask));
  return {bid,ask};
 }
 // One rule for drafting and execution alike. A sell small enough to be dust,
@@ -77,10 +90,15 @@ export function validateLiveQuote(quote,now,{sellQty}={}){
 // permanently unsellable on a thin IEX book. Drafting used to apply the flat
 // guard, so eligibility reported those shares as unsellable and Claude kept
 // redrafting exits that execution would in fact have allowed.
-function spreadLimitFor(sellQty,bid){
- const proceeds=Number(sellQty)*bid;
- return Number.isFinite(proceeds)&&proceeds>0&&proceeds<=LIVE_POLICY.dustExitMaxValue
-  ?LIVE_POLICY.dustExitSpreadPercent:LIVE_POLICY.maxQuoteSpreadPercent;
+function spreadLimitFor(sellQty,bid,ask,policy=LIVE_POLICY){
+ const quantity=Number(sellQty),proceeds=quantity*bid;
+ if(!(Number.isFinite(proceeds)&&proceeds>0&&proceeds<=policy.dustExitMaxValue))return policy.maxQuoteSpreadPercent;
+ // What crossing actually costs: the distance from the midpoint, in dollars.
+ // A wide percentage on a tiny stub is cheap; the same percentage on a larger
+ // position is not, so the dollar ceiling is what keeps the allowance honest.
+ const cost=quantity*(ask-bid)/2;
+ if(!(Number.isFinite(cost)&&cost<=policy.dustExitMaxSpreadCost))return policy.maxQuoteSpreadPercent;
+ return policy.dustExitSpreadPercent;
 }
 function quoteNumbers(quote,now){
  fresh(quote?.t,now,'IEX quote',LIVE_POLICY.quoteMaxAgeMilliseconds);
@@ -97,7 +115,7 @@ function spreadCheck({bid,ask},maxPercent){
 export function validateLiveOrderQuote(payload,quote,now){
  const order=payload?.order,{price,qty}=tradeOrderAmounts(order);
  const {bid,ask}=quoteNumbers(quote,now);
- spreadCheck({bid,ask},spreadLimitFor(order.side==='sell'?qty:0,bid));
+ spreadCheck({bid,ask},spreadLimitFor(order.side==='sell'?qty:0,bid,ask));
  // A same-session order must be marketable right now. A resting order is the
  // opposite instrument: it exists to wait for a price the market is not at, so
  // its limit must sit strictly away from the current quote. A resting buy
@@ -234,6 +252,27 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
    check(transitionInventoryAllows(policy,o.symbol,s.positions.find(row=>row.symbol===o.symbol)?.qty),'TRANSITION_INVENTORY','Only verified remaining initial transition inventory may be sold.');
   }
   check(qty<=(positions.get(o.symbol)?.available||0),'INSUFFICIENT_SHARES','The sell exceeds available shares; reserved shares and short sales are blocked.');
+ }
+ // FINRA counts a day trade as opening and closing the same security within one
+ // session. This is a margin account held at 1x, not a cash account, so
+ // settlement violations do not apply but the pattern-day-trader rule does:
+ // below the equity floor a fourth day trade inside five business days flags
+ // the account. The fourth is therefore refused outright.
+ //
+ // An exit of a position opened on an earlier day is never a day trade and is
+ // never blocked here: whatever else is true, the account must always be able
+ // to get out. A new buy does need headroom, because its own protective stop
+ // can fire in the same session and complete the round trip without anyone
+ // choosing to day trade.
+ const dayTrades=s.dayTrades;
+ check(dayTrades&&Number.isSafeInteger(dayTrades.used)&&dayTrades.used>=0&&
+  typeof dayTrades.boughtToday==='boolean'&&typeof dayTrades.soldToday==='boolean','DAY_TRADE_HISTORY_UNAVAILABLE','Day-trade history is unavailable.');
+ if(equity<policy.dayTradeEquityFloor){
+  const completesRoundTrip=o.side==='sell'?dayTrades.boughtToday:dayTrades.soldToday;
+  if(completesRoundTrip||o.side==='buy'){
+   check(dayTrades.used<policy.dayTradeLimit,'DAY_TRADE_LIMIT',
+    `Only ${policy.dayTradeLimit} day trades are permitted in five business days while equity is under ${policy.dayTradeEquityFloor}; ${dayTrades.used} have already been used.`);
+  }
  }
  const pacing=s.pacing;check(pacing,'PACING_UNAVAILABLE','Trading pacing evidence is unavailable.');
  const allowance=livePacingAllowance({equity,referenceEquity:pacing.referenceEquity,spent:pacing.spent,clock:s.clock,now,policy});

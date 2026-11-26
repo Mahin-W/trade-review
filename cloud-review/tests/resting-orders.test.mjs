@@ -223,7 +223,8 @@ function restingFixture(change={}){
    asset:{symbol:'AAPL',class:'us_equity',status:'active',tradable:true,fractionable:true,exchange:'NASDAQ'},
    // A resting buy waits below the market, so the quote sits above its limit.
    quote:{bp:105,ap:105.05,t:iso(riskNow)},
-   pacing:{referenceEquity:10000,spent:0,restingSpent:0,restingCommitted:0,lastApprovalAt:null}},
+   pacing:{referenceEquity:10000,spent:0,restingSpent:0,restingCommitted:0,lastApprovalAt:null},
+   dayTrades:{used:0,limit:3,remaining:3,equityFloor:25000,boughtToday:false,soldToday:false}},
   now:riskNow,...change};
 }
 const code=value=>error=>error.code===value;

@@ -4,7 +4,9 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — November 25, 2026, resting orders and wider churn:** Worker `8e7d130d-cbcf-46f3-9143-7e00ac7c0dac` is deployed after **938 unit tests, four isolated native runtime checks and the release gate**, digest `f173cdfb1ba9a5290eb1e5075f469daddab819f50e0bda3251d21d38f8885b0a`. Migration `0023_resting_orders.sql` is applied remotely and the three new `trade_intents` columns, two indexes and three triggers were verified present in production. Policy version is now `phone-live-v5-20261125`, which invalidates any card drafted under v4: such a card can still be declined but not approved.
+**Current operational release — November 25, 2026, day-trade guard:** Worker `66eb05b8-fa37-4726-a4c8-5093797e3ec0` is deployed after **949 unit tests, four isolated native runtime checks and the release gate**, digest `8f8690844e853347770116415976121d699b8106baec24defe35c8d3e5a12d67`. It adds the pattern-day-trader limit described below and makes a tiny stranded position sellable again. See the preceding release for resting orders and the wider churn budget.
+
+**Preceding release — November 25, 2026, resting orders and wider churn:** Worker `8e7d130d-cbcf-46f3-9143-7e00ac7c0dac` was deployed after **938 unit tests, four isolated native runtime checks and the release gate**, digest `f173cdfb1ba9a5290eb1e5075f469daddab819f50e0bda3251d21d38f8885b0a`. Migration `0023_resting_orders.sql` is applied remotely and the three new `trade_intents` columns, two indexes and three triggers were verified present in production. Policy version is now `phone-live-v5-20261125`, which invalidates any card drafted under v4: such a card can still be declined but not approved.
 
 This release adds **resting GTC orders** (approve once, the broker holds the order across sessions until it fills or its owner-approved expiry), raises **daily gross turnover from 20% to 50%** and **gross exposure from 80% to 90%**, and raises the per-slot research budget from three proposals to five. The seven scheduled task prompts were resynced to match. No live order was sent during verification.
 
@@ -76,6 +78,27 @@ New buys obey 90% gross exposure, 35% per name and 50% per sector ceilings. Cove
 Daily gross turnover is capped at **50% of reference equity**, with no per-order cap. The whole allowance is available from the 9:45 Eastern start until 30 minutes before the official close; there is no intraday ramp. Orders cannot submit outside that window. There is no timed delay between approvals. Sales and purchases both consume turnover. The separate per-name, sector, cash and exposure limits still apply, and on a fresh day the 35% per-name cap binds before the daily allowance does — no single order can exhaust it. Neither model selection nor these controls promises profit or index outperformance.
 
 Turnover was raised from 20% on November 25, 2026 at the owner's request, for short-horizon compounding. It is worth recording what the measurement showed: across the seven sessions to that date, 22 cards were blocked and exactly **one** was blocked by `TURNOVER_LIMIT`. Nine were refused `PRICE_MOVED`, four expired unapproved, four hit `WIDE_QUOTE` and three `STALE_DATA`. The cap was raised to remove a ceiling, not because the ceiling was what limited activity. Gross exposure went to 90% rather than higher on purpose: every point of gross is cash a resting buy cannot reserve.
+
+### Day-trade limit (pattern day trader)
+
+**This is a margin account held at 1×, not a cash account.** Alpaca reports `admin_configurations.max_margin_multiplier: "4"` with the user configuration pinned to `"1"`, so the account is margin-approved and the app restricts it. Two consequences follow, and they are the opposite of what a cash account would give you:
+
+- **Settlement / good-faith violations do not apply.** A margin account may trade with unsettled proceeds. There is nothing to guard against there.
+- **FINRA's pattern-day-trader rule does apply.** While equity is under **$25,000**, a fourth day trade inside five business days flags the account, which restricts it to closing-only until the flag is resolved or equity clears the floor.
+
+A day trade is opening and closing the same security within one session. The guard:
+
+- Counts day trades from the **broker's** filled orders, not the journal, because a trade made directly in Alpaca counts against the same limit and a protective stop that fired closes a position just as a chosen exit does. A symbol-session with both a buy and a sell contributes the number of matched pairs.
+- The window is **7 calendar days** rather than the rule's five business days. That always spans at least five and over-counts across a holiday — erring toward refusing a trade, never toward permitting one.
+- Refuses the **fourth**: `DAY_TRADE_LIMIT`.
+- Refuses a **new buy** at the limit as well, not only an exit. A buy you intend to hold can still become an involuntary round trip when its own protective stop fires the same session, and FINRA counts that.
+- **Never blocks an ordinary exit.** Selling a position opened on an earlier day is not a day trade, so it stays available at any count. Whatever else is true, the account can always get out.
+
+`drafting.dayTrades` reports `used`, `remaining`, `limit` and `ruleApplies`, and the scheduled prompts tell Claude to prefer positions held overnight: a swing entry or a resting order costs no day trade, an intraday round trip costs one of three. **Aggressive same-day trading is not available in this account until equity crosses $25,000.** That is a regulatory ceiling, not a policy constant, and no setting here can widen it.
+
+### Stranded tiny positions
+
+The dust allowance that lets a sub-$60 full exit cross a wider spread is now bounded twice and must satisfy both bounds: a percentage ceiling (25%) that still refuses a broken book, and an absolute ceiling on what crossing costs against the midpoint ($4). The percentage alone was the wrong instrument — an ILMN stub of 0.1747 shares quoted 191.79/212.76 on November 25, a 10.4% spread the old 8% cap refused, although crossing it costs $1.83 on a $33 position.
 
 ### Resting orders
 

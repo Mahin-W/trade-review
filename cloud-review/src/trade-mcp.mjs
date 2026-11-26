@@ -42,6 +42,7 @@ const contextSchema = z.object({
     'minIntervalMinutes', 'openDelayMinutes', 'closeBufferMinutes'].map(name => [name, z.number().finite().min(0).max(name==='dailyTurnoverPercent'?120:100)]))),
   drafting:z.object({indicative:z.literal(true),pendingDraftsReserveFunds:z.literal(false),checkedAt:time,cashBuffer:decimal,cashAvailableAfterBuffer:decimal,
     turnover:z.object({referenceEquity:decimal,spent:decimal,protectiveExcluded:decimal,released:decimal,remaining:decimal,sliceMaximum:decimal,nextSubmissionAt:time.nullable()}),
+    dayTrades:z.object({used:z.number().int().min(0).max(1000),limit:z.number().int().min(0).max(100),remaining:z.number().int().min(0).max(100),equityFloor:decimal,ruleApplies:z.boolean()}),
     resting:z.object({maxDays:z.number().int().min(1).max(30),poolLimit:z.number().int().min(0).max(20),open:z.number().int().min(0).max(20),poolFull:z.boolean(),
      allowance:z.object({referenceEquity:decimal,filledToday:decimal,committed:decimal,released:decimal,remaining:decimal})}),
     blockers:z.array(blocker).max(16),activeOrder:z.boolean(),assetPolicy:z.array(z.object(assetInfo)).max(256),

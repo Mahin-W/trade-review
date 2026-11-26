@@ -231,6 +231,39 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   return {referenceEquity:decimal(reference?.reference_equity),spent:Number(used)/100,protectiveSpent:Number(protectiveNotional)/100,
    restingSpent:Number(restingUsed)/100,restingCommitted:Number(restingCommitted)/100,lastApprovalAt,pacedByTurnover:claudeRows.results.length>0};
  }
+ // Day-trade history comes from the broker, never the journal. A trade the
+ // owner made directly in Alpaca counts against the same regulatory limit and
+ // the journal cannot see it, and a protective stop that fired closes a
+ // position just as a chosen exit does. One bounded closed-order read covers
+ // every source. The window is calendar days rather than the rule's five
+ // business days, so it spans at least that much and over-counts across a
+ // holiday: erring toward refusing a trade, never toward permitting one.
+ async function dayTradeHistory(symbols,at,selected){
+  const since=new Date(at-selected.dayTradeWindowDays*86400000).toISOString();
+  let orders;
+  try{orders=await client().getOrders({status:'closed',after:since,limit:500});}
+  catch{fail('DAY_TRADE_HISTORY_UNAVAILABLE',503);}
+  if(!Array.isArray(orders)||orders.length>=500)fail('DAY_TRADE_HISTORY_INCOMPLETE',503);
+  const today=easternParts(at).date,sessions=new Map(),sameSession=new Map();
+  for(const order of orders){
+   if(!order||typeof order.symbol!=='string'||!['buy','sell'].includes(order.side))continue;
+   const filled=Number(order.filled_qty);
+   if(!Number.isFinite(filled)||filled<=0)continue;
+   const stamp=Date.parse(order.filled_at??order.updated_at??'');
+   if(!Number.isFinite(stamp)||stamp>at+60000)fail('DAY_TRADE_HISTORY_INVALID');
+   const date=easternParts(stamp).date,key=`${date}|${order.symbol}`;
+   const entry=sessions.get(key)??{buy:0,sell:0};entry[order.side]++;sessions.set(key,entry);
+   if(date===today){const flags=sameSession.get(order.symbol)??{boughtToday:false,soldToday:false};
+    if(order.side==='buy')flags.boughtToday=true;else flags.soldToday=true;sameSession.set(order.symbol,flags);}
+  }
+  // A round trip needs one of each, so the pairs in a symbol-session are what
+  // the rule counts, not the raw number of fills.
+  let used=0;for(const entry of sessions.values())used+=Math.min(entry.buy,entry.sell);
+  const perSymbol={};
+  for(const name of symbols)perSymbol[name]=sameSession.get(name)??{boughtToday:false,soldToday:false};
+  return {used,limit:selected.dayTradeLimit,remaining:Math.max(0,selected.dayTradeLimit-used),
+   equityFloor:selected.dayTradeEquityFloor,perSymbol};
+ }
  // The journal's own record of which open broker orders it placed and still
  // owns. The risk check needs this to tell a reviewed resting order apart from
  // a foreign one, and it must never be derived from what the broker reports.
@@ -261,7 +294,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     return {...after,asset,quote:quotes[symbol],clock,configuration,mode:'live',capturedAt:new Date(started).toISOString(),coherent:true,writerVerified:true};
    }};
   return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,now,
-   async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);input.snapshot.restingClientOrderIds=await restingOrderIds();if(input.intent.payload.order.side==='buy')input.snapshot.protectionReady=(await protectionState(input.snapshot.orders)).protectionReady;requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
+   async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.dayTrades=(history=>({...history,...history.perSymbol[input.intent.payload.order.symbol]}))(await dayTradeHistory([input.intent.payload.order.symbol],input.now,effectiveLivePolicy(env,input.now)));if(input.intent.payload.order.side==='buy')input.snapshot.protectionReady=(await protectionState(input.snapshot.orders)).protectionReady;requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
  }
  async function recoveryJournal(intent){
   if(intent.accountId!==env.ALPACA_EXPECTED_ACCOUNT_ID||intent.mode!=='live')fail('WRONG_ACCOUNT');
@@ -418,12 +451,15 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    return {symbol:p.symbol,heldQty:p.qty,protectedQty:unknown?null:quantity(protectedUnits),unprotectedQty:unknown?null:quantity(heldUnits-protectedUnits),coverage:unknown?'unknown':protectedUnits===0n?'none':protectedUnits<heldUnits?'partial':'full',orderTypes:[...types].sort(),guaranteedFill:false};
   })};
  }
- async function draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes},at,selected){
+ async function draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,dayTrades},at,selected){
   const current=await pacing({id:''},{account,capturedAt:new Date(at).toISOString()},at),equity=Number(decimal(account.equity));
   const {referenceEquity:reference,inWindow,released,remaining,sliceMaximum}=livePacingAllowance({equity,referenceEquity:current.referenceEquity,spent:current.spent,clock,now:at,policy:selected}),buffer=Math.max(5,equity*.005);
   const rest=liveRestingAllowance({referenceEquity:reference,spent:current.restingSpent,committed:current.restingCommitted,policy:selected});
   const restingOpen=active.filter(intent=>intent.resting),restingIds=new Set(restingOpen.map(intent=>intent.clientOrderId));
   const restingPoolFull=restingOpen.length>=selected.restingPoolLimit;
+  // Below the equity floor the pattern-day-trader rule binds, and a new buy
+  // needs headroom because its own protective stop can close it the same day.
+  const dayTradeBound=equity<selected.dayTradeEquityFloor&&dayTrades.remaining<=0;
   const cash=Math.max(0,Math.floor(Math.min(Number(decimal(account.cash)),Number(decimal(account.non_marginable_buying_power)))*100)/100-buffer);
   const money=value=>(Math.floor(Math.max(0,value)*100+1e-7)/100).toFixed(2);
   const spacing=liveApprovalSpacingMinutes(selected);
@@ -440,6 +476,8 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   let gross=0,unknown=0;const sectors=new Map();for(const p of positions){const value=Number(decimal(p.market_value));gross+=value;const sector=selected.allowedAssets[p.symbol]?.sector;if(sector)sectors.set(sector,(sectors.get(sector)||0)+value);else unknown+=value;}
   return {indicative:true,pendingDraftsReserveFunds:false,checkedAt:new Date(at).toISOString(),cashBuffer:money(buffer),cashAvailableAfterBuffer:money(cash),
    turnover:{referenceEquity:money(reference),spent:money(current.spent),protectiveExcluded:money(current.protectiveSpent),released:money(released),remaining:money(remaining),sliceMaximum:money(sliceMaximum),nextSubmissionAt:next},
+   dayTrades:{used:dayTrades.used,limit:dayTrades.limit,remaining:dayTrades.remaining,
+    equityFloor:money(dayTrades.equityFloor),ruleApplies:equity<selected.dayTradeEquityFloor},
    resting:{maxDays:selected.restingMaxDays,poolLimit:selected.restingPoolLimit,open:restingOpen.length,poolFull:restingPoolFull,
     allowance:{referenceEquity:money(reference),filledToday:money(current.restingSpent),committed:money(current.restingCommitted),released:money(rest.released),remaining:money(rest.remaining)}},
    // Means the same thing as the ACTIVE_ORDER blocker: one same-session order
@@ -459,6 +497,8 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
      catch(error){if(error.code!=='WIDE_QUOTE')throw error;}
     }
     if(orders.some(o=>o.symbol===symbol))reasons.push('PROTECTED_POSITION');if(configuration.closing_transactions_only===true)reasons.push('CLOSING_ONLY');
+    const session=dayTrades.perSymbol[symbol]??{boughtToday:false,soldToday:false};
+    if(dayTradeBound){reasons.push('DAY_TRADE_LIMIT');if(session.boughtToday)sellBlockers.push('DAY_TRADE_LIMIT');}
     if(selected.transition){const initial=selected.transition.inventory.find(row=>row.symbol===symbol);if(initial)reasons.push('TRANSITION_ORIGINAL_BUY');if(!transitionInventoryAllows(selected,symbol,position?.qty))sellBlockers.push('TRANSITION_INVENTORY');}
     const exposure=Math.min(cash,equity*selected.grossPercent/100-gross,equity*selected.namePercent/100-Number(position?.market_value??0),equity*selected.sectorPercent/100-(sectors.get(meta.sector)||0)-unknown);
     const headroom=Math.max(0,Math.min(exposure,remaining,sliceMaximum));
@@ -467,12 +507,12 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     const restingHeadroom=Math.max(0,Math.min(exposure,rest.remaining));
     return {symbol,sector:meta.sector,kind:meta.kind,buyMaximumNotional:money(reasons.length?0:headroom),sellAvailableQty:sellBlockers.length||sellQuoteBlocked?'0':decimal(position?.qty_available??'0'),blockers:reasons,
      restingBuyMaximumNotional:money(reasons.length||restingPoolFull?0:restingHeadroom),restingSellAvailableQty:sellBlockers.length||sellQuoteBlocked||restingPoolFull?'0':decimal(position?.qty_available??'0'),
-     ...(selected.transition?{sellBlockers}:{})};})};
+      sellBlockers};})};
  }
  async function context(symbols=[]){
   if(!Array.isArray(symbols)||symbols.length>5||new Set(symbols).size!==symbols.length||symbols.some(symbol=>typeof symbol!=='string'||!Object.hasOwn(LIVE_POLICY.allowedAssets,symbol)))fail('INVALID_CONTEXT_SYMBOLS',400);
   const startedAt=time(),selected=effectiveLivePolicy(env,startedAt),read=client();
-  const [account,positions,clock,trading,orders,configuration,active]=await Promise.all([read.getAccount(),read.getPositions(),read.getClock(),status(),read.getOrders(),read.getAccountConfiguration(),store().listActiveIntents()]);
+  const [account,positions,clock,trading,orders,configuration,active,dayTrades]=await Promise.all([read.getAccount(),read.getPositions(),read.getClock(),status(),read.getOrders(),read.getAccountConfiguration(),store().listActiveIntents(),dayTradeHistory(symbols,startedAt,selected)]);
   // Quote age is event time, so do not spend its short freshness window waiting
   // for unrelated broker/configuration reads.
   const quotes=symbols.length?await readCurrentQuotes(s=>read.getLatestQuotes(s),symbols,time):{};
@@ -489,7 +529,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   });
   const limits={};for(const key of ['grossPercent','namePercent','sectorPercent','dailyTurnoverPercent','slicePercent','minIntervalMinutes','openDelayMinutes','closeBufferMinutes'])limits[key]=selected[key];
   const output={canExecute:false,trading,asOf:clock.timestamp,cash:decimal(account.cash),equity:decimal(account.equity),positions:holdings,limits,
-   protection:{...protectionSummary(positions,orders),...await protectionState(orders)},drafting:await draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes},time(),selected),
+   protection:{...protectionSummary(positions,orders),...await protectionState(orders)},drafting:await draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,dayTrades},time(),selected),
    allowedSymbols:Object.keys(selected.allowedAssets).sort(),clock:{isOpen:clock.is_open,timestamp:clock.timestamp,nextOpen:clock.next_open,nextClose:clock.next_close},quotes:observations};
   requirePolicy(selected);
   const contextReceipt=await createContextProofStore(env.DB,{owner:OWNER,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,mode:'live',policyVersion:selected.version}).mint(output,{now:time(),startedAt});
