@@ -1,4 +1,4 @@
-import {QUOTE_MAX_AGE_MS,FUTURE_SKEW_MS,supportedCreateWindow,supportedLiveReviewDuration,HISTORY_RANGES,INTRADAY_RANGES,PORTFOLIO_FRAMES,HOLDING_FRAMES,BASELINE_MINUTE_TOLERANCE_MS,BASELINE_DAILY_LOOKBACK_MS} from './review-contract.js';
+import {QUOTE_MAX_AGE_MS,FUTURE_SKEW_MS,supportedCreateWindow,supportedLiveReviewDuration,HISTORY_RANGES,INTRADAY_RANGES,PORTFOLIO_FRAMES,HOLDING_FRAMES,BASELINE_MINUTE_TOLERANCE_MS,BASELINE_DAILY_LOOKBACK_MS,withinTurnoverCeiling} from './review-contract.js';
 const $ = (id) => document.getElementById(id);
 const uuid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const requestedResearchId = new URL(location.href).searchParams.get('research');
@@ -1316,7 +1316,7 @@ function validTrading(value) {
   return value && typeof value.configured === 'boolean' && typeof value.enabled === 'boolean' && value.mode === 'live'
     && boundedText(value.accountLabel, 120) && boundedText(value.policyVersion, 100)
     && (value.transition===undefined||(validTransition(value.transition)&&['dailyTurnoverPercent','slicePercent','minIntervalMinutes'].every(k=>Number.isFinite(value.limits?.[k]))))
-    && (value.limits?.dailyTurnoverPercent===undefined||(Number.isFinite(value.limits.dailyTurnoverPercent)&&value.limits.dailyTurnoverPercent>0&&value.limits.dailyTurnoverPercent<=120))
+    && withinTurnoverCeiling(value.limits?.dailyTurnoverPercent)
     && ['slicePercent','minIntervalMinutes'].every(k=>value.limits?.[k]===undefined||(Number.isFinite(value.limits[k])&&(k==='minIntervalMinutes'?value.limits[k]>=0:value.limits[k]>0)&&value.limits[k]<=100))
     && typeof value.requiresCashOnlyActivation === 'boolean'
     && (value.claudeDraftsEnabled === undefined || typeof value.claudeDraftsEnabled === 'boolean')

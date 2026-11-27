@@ -43,3 +43,19 @@ export const HOLDING_FRAMES = Object.freeze({'1H':'1Min','1D':'5Min','1W':'30Min
 // series, an actual observation up to a week earlier.
 export const BASELINE_MINUTE_TOLERANCE_MS = 120000;   // 2 minutes
 export const BASELINE_DAILY_LOOKBACK_MS = 604800000;  // 7 days
+
+// Risk-limit ceilings the BROWSER enforces when it verifies a trading status.
+// These are upper bounds on what the server may report, not the policy itself:
+// the live policy sets the actual numbers in src/live-risk.mjs.
+//
+// This exists because the bound was hard-coded in public/app.js as 120 while
+// the server's dailyTurnoverPercent was raised to 150 on 2026-11-26. validTrading
+// then rejected every status payload, the browser never populated state.intents,
+// and EVERY proposal became invisible with only a generic "could not be verified"
+// message -- a real pending ILMN exit sat unseen for a full session. That is the
+// second time a client copy of a server number drifted, so the number lives here
+// now and `tests/review-contract.test.mjs` fails if the live policy exceeds it.
+export const MAX_DAILY_TURNOVER_PERCENT = 400;
+export const MAX_ALLOCATION_PERCENT = 100;
+export const withinTurnoverCeiling = percent =>
+  percent === undefined || (Number.isFinite(percent) && percent > 0 && percent <= MAX_DAILY_TURNOVER_PERCENT);

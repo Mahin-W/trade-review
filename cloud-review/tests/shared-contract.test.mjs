@@ -49,3 +49,33 @@ test('the contract stays internally consistent', () => {
  }
  assert.ok(contract.INTRADAY_RANGES.every(range=>contract.HISTORY_RANGES.includes(range)));
 });
+
+test('every published risk limit satisfies the ceiling the browser checks it against',async()=>{
+ // The browser re-verifies the trading status before it will populate its
+ // inbox. On 2026-11-26 the server's dailyTurnoverPercent was raised to 150
+ // while public/app.js still hard-coded "<=120", so validTrading rejected every
+ // status payload, state.intents was never populated, and EVERY proposal became
+ // invisible behind a generic "could not be verified" message. A real pending
+ // ILMN exit sat unseen for a full session. The ceiling lives in the shared
+ // contract now; this fails if either side moves past the other again.
+ const {LIVE_POLICY}=await import('../src/live-risk.mjs');
+ const {effectiveLivePolicy}=await import('../src/transition-policy.mjs');
+ for(const key of ['dailyTurnoverPercent','initialTurnoverPercent','restingTurnoverPercent']){
+  const value=LIVE_POLICY[key];
+  if(value===undefined)continue;
+  assert.ok(contract.withinTurnoverCeiling(value),
+   `LIVE_POLICY.${key} is ${value}, past the browser ceiling of ${contract.MAX_DAILY_TURNOVER_PERCENT}; the browser would hide every card.`);
+ }
+ for(const key of ['grossPercent','namePercent','sectorPercent','slicePercent']){
+  const value=LIVE_POLICY[key];
+  assert.ok(Number.isFinite(value)&&value>0&&value<=contract.MAX_ALLOCATION_PERCENT,
+   `LIVE_POLICY.${key} is ${value}; the browser bounds it at ${contract.MAX_ALLOCATION_PERCENT}.`);
+ }
+ // The temporary transition policy publishes its own limits through the same
+ // status payload, so it is held to the same ceiling.
+ const base=effectiveLivePolicy({},Date.now());
+ assert.ok(contract.withinTurnoverCeiling(base.dailyTurnoverPercent));
+ // A hand-written ceiling in the browser is what drifted; it must not return.
+ assert.doesNotMatch(read('public/app.js'),/dailyTurnoverPercent\s*[<>]=?\s*\d+/,
+  'public/app.js must use the shared ceiling, not a literal comparison.');
+});

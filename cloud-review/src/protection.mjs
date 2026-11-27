@@ -121,7 +121,15 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
  const lookup=child=>broker.getOrderByClientId(child.clientOrderId,child.takeProfitPrice!=null?{nested:true}:undefined);
  async function reconcile(child){
   try{const result=await lookup(child);if(!result)return unknown(child,'PROTECTION_NOT_FOUND');return await store.finish(child.id,{...observation(result,child),now:clock()});}
-  catch{return unknown(child,'PROTECTION_LOOKUP_UNCERTAIN');}
+  catch(error){
+   // A bare catch reported every failure here as a lookup problem. Alpaca
+   // lowered NEE's reviewed GTC stop from 77.96 to 77.33 for a dividend on
+   // 2026-11-18; observation() correctly threw PROTECTION_MISMATCH, but the
+   // journal recorded PROTECTION_LOOKUP_UNCERTAIN for nine days -- pointing at
+   // the network while the real answer was a changed trigger, with
+   // protectionReady blocking every buy the whole time. Keep the thrown code.
+   return unknown(child,typeof error?.code==='string'&&error.code.startsWith('PROTECTION_')?error.code:'PROTECTION_LOOKUP_UNCERTAIN');
+  }
  }
  async function submit(child,parent,leaseUntil){
   const children=await store.list();
@@ -175,7 +183,11 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
    return await store.finish(child.id,{...observation(result,child),now:clock()});
   }catch(error){
    if(error?.outcome==='REJECTED'||error?.outcome==='NOT_SUBMITTED'||error?.code==='STALE_DATA')return store.finish(child.id,{state:'REJECTED',reservedQty:0,reason:'PROTECTION_SUBMISSION_REJECTED',now:clock()});
-   return unknown(child,'PROTECTION_SUBMISSION_UNCERTAIN');
+   // The state stays UNKNOWN either way, but the reason must say which thing
+   // went wrong. A broker that accepted an order whose terms do not match the
+   // approved ones is not the same event as a timeout, and flattening both to
+   // "uncertain" is what sent nine days of NEE alerts at the wrong cause.
+   return unknown(child,typeof error?.code==='string'&&error.code.startsWith('PROTECTION_')?error.code:'PROTECTION_SUBMISSION_UNCERTAIN');
   }
  }
  return {

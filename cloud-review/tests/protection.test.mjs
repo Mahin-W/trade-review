@@ -135,3 +135,33 @@ test('continuing partial entry fills cannot starve reconciliation of a stop that
   await f.make().maintain();assert.equal(f.state.posts.length,2);assert.equal(f.state.posts[1].qty,'2');
  }finally{f.db.close();}
 });
+
+test('a failed protective observation records the reason it actually failed for',async()=>{
+ // Alpaca lowered NEE's reviewed GTC stop from 77.96 to 77.33 for a dividend.
+ // observation() refused it, which is correct -- an unapproved trigger must
+ // fail closed. What was wrong is that both catch blocks flattened every cause
+ // to "uncertain", so nine days of health alerts and a fully blocked buy path
+ // pointed at the network instead of at a changed trigger.
+ // The submission path, where the broker accepts terms that do not match:
+ const onSubmit=await fixture();
+ try{
+  onSubmit.state.responseChange={stop_price:'94.00'};
+  assert.equal((await onSubmit.make().maintain()).healthy,false);
+  const child=(await onSubmit.store.list())[0];
+  assert.equal(child.state,'UNKNOWN','An unapproved trigger must still fail closed.');
+  assert.equal(child.reason,'PROTECTION_MISMATCH','The reason must name the real failure, not the network.');
+ }finally{onSubmit.db.close();}
+ // And the reconcile path, which is the one NEE actually took: an already
+ // dispatched stop whose trigger the broker later moved.
+ const onReconcile=await fixture();
+ try{
+  assert.equal((await onReconcile.make().maintain()).healthy,true);
+  assert.equal((await onReconcile.store.list())[0].state,'ACKNOWLEDGED');
+  // The broker later moves the trigger on the order it already holds.
+  for(const o of onReconcile.state.orders)if(o.type==='stop')o.stop_price='94.00';
+  assert.equal((await onReconcile.make().maintain()).healthy,false);
+  const child=(await onReconcile.store.list())[0];
+  assert.equal(child.state,'UNKNOWN');
+  assert.equal(child.reason,'PROTECTION_MISMATCH','A broker-moved trigger is a mismatch, not a lookup problem.');
+ }finally{onReconcile.db.close();}
+});
