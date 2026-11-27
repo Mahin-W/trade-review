@@ -165,3 +165,37 @@ test('a failed protective observation records the reason it actually failed for'
   assert.equal(child.reason,'PROTECTION_MISMATCH','A broker-moved trigger is a mismatch, not a lookup problem.');
  }finally{onReconcile.db.close();}
 });
+
+test('a stop with a cancel in flight is still working, not an unresolved outage',async()=>{
+ // On 2026-11-27 the owner cancelled the DIS and IEF stops. Alpaca reported
+ // pending_cancel for a few seconds; observation() called that neither open nor
+ // terminal, so both children dropped to UNKNOWN still holding their share
+ // reservations -- the positions had just lost their stops and now could not be
+ // sold either. An order with a cancel in flight is still at the exchange and
+ // can still trigger, so it stays ACKNOWLEDGED until the broker confirms.
+ for(const status of ['pending_cancel','pending_replace']){
+  const f=await fixture();
+  try{
+   assert.equal((await f.make().maintain()).healthy,true);
+   assert.equal((await f.store.list())[0].state,'ACKNOWLEDGED');
+   for(const o of f.state.orders)if(o.type==='stop')o.status=status;
+   f.state.now++;
+   assert.equal((await f.make().maintain()).healthy,true,`${status} is not an outage`);
+   const child=(await f.store.list())[0];
+   assert.equal(child.state,'ACKNOWLEDGED',`${status} must keep protecting`);
+   assert.equal(child.reservedQty,child.qty,'and keep its whole reservation while it can still trigger');
+  }finally{f.db.close();}
+ }
+ // Once the broker confirms the cancellation the child goes terminal and the
+ // share is released, so the position can be sold.
+ const f=await fixture();
+ try{
+  await f.make().maintain();
+  for(const o of f.state.orders)if(o.type==='stop')o.status='canceled';
+  f.state.now++;
+  await f.make().maintain();
+  const child=(await f.store.list())[0];
+  assert.equal(child.state,'CANCELED');
+  assert.equal(child.reservedQty,0);
+ }finally{f.db.close();}
+});

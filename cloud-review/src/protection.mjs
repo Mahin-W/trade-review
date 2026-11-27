@@ -6,7 +6,14 @@ import {cashOnlyConfiguration,eligibleLiveAccount} from './live-risk.mjs';
 const INCIDENT_ID='00000000-0000-4000-8000-000000000002';
 const ACTIVE=new Set(['CLAIMED','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED']);
 const TERMINAL=new Set(['FILLED','CANCELED','EXPIRED','REJECTED']);
-const OPEN=new Set(['new','accepted','pending_new','partially_filled']);
+// An order with a cancel or replace in flight is STILL WORKING at the
+// exchange and can still trigger, so it is open until the broker confirms
+// otherwise. Leaving these out cost real protection on 2026-11-27: the owner
+// cancelled the DIS and IEF stops, Alpaca reported pending_cancel for a few
+// seconds, observation() called that neither open nor terminal, and both
+// children dropped to UNKNOWN holding their share reservations -- so the
+// positions could not be sold either, right after losing their stops.
+const OPEN=new Set(['new','accepted','pending_new','partially_filled','pending_cancel','pending_replace']);
 const fail=code=>{const e=new ReviewError(409,`Reviewed protection is unavailable (${code}).`);e.code=code;throw e;};
 const check=(condition,code='PROTECTION_UNAVAILABLE')=>{if(!condition)fail(code);};
 function units(value,places=9){
