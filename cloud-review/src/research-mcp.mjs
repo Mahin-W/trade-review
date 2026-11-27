@@ -17,6 +17,17 @@ const PROTOCOLS = new Set(['2025-03-26', '2025-06-18', '2025-11-25', '2026-07-28
 const PUBLIC_TOOL_NAMES = new Set(['get_research_policy','start_research_run','complete_research_run','create_research_draft','get_research_draft_status']);
 const TOOL_NAMES = new Set([...PUBLIC_TOOL_NAMES,'get_trade_context','create_trade_proposal','get_trade_proposal_receipt','get_market_data']);
 const CLIENT_PROTOCOL_ERRORS = new Set([-32700,-32600,-32601,-32602]);
+// This server is stateless, so it configures maxSubscriptions:0 and the SDK
+// answers subscriptions/listen with -32603 "Subscription limit reached". That
+// refusal is the configured answer to an optional capability the client probes
+// at handshake -- not an outage. Classifying it as one drove
+// requests/research-protocol to 685 generations of false alarms over three
+// weeks while every run that reached the Worker still completed. Like the
+// optional SSE GET probe above, it proves neither failure nor recovery.
+const SUBSCRIPTION_METHODS = new Set(['subscriptions/listen','subscriptions/acknowledged']);
+const INTERNAL_ERROR = -32603;
+const configuredSubscriptionRefusal = (method,error) =>
+  SUBSCRIPTION_METHODS.has(method) && error?.code===INTERNAL_ERROR;
 const encoder = new TextEncoder();
 const headers = {
   'Cache-Control': 'no-store',
@@ -231,6 +242,7 @@ export function createResearchMcpHandler({onCreated,now=Date.now,tradingFactory,
       const outgoing=await envelope(response.clone());
       if(response.status>=500)await observeFailure(new ReviewError(response.status,'Research protocol failed.'),'research-protocol',`http-${response.status}:${incoming?.method??'unknown'}`);
       else if(response.status>=400||CLIENT_PROTOCOL_ERRORS.has(outgoing?.error?.code)||(!invoked&&outgoing?.result?.isError))await observeInput(false,inputSubject);
+      else if(configuredSubscriptionRefusal(incoming?.method,outgoing?.error)){/* Configured refusal of an optional capability. */}
       else if(outgoing?.error)await observeFailure(new ReviewError(503,'Research protocol failed.'),'research-protocol',
         `envelope:${incoming?.method??'unknown'}:code=${outgoing.error?.code??'none'}:${String(outgoing.error?.message??outgoing.error).slice(0,80)}`);
       else if(!invoked&&(outgoing||response.status===202)){await observeInput(true);await observeSuccess('research-protocol');}

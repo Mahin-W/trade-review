@@ -430,3 +430,28 @@ test('official SDK clients complete both legacy and current stateless lifecycle'
     } finally {await client.close();}
   }
 });
+
+test('the configured subscription refusal is not recorded as an operational failure',async t=>{
+ const observed=[];const {handle,env}=fixture(t,{onOperationalFailure:async value=>observed.push(value),onOperationalSuccess:async value=>observed.push(value)});
+ // This server is stateless and sets maxSubscriptions:0, so the SDK refuses the
+ // client's optional handshake probe with -32603 "Subscription limit reached"
+ // under HTTP 200. Treating that configured answer as an outage drove
+ // requests/research-protocol to 685 generations of false alarms over three
+ // weeks while every run that reached the Worker still completed.
+ const envelope={'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{}};
+ const probe=await handle(request(
+  {jsonrpc:'2.0',id:11,method:'subscriptions/listen',params:{notifications:['*'],_meta:envelope}},
+  {headers:{'MCP-Protocol-Version':'2026-07-28','Mcp-Method':'subscriptions/listen'}}),env);
+ const body=await decode(probe);
+ assert.equal(probe.status,200);
+ assert.equal(body.error?.code,-32603,'The stateless server must still refuse the optional subscription.');
+ assert.deepEqual(observed.filter(x=>!x.ok),[],'A configured refusal must not open a health incident.');
+ assert.equal(observed.some(x=>x.subject==='research-protocol'&&x.ok),false,'A refused probe proves neither failure nor recovery.');
+ // The guard is scoped to that one method/code pair: a genuine backend fault on
+ // a real tool call is still recorded.
+ observed.length=0;
+ const {handle:broken,env:brokenEnv,db}=fixture(t,{onOperationalFailure:async value=>observed.push(value)});
+ db.batch=async()=>{throw Error('PRIVATE_PERSISTENCE_SENTINEL');};
+ await decode(await broken(request(call('start_research_run',{runKey:draft().runKey,scheduledHour:10,attemptKey:'still-observed'})),brokenEnv));
+ assert.ok(observed.some(x=>!x.ok&&x.code==='REQUEST_FAILED'),'A real failure must still be observed.');
+});
