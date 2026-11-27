@@ -4,7 +4,7 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — November 27, 2026, the chronic MCP fault identified and silenced at the source:** Worker `16e07968-7d46-4c15-abbc-342679b40be1` is deployed after **958 unit tests, four isolated native runtime checks and the release gate**, digest `981e4d1ad41697f5577737a1cd2eb69cea156873695fc35f792771dd40067a78`. The `requests/research-protocol` incident — generation 685, the most-repeated in the system — was this app classifying its own configured `maxSubscriptions: 0` refusal as a backend outage. It was captured live in a worker tail during the 12:00 run, reproduced exactly against the real SDK, and is now excluded by a mutation-tested guard. It never cost a run. Separately, the connector was found with `get_trade_context` and `create_trade_proposal` reset to "Needs approval" by the November 25–26 schema changes; after the owner restored them, the 12:00 run completed `report_created` with one card. See **Health alerts** and **Research and operational monitoring** below.
+**Current operational release — November 27, 2026, proposals visible again and the chronic MCP fault silenced at the source:** Worker `164d772a-e360-497c-8740-4ae3bbc6d406` is deployed after **960 unit tests, four isolated native runtime checks and the release gate**. The `requests/research-protocol` incident — generation 685, the most-repeated in the system — was this app classifying its own configured `maxSubscriptions: 0` refusal as a backend outage. It was captured live in a worker tail during the 12:00 run, reproduced exactly against the real SDK, and is now excluded by a mutation-tested guard. It never cost a run. Separately, the connector was found with `get_trade_context` and `create_trade_proposal` reset to "Needs approval" by the November 25–26 schema changes; after the owner restored them, the 12:00 run completed `report_created` with one card. See **Health alerts** and **Research and operational monitoring** below.
 
 **Previous release — November 26, 2026, quiet health alerts:** Worker `f8f5e77b-8b4f-4d1f-8555-21c58ddc3d98` was deployed after **957 unit tests, four isolated native runtime checks and the release gate**, digest `68b441e9244b23439573fa4d1b405850778bbec2c4b910150051765cad225e2c`. Migration `0025_sustained_health_alerts.sql` is applied remotely and the three health triggers were verified in production.
 
@@ -99,6 +99,26 @@ The watchdog already damps its own re-opens to once an hour, but `protection.mjs
 - **A sustained fault is announced once**, not every cycle.
 
 Nothing is hidden. The health page and the status endpoint report a component as failing from its first failed observation, and `protectionReady` still blocks new buys immediately. Only the repeat push waits. One implementation note: `INSERT OR IGNORE` inside a trigger is overridden by the conflict policy of the statement that fired it, and both writers here are upserts, so the deduplication is an explicit `NOT EXISTS` guard rather than a conflict clause.
+
+#### Every proposal was invisible for a day, and the cause was a copied number
+
+On 2026-11-27 the desk showed `0 active` while a real PENDING ILMN exit sat in the journal, unexpired, and `/api/trade-intents` returned it correctly. The browser verifies the trading status before it will populate its inbox, and `validTrading()` hard-coded `dailyTurnoverPercent <= 120`. That limit was raised to **150** on 2026-11-26 for short-horizon compounding, so `validTrading` returned false, the branch that assigns `state.intents` never ran, and **every card disappeared** behind one generic "could not be verified" line.
+
+`public/review-contract.js` opens by warning about exactly this: the same numbers were written twice, drifted on 2026-11-19, and silently hid valid cards. The 2026-11-26 change updated the server policy and the MCP schema cap and missed the third copy in the browser. The ceiling now lives in the shared contract with the rest of these values, and `tests/shared-contract.test.mjs` fails if either side moves past the other or if a literal comparison returns to `app.js`.
+
+Two things made it expensive. `state.hiddenIntents` counts cards dropped by per-row validation but **is never displayed**, and a status that fails verification produces the same empty inbox as a genuinely empty one. A card that exists and cannot be seen should not look identical to no card.
+
+#### A broker-moved stop blocked every buy for nine days
+
+Alpaca holds NEE's reviewed GTC stop at **77.33**; the owner approved **77.96** — same order id, same `client_order_id`, full quantity, no `replaces` chain, and no `DIV` activity that would explain an adjustment. `observation()` refuses it, which is correct: an unapproved trigger must fail closed, and `protectionReady` then blocks new buys.
+
+What was wrong is that both catch blocks flattened every cause to "uncertain", so the journal recorded `PROTECTION_LOOKUP_UNCERTAIN` for nine days — pointing at the network while the real answer was a changed trigger, with a health incident reaching 64 failures and sells passing while buys silently could not. The thrown code is kept now, on both the submit and reconcile paths, so this reads `PROTECTION_MISMATCH`.
+
+**The mismatch itself is deliberately not cleared.** Widening the tolerance cannot work: NEE sits 0.81% below its approved trigger and an existing test pins 1.05% as invalid, so no percentage band separates a corporate action from a wrong trigger. Resolving a live protective order that does not match its approval is the owner's decision.
+
+#### A missed slot is retried, not abandoned
+
+On 2026-11-27 the 09:00, 10:00 and 11:00 slots were each lost by a run that gave up about two minutes in, while the endpoint was healthy and the lease would have accepted a start for another hour. All seven prompts now retry the direct `get_research_policy` call about every two minutes until **slot+45** before reporting incomplete; the lease still accepts a start to slot+75, which leaves the **Run now** recovery window intact.
 
 #### The chronic `requests/research-protocol` fault was a false alarm
 

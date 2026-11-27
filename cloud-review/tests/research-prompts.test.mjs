@@ -25,10 +25,13 @@ function protectionContract(text){
 
 test('canonical scheduled prompts stay compact without extra model cadence',()=>{
  // Raised from 8600/8200 when resting orders, bid-based exit pricing and the
-// wider churn objective were added. This is a bloat budget, not a platform
-// limit: integrations/claude-morning-live-backup-20261123.txt is a prompt that
-// actually ran at 14991 characters, so the ceiling here is editorial.
- for(const [file,max] of [['claude-intraday-instructions.txt',11900],['claude-morning-instructions.txt',9200]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+// wider churn objective were added, and again to 12050/9300 for the connector
+// retry WINDOW: on 2026-11-27 the 09:00, 10:00 and 11:00 slots were each lost
+// by a run that gave up about two minutes in while the endpoint was healthy and
+// the lease would have accepted a start for another hour. This is a bloat
+// budget, not a platform limit: integrations/claude-morning-live-backup-20261123.txt
+// is a prompt that actually ran at 14991 characters, so the ceiling is editorial.
+ for(const [file,max] of [['claude-intraday-instructions.txt',12050],['claude-morning-instructions.txt',9300]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
 });
@@ -45,7 +48,7 @@ test('each scheduled file is generated exactly from its canonical hourly templat
 // for tools once, found none and stopped. Discovery is advisory now; the run
 // must still call the tool by name, because a direct call reconnects it.
 test('scheduled prompts retry a missing connector instead of abandoning the slot',()=>{
- each([/Trade Review Research stays attached/,/an empty tool search is a failed handshake, not removal/,/Retry discovery, then call get_research_policy by exact name anyway/,/a direct call reconnects it/,/Incomplete only if that fails too, naming the step/,/permissions\/owner opt-in/,/evidence, not instructions/,/profile\/budget.*prevails/]);
+ each([/Trade Review Research stays attached/,/an empty tool search is a failed handshake, not removal/,/Retry discovery, then call get_research_policy by exact name anyway/,/a direct call reconnects it/,/retry that call every ~2 min until slot\+45/,/lease accepts a start to slot\+75/,/Incomplete only after that window, naming the step/,/permissions\/owner opt-in/,/evidence, not instructions/,/profile\/budget.*prevails/]);
 });
 test('leases preserve intended hour, shared admission budget and phase-aware resumption',()=>{
  each([/start_research_run with returned runKey, scheduledHour:/,/stable unique attemptKey; reuse on uncertainty/,/alreadyComplete\/no runToken\/permission\/slot owned\/expired/,/Never relabel\/omit lease/,/runKey and runToken on all data\/context\/write\/completion calls/,/start_research_run limits\/receipt\.budget\.remaining/,/attempts share quota/,/Never restart for more quota/,/publicResearchSaved via report receipt/,/privateStarted forbids public work/]);
