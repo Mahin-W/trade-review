@@ -1788,6 +1788,10 @@ function renderTrades() {
   }
   const protection=$('protection-coverage');protection.replaceChildren();
   if(verified&&state.protection){
+    // Same reason: unresolved coverage is what blocks new buys, so the section
+    // that explains it must not stay folded away.
+    const needsOwner=(state.protection.reviewedChildren??[]).some(c=>c.state==='UNKNOWN'&&c.reason==='PROTECTION_MISMATCH');
+    if(needsOwner||state.protection.unresolvedProtection)protection.closest('details')?.setAttribute('open','');
     protection.append(element('p','tiny-note','Protection coverage is based on broker orders. A buy approval authorizes only its exact reviewed stop after confirmed whole-share fills. Stops have gaps, regular-session triggers, and broker expiry limits; they do not guarantee a sale price.'));
     for(const p of state.protection.positions)protection.append(element('p','tiny-note',`${p.symbol}: ${p.coverage} coverage; held ${p.heldQty}, protected ${p.protectedQty??'unknown'}, unprotected ${p.unprotectedQty??'unknown'} shares.`));
     if(state.protection.unresolvedProtection)protection.append(element('p','message message-error',`${state.protection.unresolvedProtection} reviewed purchase(s) have unresolved protection. Check saved stop status before adding exposure.`));
@@ -1801,6 +1805,10 @@ function renderTrades() {
       const mismatched=child.state==='UNKNOWN'&&child.reason==='PROTECTION_MISMATCH';
       if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)||mismatched){
         const review=element('details','protection-actions');
+        // A stop the broker moved is the only thing blocking every buy, and it
+        // was sitting behind two collapsed disclosures: the owner saw a summary
+        // line and nothing else. Anything that needs a decision opens itself.
+        if(mismatched)review.open=true;
         review.append(element('summary','',mismatched?'Resolve this stop: the broker changed its trigger':'Review removal of this protective stop'));
         if(mismatched)review.append(element('p','message message-error',`The broker is holding this order at a trigger that does not match the USD ${child.stopPrice} you approved, so it does not count as protection and new buys stay blocked. Cancelling removes the unapproved order and releases these shares; it does not sell them.`));
         review.append(element('p','proposal-disclaimer','Removing this stop leaves its remaining shares unprotected. It does not sell them. An earlier discretionary sale needs a separate trade approval. A cancellation request is not confirmation; the stop may fill first.'));

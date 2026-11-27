@@ -122,7 +122,7 @@ Three changes open it, and none of them accept an unapproved trigger:
 
 - **A cancelled, expired or rejected order that never sold is recorded as terminal whatever its trigger says.** It is not protection, so saying so is honest — and it is the only way such a child can leave `UNKNOWN`. A mismatched trigger is still refused on every live order and on any order that actually sold.
 - **The owner may cancel a child sitting in `UNKNOWN` with reason `PROTECTION_MISMATCH`.** Cancelling only ever removes an order that does not match the approval, and it stays an explicit owner action with passkey, payload hash and a recorded operator action.
-- **The desk renders that control.** It previously appeared only for `ACKNOWLEDGED`/`PARTIALLY_FILLED` children, so the server-side permission alone would have left nothing to tap.
+- **The desk renders that control, and opens it.** It previously appeared only for `ACKNOWLEDGED`/`PARTIALLY_FILLED` children, so the server-side permission alone would have left nothing to tap — and even once rendered it sat behind *two* collapsed `<details>`: "Protective stops and coverage", and the per-stop review inside it. The owner saw a summary line and nothing else, which is indistinguishable from the control not existing. Unresolved coverage and a stop awaiting a decision now expand themselves.
 
 Cancelling still does **not** mark the position covered: `unresolvedProtection` stays 1 for a held, unprotected share, which is the existing deliberate invariant. Selling the position retires the range through `VERIFIED_FLAT_POSITION` and restores `protectionReady`.
 
