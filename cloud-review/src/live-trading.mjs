@@ -133,7 +133,16 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   let child=await coordinator.store.get(input.protectionId);if(!child||child.parentId!==id)fail('NOT_FOUND',404);
   if(!['FILLED','CANCELED','EXPIRED','REJECTED'].includes(child.state))child=await coordinator.reconcile(child);
   if(['FILLED','CANCELED','EXPIRED','REJECTED'].includes(child.state))return {intent,protection:safeChild(child),cancel:{requested:false,confirmed:child.state==='CANCELED'},trading:await status()};
-  if(!['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)||!child.brokerOrderId)fail('UNRESOLVED_ORDER');
+  // A child whose trigger no longer matches its approval sits in UNKNOWN, and
+  // UNKNOWN used to be uncancellable -- so NEE's mismatched stop deadlocked the
+  // account: the order could not be accepted, could not be cancelled, could not
+  // be retired, its shares stayed reserved so the position could not even be
+  // sold, and protectionReady blocked every buy for nine days. Cancelling an
+  // order that does not match what the owner approved only ever REMOVES an
+  // unapproved order, so the owner may do it once a lookup has actually found
+  // that order and named the mismatch.
+  const resolvedMismatch=child.state==='UNKNOWN'&&child.reason==='PROTECTION_MISMATCH';
+  if(!(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)||resolvedMismatch)||!child.brokerOrderId)fail('UNRESOLVED_ORDER');
   const claimed=await env.DB.prepare('INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING RETURNING id')
    .bind('cancel-protection:'+child.id,env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER,id,'cancel_protection','Explicit cancellation of the reviewed protective child.',intent.payloadHash,new Date(time()).toISOString()).first();
   if(claimed){try{await client(true).cancelOrder(child.brokerOrderId);}catch{/* A lost cancellation response is reconciled, never blindly retried. */}}

@@ -1794,9 +1794,15 @@ function renderTrades() {
     for(const child of state.protection.reviewedChildren??[]){
       const row=element('div','protective-order');
       row.append(element('p','tiny-note',`${child.symbol}: reviewed stop USD ${child.stopPrice} for ${child.qty} shares · ${child.state.replaceAll('_',' ')} · ${child.filledQty} sold.`));
-      if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)){
+      // A broker that moves a reviewed stop away from its approved trigger used
+      // to be unresolvable: the order was refused as protection, its state sat
+      // at UNKNOWN, and UNKNOWN rendered no control at all, so the shares stayed
+      // reserved and every buy stayed blocked with nothing for the owner to tap.
+      const mismatched=child.state==='UNKNOWN'&&child.reason==='PROTECTION_MISMATCH';
+      if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)||mismatched){
         const review=element('details','protection-actions');
-        review.append(element('summary','','Review removal of this protective stop'));
+        review.append(element('summary','',mismatched?'Resolve this stop: the broker changed its trigger':'Review removal of this protective stop'));
+        if(mismatched)review.append(element('p','message message-error',`The broker is holding this order at a trigger that does not match the USD ${child.stopPrice} you approved, so it does not count as protection and new buys stay blocked. Cancelling removes the unapproved order and releases these shares; it does not sell them.`));
         review.append(element('p','proposal-disclaimer','Removing this stop leaves its remaining shares unprotected. It does not sell them. An earlier discretionary sale needs a separate trade approval. A cancellation request is not confirmation; the stop may fill first.'));
         const button=element('button','button button-secondary','Approve cancellation of this exact stop');button.type='button';button.dataset.protectionId=child.id;
         button.addEventListener('click',()=>void cancelReviewedProtection(child));review.append(button);row.append(review);

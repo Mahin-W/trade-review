@@ -66,8 +66,17 @@ function observation(order,child){
   order.asset_class==='us_equity'&&['simple',''].includes(order.order_class)&&order.time_in_force==='gtc'&&order.extended_hours===false&&
   order.limit_price==null&&order.replaces==null&&order.replaced_by==null&&order.take_profit==null&&order.stop_loss==null&&
   (order.legs==null||Array.isArray(order.legs)&&order.legs.length===0),'PROTECTION_MISMATCH');
- check(units(order.qty)===q(child.qty)&&units(order.stop_price,4)===units(child.stopPrice,4),'PROTECTION_MISMATCH');
+ check(units(order.qty)===q(child.qty),'PROTECTION_MISMATCH');
  const fill=units(order.filled_qty),total=q(child.qty),terminal=['filled','canceled','expired','rejected'].includes(order.status);
+ // A cancelled, expired or rejected order that never sold is not protection
+ // whatever its trigger says, and recording that honestly is the ONLY way a
+ // child whose trigger stopped matching can ever leave UNKNOWN. Without this,
+ // cancelling the order changes nothing: the price check threw first, so the
+ // child stayed UNKNOWN, its shares stayed reserved and every buy stayed
+ // blocked with no path out for anyone, the owner included. A trigger that
+ // does not match its approval is still refused on every live order, and on
+ // any order that actually sold.
+ if(!(terminal&&fill===0n))check(units(order.stop_price,4)===units(child.stopPrice,4),'PROTECTION_MISMATCH');
  check(fill<=total&&(OPEN.has(order.status)||terminal),'PROTECTION_UNRESOLVED');
  check(order.status!=='filled'||fill===total,'PROTECTION_MISMATCH');
  check(!OPEN.has(order.status)||fill<total,'PROTECTION_MISMATCH');

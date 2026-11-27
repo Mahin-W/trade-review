@@ -114,7 +114,17 @@ Alpaca holds NEE's reviewed GTC stop at **77.33**; the owner approved **77.96** 
 
 What was wrong is that both catch blocks flattened every cause to "uncertain", so the journal recorded `PROTECTION_LOOKUP_UNCERTAIN` for nine days — pointing at the network while the real answer was a changed trigger, with a health incident reaching 64 failures and sells passing while buys silently could not. The thrown code is kept now, on both the submit and reconcile paths, so this reads `PROTECTION_MISMATCH`.
 
-**The mismatch itself is deliberately not cleared.** Widening the tolerance cannot work: NEE sits 0.81% below its approved trigger and an existing test pins 1.05% as invalid, so no percentage band separates a corporate action from a wrong trigger. Resolving a live protective order that does not match its approval is the owner's decision.
+**The mismatch itself is deliberately not auto-cleared.** Widening the tolerance cannot work: NEE sits 0.81% below its approved trigger and an existing test pins 1.05% as invalid, so no percentage band separates a corporate action from a wrong trigger. Accepting a trigger the owner never approved is not something the app should decide.
+
+What *was* wrong is that **nobody could resolve it, including the owner.** The order could not be accepted, `cancelProtection` refused any child that was not `ACKNOWLEDGED`/`PARTIALLY_FILLED`, retirement is refused while a child is active, no replacement child is claimed for a range that already has one, and the shares stayed reserved so the position could not even be sold. A deadlock with no exit, behind a health alert that named the network.
+
+Three changes open it, and none of them accept an unapproved trigger:
+
+- **A cancelled, expired or rejected order that never sold is recorded as terminal whatever its trigger says.** It is not protection, so saying so is honest — and it is the only way such a child can leave `UNKNOWN`. A mismatched trigger is still refused on every live order and on any order that actually sold.
+- **The owner may cancel a child sitting in `UNKNOWN` with reason `PROTECTION_MISMATCH`.** Cancelling only ever removes an order that does not match the approval, and it stays an explicit owner action with passkey, payload hash and a recorded operator action.
+- **The desk renders that control.** It previously appeared only for `ACKNOWLEDGED`/`PARTIALLY_FILLED` children, so the server-side permission alone would have left nothing to tap.
+
+Cancelling still does **not** mark the position covered: `unresolvedProtection` stays 1 for a held, unprotected share, which is the existing deliberate invariant. Selling the position retires the range through `VERIFIED_FLAT_POSITION` and restores `protectionReady`.
 
 #### A missed slot is retried, not abandoned
 

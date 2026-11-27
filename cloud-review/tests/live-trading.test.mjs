@@ -1070,3 +1070,49 @@ test('the resting allowance is reported separately from same-session turnover',a
   assert.equal(committed.drafting.turnover.spent,'0.00','an open resting order spends no same-session turnover');
  }finally{h.close();}
 });
+
+test('a stop the broker moved away from its approval can be cancelled by the owner and stops reserving its shares',async()=>{
+ // NEE deadlocked the live account for nine days. Alpaca held the reviewed stop
+ // at a trigger the owner never approved, so observation() refused it (right)
+ // and the child sat UNKNOWN. UNKNOWN was uncancellable, retirement is refused
+ // while a child is active, no replacement is ever claimed for a range that
+ // already has one, the shares stayed RESERVED so the position could not even
+ // be sold, and protectionReady blocked every buy. Nobody could get out of it.
+ const h=harness();try{
+  await h.service().activate();
+  const first=await h.service().create(payload());
+  const submitted=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});
+  h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];
+  await h.service().reconcileAll();
+  const child=(await h.service().maintainProtection()).protection;
+  assert.equal(child.state,'ACKNOWLEDGED');
+  // The broker moves the trigger on the order it already holds.
+  const brokerStop=h.state.sent.get(child.clientOrderId);
+  brokerStop.stop_price='94.37';
+  h.state.now++;
+  await h.service().maintainProtection();
+  const stuck=(await h.service().list()).protection.reviewedChildren[0];
+  assert.equal(stuck.state,'UNKNOWN','An unapproved trigger must still fail closed.');
+  assert.equal(stuck.reason,'PROTECTION_MISMATCH','and must say why.');
+  assert.equal(stuck.reservedQty,1,'while it reserves the share it claims to protect.');
+  assert.equal((await h.service().status()).protectionReady,false);
+  // The owner can now remove the order that does not match their approval.
+  const input={payloadHash:first.intent.payloadHash,protectionId:child.id};
+  h.state.now++;
+  let result=await h.service().cancelProtection(first.intent.id,input);
+  assert.equal(result.cancel.requested,true,'an UNKNOWN mismatched child must be cancellable');
+  Object.assign(brokerStop,{status:'canceled'});h.state.orders=[];h.state.now++;
+  result=await h.service().cancelProtection(first.intent.id,input);
+  assert.equal(result.cancel.confirmed,true,'a cancelled unsold order is terminal whatever its trigger said');
+  const freed=(await h.service().list()).protection.reviewedChildren[0];
+  assert.equal(freed.state,'CANCELED');
+  assert.equal(freed.reservedQty,0,'the share is released, so the position can be sold');
+  // The held share is still deliberately unresolved: cancelling protection does
+  // not pretend the position is covered, and selling it is what clears that.
+  assert.equal((await h.service().status()).unresolvedProtection,1);
+  h.state.positions=[];h.state.now++;
+  assert.equal((await h.service().maintainProtection()).healthy,true);
+  assert.equal((await h.service().status()).protectionReady,true,'a flat position retires the range and unblocks buys');
+ }finally{h.close();}
+});
