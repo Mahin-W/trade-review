@@ -79,3 +79,37 @@ test('every published risk limit satisfies the ceiling the browser checks it aga
  assert.doesNotMatch(read('public/app.js'),/dailyTurnoverPercent\s*[<>]=?\s*\d+/,
   'public/app.js must use the shared ceiling, not a literal comparison.');
 });
+
+test('the owner-cancellable protection states live only in the contract',()=>{
+ // The render gate, the click handler beneath it and the server gate each held
+ // their own copy of this state list. On 2026-11-27 two were widened to let the
+ // owner clear a stop the broker had moved (UNKNOWN + PROTECTION_MISMATCH) and
+ // the click handler was missed, so the control rendered, the tap returned on a
+ // stale list, and no request was ever sent -- a button that did nothing while
+ // NEE's unapproved stop kept every buy blocked. One definition, three callers.
+ // The working-state pair legitimately appears elsewhere for other decisions
+ // (cancelling a parent order, reservation invariants, coverage accounting), so
+ // the rule is scoped to the thing that drifted: deciding cancellability from a
+ // hand-written reason comparison, and the two consumers using the predicate.
+ for(const file of ['public/app.js','src/live-trading.mjs']){
+  const text=read(file);
+  assert.doesNotMatch(text,/reason\s*===?\s*'PROTECTION_MISMATCH'/,
+   `${file} compares reason to a literal. Use cancellableProtection from public/review-contract.js.`);
+  assert.match(text,/cancellableProtection/,
+   `${file} must decide cancellability through the shared predicate.`);
+ }
+ const child={state:'UNKNOWN',reason:contract.PROTECTION_MISMATCH_REASON};
+ assert.equal(contract.cancellableProtection(child),true,'a broker-moved stop must stay cancellable');
+ for(const state of contract.WORKING_PROTECTION_STATES){
+  assert.equal(contract.cancellableProtection({state}),true,`${state} must be cancellable`);
+ }
+ // Fail closed everywhere else: an uncertain lookup is not licence to cancel,
+ // and a settled order must not be cancelled twice.
+ assert.equal(contract.cancellableProtection({state:'UNKNOWN',reason:'PROTECTION_LOOKUP_UNCERTAIN'}),false);
+ assert.equal(contract.cancellableProtection({state:'UNKNOWN'}),false);
+ for(const state of ['CLAIMED','FILLED','CANCELED','EXPIRED','REJECTED']){
+  assert.equal(contract.cancellableProtection({state,reason:contract.PROTECTION_MISMATCH_REASON}),false,`${state} must not be cancellable`);
+ }
+ assert.equal(contract.cancellableProtection(undefined),false);
+ assert.equal(contract.cancellableProtection(null),false);
+});

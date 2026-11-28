@@ -59,3 +59,24 @@ export const MAX_DAILY_TURNOVER_PERCENT = 400;
 export const MAX_ALLOCATION_PERCENT = 100;
 export const withinTurnoverCeiling = percent =>
   percent === undefined || (Number.isFinite(percent) && percent > 0 && percent <= MAX_DAILY_TURNOVER_PERCENT);
+
+// Which reviewed protective child the owner may cancel.
+//
+// This existed in three hand-written copies: the render gate in public/app.js,
+// the click handler right beneath it, and the server gate in
+// src/live-trading.mjs. On 2026-11-27 the render gate and the server gate were
+// widened to let the owner clear a stop the broker had moved away from its
+// approved trigger (state UNKNOWN, reason PROTECTION_MISMATCH) -- and the click
+// handler was missed. So the control rendered, the owner tapped it, and the
+// handler returned on its stale state list before sending anything: no request,
+// no error, no operator action row, a button that did nothing. NEE's stop stayed
+// live for another day and kept every buy blocked.
+//
+// The lesson is the same one the turnover ceiling above taught: a rule both
+// sides enforce is written once, here, and `tests/review-contract.test.mjs`
+// fails if a literal state list reappears in either consumer.
+export const PROTECTION_MISMATCH_REASON = 'PROTECTION_MISMATCH';
+export const WORKING_PROTECTION_STATES = Object.freeze(['ACKNOWLEDGED', 'PARTIALLY_FILLED']);
+export const cancellableProtection = child =>
+  WORKING_PROTECTION_STATES.includes(child?.state)
+  || (child?.state === 'UNKNOWN' && child?.reason === PROTECTION_MISMATCH_REASON);

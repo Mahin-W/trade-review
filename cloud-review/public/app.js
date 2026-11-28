@@ -1,4 +1,4 @@
-import {QUOTE_MAX_AGE_MS,FUTURE_SKEW_MS,supportedCreateWindow,supportedLiveReviewDuration,HISTORY_RANGES,INTRADAY_RANGES,PORTFOLIO_FRAMES,HOLDING_FRAMES,BASELINE_MINUTE_TOLERANCE_MS,BASELINE_DAILY_LOOKBACK_MS,withinTurnoverCeiling} from './review-contract.js';
+import {QUOTE_MAX_AGE_MS,FUTURE_SKEW_MS,supportedCreateWindow,supportedLiveReviewDuration,HISTORY_RANGES,INTRADAY_RANGES,PORTFOLIO_FRAMES,HOLDING_FRAMES,BASELINE_MINUTE_TOLERANCE_MS,BASELINE_DAILY_LOOKBACK_MS,withinTurnoverCeiling,cancellableProtection,PROTECTION_MISMATCH_REASON} from './review-contract.js';
 const $ = (id) => document.getElementById(id);
 const uuid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const requestedResearchId = new URL(location.href).searchParams.get('research');
@@ -1790,7 +1790,7 @@ function renderTrades() {
   if(verified&&state.protection){
     // Same reason: unresolved coverage is what blocks new buys, so the section
     // that explains it must not stay folded away.
-    const needsOwner=(state.protection.reviewedChildren??[]).some(c=>c.state==='UNKNOWN'&&c.reason==='PROTECTION_MISMATCH');
+    const needsOwner=(state.protection.reviewedChildren??[]).some(c=>c.state==='UNKNOWN'&&c.reason===PROTECTION_MISMATCH_REASON);
     if(needsOwner||state.protection.unresolvedProtection)protection.closest('details')?.setAttribute('open','');
     protection.append(element('p','tiny-note','Protection coverage is based on broker orders. A buy approval authorizes only its exact reviewed stop after confirmed whole-share fills. Stops have gaps, regular-session triggers, and broker expiry limits; they do not guarantee a sale price.'));
     for(const p of state.protection.positions)protection.append(element('p','tiny-note',`${p.symbol}: ${p.coverage} coverage; held ${p.heldQty}, protected ${p.protectedQty??'unknown'}, unprotected ${p.unprotectedQty??'unknown'} shares.`));
@@ -1802,8 +1802,8 @@ function renderTrades() {
       // to be unresolvable: the order was refused as protection, its state sat
       // at UNKNOWN, and UNKNOWN rendered no control at all, so the shares stayed
       // reserved and every buy stayed blocked with nothing for the owner to tap.
-      const mismatched=child.state==='UNKNOWN'&&child.reason==='PROTECTION_MISMATCH';
-      if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)||mismatched){
+      const mismatched=child.state==='UNKNOWN'&&child.reason===PROTECTION_MISMATCH_REASON;
+      if(cancellableProtection(child)){
         const review=element('details','protection-actions');
         // A stop the broker moved is the only thing blocking every buy, and it
         // was sitting behind two collapsed disclosures: the owner saw a summary
@@ -1946,12 +1946,18 @@ function validProtectiveChild(c){
     &&Number.isSafeInteger(c.qty)&&c.qty>0&&c.qty<=999999999&&Number.isFinite(c.filledQty)&&c.filledQty>=0&&c.filledQty<=c.qty
     &&(c.filledAveragePrice===undefined||c.filledAveragePrice===null||tradePrice(c.filledAveragePrice))
     &&(c.lastFillAt===undefined||c.lastFillAt===null||validTimestamp(c.lastFillAt))
-    &&['CLAIMED','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED'].includes(c.state);
+    &&['CLAIMED','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED'].includes(c.state)
+    // cancellableProtection reads reason, so it must be a typed value and not
+    // whatever the response happened to carry.
+    &&(c.reason===undefined||c.reason===null||typeof c.reason==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(c.reason));
 }
 async function cancelReviewedProtection(child){
   if(!tradeAvailable()||state.busy||state.loading||state.authBusy||!validProtectiveChild(child))return;
   const current=state.protection?.reviewedChildren?.find(c=>c.id===child.id);
-  if(!current||current.parentPayloadHash!==child.parentPayloadHash||!['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(current.state))return;
+  if(!current||current.parentPayloadHash!==child.parentPayloadHash)return;
+  // Anything rendered must either act or say why it cannot. A bare return here
+  // is what made the one control that mattered look broken.
+  if(!cancellableProtection(current)){notify('This stop is no longer in a state this control can cancel. Refresh to see its current status.',true);return;}
   await perform(async()=>{
     const result=await api(`/api/trade-intents/${encodeURIComponent(child.parentId)}/cancel-protection`,{payloadHash:child.parentPayloadHash,protectionId:child.id});
     if(!validTradeIntent(result.intent)||result.intent.id!==child.parentId||result.intent.payloadHash!==child.parentPayloadHash||!validProtectiveChild(result.protection)||result.protection.id!==child.id||result.protection.stopPrice!==child.stopPrice||!validTrading(result.trading))throw new Error('Stop cancellation could not be verified. Refresh before taking another action.');

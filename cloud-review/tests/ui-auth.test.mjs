@@ -42,6 +42,16 @@ class Element {
     this.append(...children);
   }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  // The desk opens the disclosure around anything that needs an owner decision
+  // by walking up from the panel, so the fake DOM has to support that walk or
+  // that line ships untested -- which is how a dead cancel button got through.
+  closest(selector) {
+    for (let node = this; node; node = node.parent) {
+      if (node.tagName === selector.toUpperCase()) return node;
+      if (selector.startsWith('.') && node.className.split(' ').includes(selector.slice(1))) return node;
+    }
+    return null;
+  }
   getAttribute(name) { return this.attributes.get(name); }
   focus() { this.focused = true; }
   set innerHTML(_value) { throw new Error('Untrusted report content must not use innerHTML'); }
@@ -1684,6 +1694,46 @@ test('protective stop cancellation binds its older parent hash and never implies
  assert.equal(button.disabled,false);button.events.get('click')();await h.settle();
  assert.deepEqual(h.requests.filter(r=>r.method==='POST').map(r=>({path:r.path,body:r.body})),[{path:`/api/trade-intents/${parent.id}/cancel-protection`,body:{payloadHash:parent.payloadHash,protectionId:child.id}}]);
  assert.match(h.elements.get('message').textContent,/not confirmed/);assert.doesNotMatch(h.elements.get('message').textContent,/now unprotected/);
+});
+
+test('a stop the broker moved can actually be cancelled, not just offered',async()=>{
+ // The render gate was widened for a broker-moved stop while the click handler
+ // kept its own narrower state list, so the control appeared, the owner tapped
+ // it, and the handler returned before sending anything: no request, no error
+ // message, no operator action. NEE's unapproved stop stayed live, its shares
+ // stayed reserved and every buy stayed blocked. Offering a control and acting
+ // on it must be decided by the same rule.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus()});
+ const base=tradeIntent(),parent={...base,payload:{...base.payload,order:{...base.payload.order,side:'buy',qty:'2'},protection:{type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false}},state:'FILLED',filledQty:2};
+ const child={id:'12345678-1234-1234-1234-123456789abc',parentId:parent.id,parentPayloadHash:parent.payloadHash,symbol:'NEE',qty:2,filledQty:0,stopPrice:'95.00',state:'UNKNOWN',reason:'PROTECTION_MISMATCH'};
+ h.backend.protectionParent=parent;h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,positions:[],reviewedChildren:[child],unresolvedProtection:1};
+ await h.click('refresh');
+ // It must say what is wrong and open itself, not hide behind a summary.
+ assert.match(h.text(),/broker changed its trigger/);
+ assert.match(h.text(),/does not count as protection/);
+ const button=descendants(h.elements.get('protection-coverage')).find(x=>x.tagName==='BUTTON');
+ assert.ok(button,'a broker-moved stop must render a cancellation control');
+ assert.equal(button.disabled,false);
+ button.events.get('click')();await h.settle();
+ assert.deepEqual(h.requests.filter(r=>r.method==='POST').map(r=>({path:r.path,body:r.body})),
+  [{path:`/api/trade-intents/${parent.id}/cancel-protection`,body:{payloadHash:parent.payloadHash,protectionId:child.id}}],
+  'the tap must reach the server rather than returning silently');
+});
+
+test('a control that cannot act says so instead of doing nothing',async()=>{
+ // An uncertain lookup is not licence to cancel, but a tap must never be a
+ // silent no-op either: that is indistinguishable from a broken button.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus()});
+ const base=tradeIntent(),parent={...base,payload:{...base.payload,order:{...base.payload.order,side:'buy',qty:'2'},protection:{type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false}},state:'FILLED',filledQty:2};
+ const child={id:'12345678-1234-1234-1234-123456789abc',parentId:parent.id,parentPayloadHash:parent.payloadHash,symbol:'NEE',qty:2,filledQty:0,stopPrice:'95.00',state:'ACKNOWLEDGED'};
+ h.backend.protectionParent=parent;h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,positions:[],reviewedChildren:[child],unresolvedProtection:0};
+ await h.click('refresh');
+ const button=descendants(h.elements.get('protection-coverage')).find(x=>x.tagName==='BUTTON');
+ // The order settles underneath the rendered control.
+ h.run("state.protection.reviewedChildren=[{...state.protection.reviewedChildren[0],state:'UNKNOWN',reason:'PROTECTION_LOOKUP_UNCERTAIN'}]");
+ button.events.get('click')();await h.settle();
+ assert.equal(h.requests.filter(r=>r.method==='POST').length,0,'an uncertain lookup must not be cancelled');
+ assert.match(h.elements.get('error').textContent,/no longer in a state this control can cancel/);
 });
 
 test('component health keeps unresolved failure ahead of newer success and explains recovery',async()=>{
