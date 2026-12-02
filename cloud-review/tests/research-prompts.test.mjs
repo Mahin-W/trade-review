@@ -33,7 +33,7 @@ test('canonical scheduled prompts stay compact without extra model cadence',()=>
 // the lease would have accepted a start for another hour. This is a bloat
 // budget, not a platform limit: integrations/claude-morning-live-backup-20261123.txt
 // is a prompt that actually ran at 14991 characters, so the ceiling is editorial.
- for(const [file,max] of [['claude-intraday-instructions.txt',12750],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+ for(const [file,max] of [['claude-intraday-instructions.txt',13150],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
 });
@@ -186,6 +186,16 @@ test('every prompt sizes the stop from volatility rather than yesterday low',()=
 // 198.95-202.29 against a 199.73 bid, so the mid was unreachable on a 6.3%
 // IEX spread. Execution compares the bid to the reviewed limit, so a sell
 // priced anywhere above the bid cannot fill however good the thesis is.
+// An open order reserves the symbol, not merely its own shares. Claude read
+// "sell unreserved shares only" as licence to sell the free fraction and was
+// refused PROTECTED_POSITION three times in one session on the same name.
+test('a name with an open order is off limits entirely, fraction included',()=>{
+ eachHourly([/An open order reserves the WHOLE SYMBOL, not just its own shares/,
+  /NO card on that name is admissible, not even its unreserved fraction \(server refuses PROTECTED_POSITION\)/,
+  /ARCC 0\.4964 free of 2\.4964 was refused three times in one session this way/,
+  /the owner must cancel the order in Trade Review first/]);
+});
+
 test('both sides are priced with slack, because the limit is rechecked when the owner approves',()=>{
  eachHourly([/LIMIT PRICING/,
   // Both sides, because a buy had no pricing rule at all and four of them were

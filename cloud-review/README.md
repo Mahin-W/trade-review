@@ -4,7 +4,9 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — December 2, 2026, limits priced with slack:** Worker `4ce46f12-10f7-45f3-a9cb-dd21a357cea4` is deployed after **1002 unit tests, four isolated native runtime checks and the release gate**.
+**Current operational release — December 2, 2026, limits priced with slack:** Worker `c8c37e51-c6fc-4030-b55d-8371a84429be` is deployed after **1003 unit tests, four isolated native runtime checks and the release gate**.
+
+A third cause, found in the same session's receipts: **an open order reserves the whole symbol, not just its own shares.** ARCC held 2.4964 shares with 2 reserved under a native trailing stop. Claude drafted a sell of the free 0.4964 four times, reading "sell unreserved shares only" as licence to sell the fraction, and the server refused `PROTECTED_POSITION` three times because the check is per symbol, not per share. The hourly prompt now says so explicitly and names the failure, so the slot is not spent re-drafting a card that cannot pass. **The rule itself is unchanged**: two orders contending for the same shares is an oversell hazard, and whether to relax it to the broker-reported available quantity is the owner's decision, not a bug to fix quietly.
 
 Roughly four in ten approved orders were being refused. Counted from the journal: 35 filled, 24 blocked, 4 expired, 1 declined — and **19 of the 24 blocks were the approval-time quote re-check** (PRICE_MOVED 11, WIDE_QUOTE 5, STALE_DATA 3). Two causes, both now fixed.
 
