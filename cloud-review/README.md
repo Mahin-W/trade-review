@@ -4,7 +4,19 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — December 2, 2026, a stop no longer strands the shares it does not hold:** Worker `8d61e9a3-5e7e-4f83-9a9c-4b432caae09e` is deployed after **1010 unit tests, four isolated native runtime checks and the release gate**.
+**Current operational release — December 2, 2026, the day change is measured from the previous close:** Worker `a0ef6d4d-1ffb-4307-bfe4-367b240d91a3` is deployed after **1011 unit tests, four isolated native runtime checks and the release gate**.
+
+Alpaca measures `change_today` and `unrealized_intraday_pl` from `lastday_price`, confirmed against the live account — `(current − lastday) × qty` exactly on all four positions — so **every holding figure was already relative to yesterday's close.** The account equity curve was not: the 1D window started at this session's open, so the hero change and Holdings' Period P&L disagreed with the holdings beside them, and an overnight gap vanished from the account figure entirely.
+
+- **1D now runs from the previous regular close** to the cutoff, labelled "Since the previous close". While a session is open that is the **last completed** close; once it has ended the cutoff *is* that close, so the baseline becomes the one before it. The window-guard bound moves from one day to five, because a Monday reads back to Friday and a holiday weekend stretches further. An empty window at the opening instant stays legal, since the same helper still serves the stock chart from this session's open.
+- **The baseline is the exact close observation**, found by the same boundary read every other range uses, so `baselineSource` is `minute_history` rather than a session-open special case. A completed minute bar is labelled at its interval end, so the 15:59 observation reads as 16:00 and the period is open at that left edge.
+- The 1D chart now shows the overnight gap as a session break rather than omitting it.
+
+**Caught by the isolated runtime smoke, not by the unit tests:** the first version used `previousCloseMs` unconditionally, which while a session is open is the close *before* last — so an open Tuesday measured from Friday and skipped Monday entirely. The unit fixtures had that wrong date baked into their expectations. The smoke suite is the reason it did not ship.
+
+**One uncovered path:** a first session with no earlier close falls back to the session open, keeps the "This session" label and says so in its notes. The portfolio-history fixture's calendar override would not reproduce that case, and the test was removed rather than left failing.
+
+**Previous release — December 2, 2026, a stop no longer strands the shares it does not hold:** Worker `8d61e9a3-5e7e-4f83-9a9c-4b432caae09e`, **1010 unit tests**.
 
 `PROTECTED_POSITION` refused any second order on a symbol with an open order, so ARCC's 0.4964 free shares were unsellable behind a trailing stop covering the other 2 — four attempts in one session, three refused this way. **A sell of the free remainder is now admitted beside a native protective stop.**
 

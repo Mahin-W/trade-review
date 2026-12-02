@@ -11,7 +11,7 @@ function history(points,timeframe='5Min',cashflow={}){return {timeframe,timestam
 function fixture({range='1D',now=NOW}={}){
  const query=displayCalendarQuery(now),calendar=[];for(let day=Date.parse(query.start+'T12:00:00Z');day<=Date.parse(query.end+'T12:00:00Z');day+=DAY)if(![0,6].includes(new Date(day).getUTCDay()))calendar.push({date:iso(day).slice(0,10),open:'09:30',close:'16:00'});
  const session=resolveDisplaySession(calendar,now),cutoff=session.cutoffMs;
- const window=historyWindow(range,cutoff,range==='1D'?(session.previousCloseMs??session.sessionOpenMs):session.sessionOpenMs),start=Date.parse(window.start),tf={'1H':'1Min','1D':'5Min','1W':'1H','1M':'1D','3M':'1D','1Y':'1D','5Y':'1D'}[range];
+ const window=historyWindow(range,cutoff,range==='1D'?((session.isOpen?session.lastCloseMs:session.previousCloseMs)??session.sessionOpenMs):session.sessionOpenMs),start=Date.parse(window.start),tf={'1H':'1Min','1D':'5Min','1W':'1H','1M':'1D','3M':'1D','1Y':'1D','5Y':'1D'}[range];
  const state={account:{id:'private-test-account',currency:'USD',equity:'990.15',created_at:'2020-01-01T00:00:00Z'},
   baseline:history([[Math.floor(start/MINUTE)*MINUTE-MINUTE,1000.25]],'1Min'),
   main:history([[Math.ceil(start/MINUTE)*MINUTE,1001],[Math.floor((cutoff-2*3600000)/MINUTE)*MINUTE,995]],tf),calendar,close:history([[cutoff-MINUTE,990.15]],'1Min'),activities:[],override:null},calls=[];
@@ -33,10 +33,12 @@ test('period performance uses real whole-account equity and ignores provider P&L
  assert.deepEqual(out.window,{start:f.window.start,end:f.window.end,timeZone:'America/New_York',label:'Since the previous close'});
  // A one-day view runs from the PREVIOUS regular close, which is the basis
  // every holding figure beside it already uses: Alpaca measures change_today
- // and unrealized_intraday_pl from lastday_price. 2026-11-17 is a Tuesday, so
- // the previous close is Friday the 13th -- the overnight and weekend gap is
- // part of the day's result, not something the account curve may skip.
- assert.equal(out.window.start,iso(Date.parse('2026-11-13T21:00:00Z')));
+ // and unrealized_intraday_pl from lastday_price. 2026-11-17 is a Tuesday with
+ // the market open, so the close to measure from is MONDAY the 16th: while a
+ // session is open the baseline is the last completed close, and only once it
+ // has ended does the cutoff become that close and the baseline the one before.
+ // The overnight gap is part of the day's result, not something to skip.
+ assert.equal(out.window.start,iso(Date.parse('2026-11-16T21:00:00Z')));
  assert.equal(out.performance.startEquity,'1000.25');assert.equal(out.performance.endEquity,'990.15');assert.equal(out.performance.pnl,'-10.1');assert.equal(out.performance.equityChange,'-10.1');assert.equal(out.performance.netExternalFlow,'0');
  assert.equal(out.performance.returnPercent,Number((-10.1/1000.25*100).toFixed(8)));assert.equal(out.performance.flowsVerified,true);assert.equal(out.performance.returnMethod,'simple_no_external_flows');
  // The baseline is now the exact minute observation at that close, found by
@@ -241,7 +243,7 @@ test('the day period is the previous close to now, so the overnight gap counts a
  // overnight simply vanished from the account figure.
  const f=fixture();
  const out=await f.read();
- assert.equal(out.window.start,iso(Date.parse('2026-11-13T21:00:00Z')),'Tuesday reads back to the Friday close');
+ assert.equal(out.window.start,iso(Date.parse('2026-11-16T21:00:00Z')),'an open Tuesday reads back to the Monday close');
  assert.match(out.window.label,/previous close/);
  assert.equal(out.observed.baselineSource,'minute_history','the exact close observation, not a session-open special case');
  assert.equal(out.performance.startEquity,'1000.25');
@@ -251,6 +253,6 @@ test('the day period is the previous close to now, so the overnight gap counts a
  assert.notEqual(out.performance.equityChange,'-10.85');
  // The chart still breaks across the closure rather than drawing through it.
  assert.ok(out.points.length>=2);
- assert.equal(out.points[0].timestamp,iso(Date.parse('2026-11-13T21:00:00Z')));
+ assert.equal(out.points[0].timestamp,iso(Date.parse('2026-11-16T21:00:00Z')));
 });
 

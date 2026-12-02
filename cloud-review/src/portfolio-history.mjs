@@ -167,10 +167,10 @@ export async function readPortfolioHistory(env,input,{now=Date.now,fetchImpl=glo
  if(env?.ALPACA_READ_MODE!=='live'||!text(env.ALPACA_READ_KEY,512)||!text(env.ALPACA_READ_SECRET,512)||!text(env.ALPACA_EXPECTED_ACCOUNT_ID)||typeof now!=='function'||typeof fetchImpl!=='function'||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>4000)fail(503,'Portfolio history is unavailable.');
  const request=transport(env,fetchImpl,timeoutMs,performance.now()+12000);let account,endEquity;
  try{account=await request('/v2/account');endEquity=cents(account?.equity);check(object(account)&&account.id===env.ALPACA_EXPECTED_ACCOUNT_ID&&account.currency==='USD'&&endEquity!==null&&endEquity>=0n);}catch{fail(503,'The brokerage account could not be verified.');}
- const checkedAt=now();let session,requested,sessions,sessionStart;try{const calendar=await request('/v2/calendar',displayCalendarQuery(checkedAt));session=resolveDisplaySession(calendar,checkedAt);sessions=new Map(displayCalendarSessions(calendar,checkedAt).map(row=>[row.date,row]));sessionStart=input.range==='1D'?(session.previousCloseMs??session.sessionOpenMs):session.sessionOpenMs;requested=historyWindow(input.range,session.cutoffMs,sessionStart);}catch{fail(503,'The regular-session calendar could not be verified.');}
+ const checkedAt=now();let session,requested,sessions,sessionStart,priorClose;try{const calendar=await request('/v2/calendar',displayCalendarQuery(checkedAt));session=resolveDisplaySession(calendar,checkedAt);sessions=new Map(displayCalendarSessions(calendar,checkedAt).map(row=>[row.date,row]));priorClose=session.isOpen?session.lastCloseMs:session.previousCloseMs;sessionStart=input.range==='1D'?(priorClose??session.sessionOpenMs):session.sessionOpenMs;requested=historyWindow(input.range,session.cutoffMs,sessionStart);}catch{fail(503,'The regular-session calendar could not be verified.');}
  const cutoff=session.cutoffMs;
  const {range,...window}=requested,start=Date.parse(window.start),timeframe=FRAMES[range];
- const noPriorClose=range==='1D'&&session.previousCloseMs===null;
+ const noPriorClose=range==='1D'&&priorClose===null;
  if(noPriorClose)window.label='This session';
  const mainQuery={start:iso(timeframe==='1D'?start-BASELINE_DAILY_LOOKBACK_MS:start),end:window.end,timeframe};
  const baselineQuery={start:iso(Math.floor(start/MINUTE)*MINUTE-BASELINE_MINUTE_TOLERANCE_MS),end:window.start,timeframe:'1Min'};

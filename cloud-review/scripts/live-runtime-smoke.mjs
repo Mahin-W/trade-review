@@ -52,10 +52,12 @@ const outbound=async request=>{
    assert.equal(u.searchParams.get('intraday_reporting'),'market_hours');assert.equal(u.searchParams.get('pnl_reset'),'no_reset');assert.equal(u.searchParams.get('cashflow_types'),'ALL');
    const timeframe=u.searchParams.get('timeframe'),start=Date.parse(u.searchParams.get('start')),end=Date.parse(u.searchParams.get('end'));
    assert.ok(['1Min','5Min'].includes(timeframe));
-   // This fixture runs on Monday at noon. Its trailing-day boundary is Sunday,
-   // so the minute baseline is correctly empty. Only real regular-session
-   // Monday observations supply the explicitly partial displayed period.
-   const samples=(timeframe==='5Min'?[['2026-11-16T14:30:00Z',9500],['2026-11-16T14:35:00Z',9600],['2026-11-16T16:55:00Z',9800]]:[])
+   // This fixture runs on Monday at noon with the market open, so the day
+   // period starts at FRIDAY's close -- the last completed one. The minute
+   // series carries that closing observation; Monday's own 5-minute buckets
+   // supply the rest of the period.
+   const samples=(timeframe==='5Min'?[['2026-11-16T14:30:00Z',9500],['2026-11-16T14:35:00Z',9600],['2026-11-16T16:55:00Z',9800]]
+    :timeframe==='1Min'?[['2026-11-13T20:59:00Z',9500]]:[])
     .filter(([at])=>Date.parse(at)>=start&&Date.parse(at)<=end);
    const timestamp=samples.map(([at])=>Date.parse(at)/1000),equity=samples.map(([,value])=>value);
    return Response.json({timestamp,equity,profit_loss:equity.map(v=>v-9500),profit_loss_pct:equity.map(v=>(v-9500)/9500),base_value:9500,base_value_asof:'2026-11-13',cashflow:{},timeframe});
@@ -159,12 +161,14 @@ try{
  assert.equal(holdings.body.accountSummary.cashFlowAdjusted,false);
  const performance=await call('/api/portfolio/history?range=1D');assert.equal(performance.status,200,JSON.stringify(performance.body));
  assert.equal(performance.body.canExecute,false);assert.equal(performance.body.range,'1D');assert.equal(performance.body.performance.startEquity,'9500');assert.equal(performance.body.performance.endEquity,'10000');
- // A one-day view is this session, and its first completed in-session bucket is
- // the real opening baseline, not a degraded partial one.
+ // A one-day view runs from the last completed regular close, which is the
+ // basis Alpaca's own change_today and unrealized_intraday_pl use. Monday at
+ // noon reads back to Friday's close, so the overnight and weekend gap is
+ // inside the day's result rather than skipped by starting at today's open.
  assert.equal(performance.body.status,'available');assert.equal(performance.body.reason,null);
- assert.equal(performance.body.window.start,'2026-11-16T14:30:00.000Z');
- assert.equal(performance.body.observed.start,'2026-11-16T14:35:00.000Z');assert.equal(performance.body.observed.baselineSource,'session_open');
- assert.equal(performance.body.coverage.baseline,'session_open');
+ assert.equal(performance.body.window.start,'2026-11-13T21:00:00.000Z');
+ assert.equal(performance.body.observed.start,'2026-11-13T21:00:00.000Z');assert.equal(performance.body.observed.baselineSource,'minute_history');
+ assert.equal(performance.body.coverage.baseline,'minute');
  assert.equal(performance.body.displaySession.basis,'regular_session');assert.equal(performance.body.displaySession.isOpen,true);
  assert.equal(Number(performance.body.performance.pnl),500);assert.ok(Math.abs(performance.body.performance.returnPercent-500/9500*100)<0.00001);
  assert.equal(performance.body.performance.flowsVerified,true);assert.equal(performance.body.points.at(-1).source,'account_snapshot');
