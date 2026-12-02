@@ -69,7 +69,14 @@ export const LIVE_POLICY=Object.freeze({version:'phone-live-v6-20261126',grossPe
  // actually matters is the dollars given up, so the allowance is now bounded
  // twice and must satisfy both: a percentage ceiling that still refuses a
  // broken book, and an absolute cost ceiling measured against the midpoint.
- dustExitMaxValue:60,dustExitSpreadPercent:25,dustExitMaxSpreadCost:4,
+ // The value ceiling was 60, which stranded real stubs: a 0.499-share GH
+ // holding worth $82.54 was refused WIDE_QUOTE with no other way out of it.
+ // What actually bounds the damage is dustExitMaxSpreadCost, the dollars
+ // given up against the midpoint, and that is unchanged at $4. Raising the
+ // value ceiling to 120 covers every stub this account has accumulated
+ // while the worst concession stays four dollars -- 3.3% of a $120 position,
+ // against the 6.7% already permitted at $60.
+ dustExitMaxValue:120,dustExitSpreadPercent:25,dustExitMaxSpreadCost:4,
  // Primary listing venues. A venue list goes stale on its own, without anything
  // in this repo changing: an issuer can move its listing while the position is
  // held, and then an exchange the list has never heard of is reported for a

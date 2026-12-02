@@ -4,7 +4,17 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — December 2, 2026, the repaint audit:** Worker `2109a92b-00a0-4678-953a-65463bb24023` is deployed after **1001 unit tests, four isolated native runtime checks and the release gate**.
+**Current operational release — December 2, 2026, limits priced with slack:** Worker `4ce46f12-10f7-45f3-a9cb-dd21a357cea4` is deployed after **1002 unit tests, four isolated native runtime checks and the release gate**.
+
+Roughly four in ten approved orders were being refused. Counted from the journal: 35 filled, 24 blocked, 4 expired, 1 declined — and **19 of the 24 blocks were the approval-time quote re-check** (PRICE_MOVED 11, WIDE_QUOTE 5, STALE_DATA 3). Two causes, both now fixed.
+
+- **Limits were priced at the touch.** The gate requires the limit to still be marketable when the owner approves — a buy needs `ask <= limit`, a sell needs `bid >= limit` — and a card waits a **median 5.8 minutes** (worst observed: 53) before that happens. The owner's own decision takes under a second; the card simply sits until they look at it. The hourly prompt now requires a buffer: sell at the fresh bid minus `max(1c, 0.20%)`, buy at the fresh ask plus the same. This is nearly free, because **a marketable limit fills at the opposing quote, not at the limit** — the buffer only widens the worst case accepted in a gap.
+- **There was no buy-entry pricing rule at all.** The prompt told Claude how to price exits and said nothing about entries, which is why MRK, IEF, NVDA, UPS and HPE buys were refused for the same reason the ILMN exits were.
+- **The dust-exit value ceiling stranded real stubs.** `dustExitMaxValue` was $60; a 0.499-share GH holding worth $82.54 was refused `WIDE_QUOTE` with no other way out of it, and this desk is the only route to the account. The ceiling is now $120. **`dustExitMaxSpreadCost` stays at $4**: the dollars given up are unchanged, and at the new ceiling that cost ceiling binds before the 25% percentage allowance does, so a larger value cap cannot widen the worst loss. Ordinary sells keep the 1% spread guard.
+
+Context for both: **16 of the 24 blocked orders were fractional stubs worth $6–$82**. Odd lots of high-priced names quote widest on IEX, so they attract both failure modes. Not creating sub-scale positions in the first place remains the structural fix.
+
+**Previous release — December 2, 2026, the repaint audit:** Worker `2109a92b-00a0-4678-953a-65463bb24023`, **1001 unit tests**.
 
 The range buttons on a position felt laggy. The click costs 4–8ms; the screen simply never repainted. One missing-repaint bug, found three times, plus a chart being destroyed on a timer:
 

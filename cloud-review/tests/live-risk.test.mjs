@@ -346,3 +346,20 @@ test('a recorded listing venue is tradable, an unrecorded one is refused, and no
   /listedExchanges:Object\.freeze\(\[\s*'NYSE'/,'the one venue literal must be the policy definition itself.');
 });
 import {readFileSync} from 'node:fs';
+
+test('a stub the account actually holds can be exited, with the dollars given up still capped',()=>{
+ // A 0.499-share GH holding worth $82.54 was refused WIDE_QUOTE with no other
+ // way out of it: the value ceiling was $60, so the stub was permanently
+ // unsellable here, and this desk is the only route to the account.
+ assert.equal(82.54<=risk.LIVE_POLICY.dustExitMaxValue,true,'the stranded GH stub is now inside the dust allowance');
+ // What bounds the damage is the absolute cost, not the position size. At the
+ // ceiling it is still four dollars.
+ assert.equal(risk.LIVE_POLICY.dustExitMaxSpreadCost,4,'the dollars given up are unchanged');
+ // So the widest spread a ceiling-sized stub may cross is bounded by cost, not
+ // by the 25% percentage allowance: $4 of midpoint on $120 is about 6.7%.
+ const midpointCost=risk.LIVE_POLICY.dustExitMaxSpreadCost/risk.LIVE_POLICY.dustExitMaxValue*100*2;
+ assert.ok(midpointCost<risk.LIVE_POLICY.dustExitSpreadPercent,
+  'at the value ceiling the cost ceiling binds first, so raising the value cap cannot widen the worst loss');
+ // And an ordinary-sized sell is untouched by any of this.
+ assert.equal(risk.LIVE_POLICY.maxQuoteSpreadPercent,1);
+});
