@@ -90,6 +90,13 @@ export const LIVE_POLICY=Object.freeze({version:'phone-live-v6-20261126',grossPe
  // Sell button that is guaranteed to fail.
  listedExchanges:Object.freeze(['NYSE','NASDAQ','ARCA','AMEX','BATS','TXSE']),
  allowedAssets:Object.freeze(assets)});
+// Working broker states and the one definition of a native protective stop.
+// Both the review gate and the holdings view classify orders with these, so the
+// screen cannot offer a Sell the gate refuses, or hide one it would now allow.
+export const WORKING_ORDER_STATES=Object.freeze(['new','accepted','partially_filled','pending_new']);
+export const nativeProtectiveStop=order=>order?.side==='sell'
+  &&['stop','stop_limit','trailing_stop'].includes(order.type)
+  &&WORKING_ORDER_STATES.includes(order.status);
 const fail=(code,message)=>{const error=new ReviewError(409,message);error.code=code;throw error;};
 const check=(v,code,message)=>{if(!v)fail(code,message);};
 function n(value,label,{positive=false,signed=false}={}){
@@ -246,16 +253,24 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  const reviewedExits=new Set(Array.isArray(s.protectiveExitClientOrderIds)?s.protectiveExitClientOrderIds.filter(value=>typeof value==='string'):[]);
  // 'held' is admissible only for an exit pair, whose take-profit parent waits
  // in that state by design. A resting or native order in 'held' is unexplained.
- const working=['new','accepted','partially_filled','pending_new'];
+ const working=[...WORKING_ORDER_STATES];
  for(const order of s.orders){
   const named=typeof order.client_order_id==='string';
   const resting=order.type==='limit'&&named&&reviewedResting.has(order.client_order_id)&&working.includes(order.status);
   const exitPair=order.side==='sell'&&order.order_class==='oco'&&named&&reviewedExits.has(order.client_order_id)&&[...working,'held'].includes(order.status);
-  const native=order.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(order.type)&&working.includes(order.status);
+  const native=nativeProtectiveStop(order);
   check(resting||exitPair||native,'EXTERNAL_ORDER','An existing order must be resolved before another trade.');
-  // An open order of either kind already reserves this symbol's cash or shares
-  // at the broker, so a second order on the same name is never admitted.
-  check(order.symbol!==o.symbol,'PROTECTED_POSITION','An existing order already reserves this position; manage it in Alpaca before selling or adding.');
+  // A native protective stop reserves only its own shares. Alpaca reports what
+  // is left as qty_available, INSUFFICIENT_SHARES below bounds the order by
+  // exactly that, and the account configuration refuses short sales outright --
+  // so selling the genuinely free remainder beside a stop cannot oversell, and
+  // refusing it stranded ARCC's 0.4964 free shares behind a stop covering the
+  // other 2. A resting order or an exit pair is different: both can fill on a
+  // later session with no fresh quote or risk recheck, so their reservation is
+  // not something a second card may trade against. A BUY still never joins any
+  // open order on the name.
+  const freeRemainderSell=native&&o.side==='sell';
+  check(order.symbol!==o.symbol||freeRemainderSell,'PROTECTED_POSITION','An existing order already reserves this position; manage it in Alpaca before selling or adding.');
  }
  let gross=0,unknown=0;const sectors=new Map(),positions=new Map();
  for(const p of s.positions){

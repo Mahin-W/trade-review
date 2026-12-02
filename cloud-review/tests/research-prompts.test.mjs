@@ -186,14 +186,14 @@ test('every prompt sizes the stop from volatility rather than yesterday low',()=
 // 198.95-202.29 against a 199.73 bid, so the mid was unreachable on a 6.3%
 // IEX spread. Execution compares the bid to the reviewed limit, so a sell
 // priced anywhere above the bid cannot fill however good the thesis is.
-// An open order reserves the symbol, not merely its own shares. Claude read
-// "sell unreserved shares only" as licence to sell the free fraction and was
-// refused PROTECTED_POSITION three times in one session on the same name.
-test('a name with an open order is off limits entirely, fraction included',()=>{
- eachHourly([/An open order reserves the WHOLE SYMBOL, not just its own shares/,
-  /NO card on that name is admissible, not even its unreserved fraction \(server refuses PROTECTED_POSITION\)/,
-  /ARCC 0\.4964 free of 2\.4964 was refused three times in one session this way/,
-  /the owner must cancel the order in Trade Review first/]);
+// A native protective stop reserves only its own shares, so the free remainder
+// is sellable beside it; a resting order or exit pair blocks both sides. Claude
+// read the single word "blockers" as covering sells and skipped the name.
+test('a protective stop blocks the buy side only, and the prompt says which list is which',()=>{
+ eachHourly([/blockers are the BUY list; a sell is governed by sellBlockers\/sellAvailableQty/,
+  /native protective stop shows blockers PROTECTED_POSITION and is NOT buyable, but its free remainder IS sellable up to sellAvailableQty/,
+  /ARCC 0\.4964 free of 2\.4964 behind a stop on 2/,
+  /A resting order or exit pair adds PROTECTED_POSITION to sellBlockers too: no card of either side on that name/]);
 });
 
 test('both sides are priced with slack, because the limit is rechecked when the owner approves',()=>{

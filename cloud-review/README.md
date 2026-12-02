@@ -4,7 +4,20 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — December 2, 2026, limits priced with slack:** Worker `c8c37e51-c6fc-4030-b55d-8371a84429be` is deployed after **1003 unit tests, four isolated native runtime checks and the release gate**.
+**Current operational release — December 2, 2026, a stop no longer strands the shares it does not hold:** Worker `8d61e9a3-5e7e-4f83-9a9c-4b432caae09e` is deployed after **1010 unit tests, four isolated native runtime checks and the release gate**.
+
+`PROTECTED_POSITION` refused any second order on a symbol with an open order, so ARCC's 0.4964 free shares were unsellable behind a trailing stop covering the other 2 — four attempts in one session, three refused this way. **A sell of the free remainder is now admitted beside a native protective stop.**
+
+Overselling was never what that rule prevented. Two independent guards already block it: `INSUFFICIENT_SHARES` bounds every sell by Alpaca's own `qty_available`, which excludes the stop's reserved shares, and account eligibility requires `no_shorting` with a 1× multiplier, so the broker refuses a negative position outright. An earlier note in this file characterised the relaxation as an oversell hazard; that was wrong, and the owner was told so before deciding.
+
+Scope, each boundary covered by a test and a planted regression:
+
+- **Sells only.** A buy never joins an open order on the name.
+- **Native protective stops only** (`stop`, `stop_limit`, `trailing_stop`, in a working state). A reviewed resting order or exit pair still blocks both sides: both can fill on a later session with no fresh quote or risk recheck, so their reservation is not something a second card may trade against.
+- **Still bounded by `qty_available`.** Selling into the stop's shares is refused `INSUFFICIENT_SHARES` at approval, and nothing reaches the broker.
+- **One definition.** `nativeProtectiveStop` is exported from `live-risk.mjs` and used by the review gate, the drafting context and the holdings view, so the screen cannot hide a Sell the gate would accept — the same drift, in reverse, as offering one it would refuse.
+
+The drafting context now separates the two lists: `blockers` is the buy side, `sellBlockers` and `sellAvailableQty` govern a sell. The hourly prompt says which is which, because the single word "blockers" is what made Claude skip the name.
 
 A third cause, found in the same session's receipts: **an open order reserves the whole symbol, not just its own shares.** ARCC held 2.4964 shares with 2 reserved under a native trailing stop. Claude drafted a sell of the free 0.4964 four times, reading "sell unreserved shares only" as licence to sell the fraction, and the server refused `PROTECTED_POSITION` three times because the check is per symbol, not per share. The hourly prompt now says so explicitly and names the failure, so the slot is not spent re-drafting a card that cannot pass. **The rule itself is unchanged**: two orders contending for the same shares is an oversell hazard, and whether to relax it to the broker-reported available quantity is the owner's decision, not a bug to fix quietly.
 
