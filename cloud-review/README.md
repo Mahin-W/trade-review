@@ -4,7 +4,20 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — December 2, 2026, one basis for "today", and no dead controls:** Worker `a568de33-aa10-4c53-b93a-c5050c0082d3` is deployed after **999 unit tests, four isolated native runtime checks and the release gate**.
+**Current operational release — December 2, 2026, the repaint audit:** Worker `2109a92b-00a0-4678-953a-65463bb24023` is deployed after **1001 unit tests, four isolated native runtime checks and the release gate**.
+
+The range buttons on a position felt laggy. The click costs 4–8ms; the screen simply never repainted. One missing-repaint bug, found three times, plus a chart being destroyed on a timer:
+
+- **The position screen was never repainted on a range change.** Its own range buttons kept the old selection and its chart the old data until the next 30-second auto-refresh. Every screen that draws history is now repainted together, through one function, because each loader used to name its own subset and whichever screen it forgot went stale.
+- **Switching the comparison index** updated the Holdings table but left the position's "Against SPY" panel on the old index.
+- **Toggling an overlay** redrew the Holdings chart but not the identical one on Today.
+- **A routine refresh tore down the chart the owner was reading.** The chart host was a fresh element on every repaint, so the mount guard saw a new host and rebuilt the TradingView chart — discarding zoom and pan twice a minute. The host now persists per symbol and range: a refresh keeps it, a range change replaces it, leaving the screen drops it.
+- **The Sell button sat past the right edge** of the holdings table at common widths, so the row's only action was off-screen until you scrolled sideways. The action column is pinned while the figures scroll under it.
+- Unstyled-but-rendered classes found by scanning the stylesheet against what the app actually emits — a native `datetime-local` input kept the browser's light chrome on a dark card. 24 rules for the card layout the table replaced were deleted.
+
+Swept by hand afterwards at desktop and phone width: every tab, every range, every chart style, the filter chips, sort, direction, search, position open and return, the ticket, the research index and the health grid — no console errors, no horizontal overflow, nothing over 120ms.
+
+**Previous release — December 2, 2026, one basis for "today", and no dead controls:** Worker `a568de33-aa10-4c53-b93a-c5050c0082d3`, **999 unit tests**.
 
 Four defects the owner found on the live desk:
 

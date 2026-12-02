@@ -2993,3 +2993,51 @@ test('the account chart offers only the styles it can actually draw, and area is
  assert.ok(areaShapes().length>0,'choosing area actually fills the chart');
  assert.equal(h.requests.some(request=>request.method==='POST'),false);
 });
+
+test('a range or index change repaints every screen that draws history, not just the one that asked',async()=>{
+ // The position screen was never repainted on a range change: its own buttons
+ // kept the old selection and its chart the old data until the next 30-second
+ // auto-refresh, which read as lag. The click itself costs single-digit ms.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ await h.click('tab-holdings');
+ holdingToggle(h).events.get('click')();await h.settle();
+ const rangeButton=label=>positionNodes(h).find(node=>node.tagName==='BUTTON'&&node.textContent===label);
+ assert.equal(rangeButton('1D').getAttribute('aria-pressed'),'true');
+ rangeButton('1M').events.get('click')();
+ // Synchronously, before any fetch resolves.
+ assert.equal(rangeButton('1M').getAttribute('aria-pressed'),'true','the clicked range presses at once');
+ assert.equal(rangeButton('1D').getAttribute('aria-pressed'),'false');
+ await h.settle();
+ assert.match(positionText(h),/1M price/,'and the position chart follows the data');
+ assert.match(holdingsHeader(h),/1M/,'while the table it came from agrees');
+
+ // Switching the comparison index must reach the position panel too: it used
+ // to leave "Against SPY" beside a table already comparing with IWM.
+ const iwm=portfolioNodes(h).find(node=>node.tagName==='BUTTON'&&node.textContent==='IWM');
+ iwm.events.get('click')();await h.settle();
+ assert.match(positionText(h),/Against IWM/);
+ assert.doesNotMatch(positionText(h),/Against SPY/);
+ assert.equal(h.requests.some(request=>request.method==='POST'),false);
+});
+
+test('a routine refresh does not tear down the chart the owner is reading',async()=>{
+ // The chart host was a fresh element on every repaint, so syncExpandedChart
+ // saw a new host and rebuilt the chart -- including on the 30-second refresh,
+ // which threw away the owner's zoom and pan twice a minute.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ await h.click('tab-holdings');
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.equal(h.run("Boolean(state.holdingViews.AAPL?.chartHost)"),true,'the position screen owns a chart host');
+ h.run("state.holdingViews.AAPL.chartHost.sentinel='kept'");
+ await h.click('refresh');
+ assert.equal(h.run("state.holdingViews.AAPL?.chartHost?.sentinel??'rebuilt'"),'kept','the same host survives a refresh');
+ // A range change is a different series, so it must rebuild.
+ positionNodes(h).find(node=>node.tagName==='BUTTON'&&node.textContent==='1M').events.get('click')();await h.settle();
+ assert.equal(h.run("state.holdingViews.AAPL?.chartHost?.sentinel??'rebuilt'"),'rebuilt','a new range gets a new host');
+ // Leaving the screen must drop it, so returning mounts cleanly.
+ h.run("state.holdingViews.AAPL.chartHost.sentinel='kept'");
+ await h.click('tab-today');
+ await h.click('tab-holdings');
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.equal(h.run("state.holdingViews.AAPL?.chartHost?.sentinel??'rebuilt'"),'rebuilt','and coming back builds a fresh one');
+});

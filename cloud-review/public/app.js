@@ -60,7 +60,7 @@ function renderBackControl(){
 }
 function selectTab(tab,fromUser=false) {
   if(!deskScreens.includes(tab))return;
-  if(tab!=='position')disposeExpandedChart();
+  if(tab!=='position')disposeExpandedChart({resetHost:true});
   state.activeTab=tab;if(fromUser)state.userSelectedTab=true;
   for(const name of deskScreens)$('panel-'+name).hidden=name!==tab;
   for(const name of deskTabs){
@@ -155,7 +155,7 @@ async function api(path, body) {
 }
 
 function clearPrivateState() {
-  disposeExpandedChart();
+  disposeExpandedChart({resetHost:true});
   state.pushCheckedAt=0;
   state.pushSyncedAt=0;
   state.ready = false;
@@ -611,9 +611,12 @@ function makeHoldingChart(row,large=false){
   }
   return svg;
 }
-function chooseHoldingRange(range){if(!holdingRanges.includes(range))return;state.holdingRange=range;renderHoldings();renderToday();void loadHoldingHistory();void loadPortfolioHistory();}
+function chooseHoldingRange(range){if(!holdingRanges.includes(range))return;state.holdingRange=range;repaintHistoryViews();void loadHoldingHistory();void loadPortfolioHistory();}
 const chartStyles=Object.freeze(['candles','line','area']);
-function chooseChartStyle(style){if(!chartStyles.includes(style)||style===state.chartStyle)return;state.chartStyle=style;renderHoldings();renderToday();void syncExpandedChart();}
+function chooseChartStyle(style){if(!chartStyles.includes(style)||style===state.chartStyle)return;state.chartStyle=style;repaintHistoryViews();void syncExpandedChart();}
+// Every screen that draws history, repainted together. Each loader used to
+// name its own subset, and whichever screen it forgot kept stale controls.
+function repaintHistoryViews(){renderHoldings();renderToday();renderPosition();}
 // Built as nodes, never as markup: this desk renders untrusted report text and
 // a single innerHTML path is one mistake away from executing it.
 const styleIcons=Object.freeze({
@@ -677,12 +680,13 @@ async function loadHoldingHistory(){
   }finally{
     entry.loading=false;
     if(state.holdingHistoryCache[key]===entry&&(generation!==connectivityGeneration||heldSymbols().join(',')!==symbolKey))delete state.holdingHistoryCache[key];
-    if(state.auth?.authenticated&&generation===connectivityGeneration&&key===holdingHistoryKey())renderHoldings();
+    if(state.auth?.authenticated&&generation===connectivityGeneration&&key===holdingHistoryKey())repaintHistoryViews();
   }
 }
-function disposeExpandedChart(){
+function disposeExpandedChart({resetHost=false}={}){
   expandedChartGeneration++;
   const mounted=expandedChartMount;expandedChartMount=null;
+  if(resetHost){expandedChartHostNode=null;expandedChartHostKey='';}
   if(mounted?.controller)mounted.controller.dispose();
 }
 async function syncExpandedChart(){
@@ -702,10 +706,25 @@ async function syncExpandedChart(){
     if(isCurrent()){host.replaceChildren(makeHoldingChart(row,true),element('p','tiny-note','Interactive chart unavailable. The observed price line remains visible.'));}
   }
 }
+// The chart host persists across repaints of the same symbol and range. It
+// used to be a fresh element every render, so syncExpandedChart saw a new host
+// and tore the chart down and rebuilt it -- including on the routine 30-second
+// refresh, which discarded the owner's zoom and pan twice a minute while they
+// were reading a position.
+let expandedChartHostNode=null,expandedChartHostKey='';
+function expandedChartHost(symbol,row){
+  const key=`${symbol}|${state.holdingRange}`;
+  if(expandedChartHostKey!==key||!expandedChartHostNode){
+    expandedChartHostKey=key;
+    expandedChartHostNode=element('div','expanded-chart-host');
+    expandedChartHostNode.append(makeHoldingChart(row,true));
+  }
+  return expandedChartHostNode;
+}
 function renderExpandedHoldingChart(body,position){
   const section=element('section','holding-chart-section'),controls=element('div','holding-range-controls');controls.setAttribute('aria-label','Portfolio and stock history range');
   for(const range of holdingRanges){const button=element('button','',range);button.type='button';button.setAttribute('aria-pressed',String(range===state.holdingRange));button.disabled=Boolean(state.offline||!state.ready);button.addEventListener('click',()=>chooseHoldingRange(range));controls.append(button);}
-  const row=holdingHistoryRow(position.symbol),entry=holdingHistoryEntry(),host=element('div','expanded-chart-host');host.append(makeHoldingChart(row,true));
+  const row=holdingHistoryRow(position.symbol),entry=holdingHistoryEntry(),host=expandedChartHost(position.symbol,row);
   if(state.holdingViews[position.symbol])state.holdingViews[position.symbol].chartHost=host;
   section.append(controls,host);
   section.append(element('p',`holding-period-detail ${changeClass(row?.priceChangePercent)}`,`${state.holdingRange} price ${row?.priceChangePercent==null?'—':percent(row.priceChangePercent)}${row?.status==='partial'?' · Partial coverage':''}`));
@@ -946,7 +965,7 @@ function makePortfolioChart(data,entry){
   svg.addEventListener('pointermove',inspect);svg.addEventListener('pointerdown',inspect);slider.addEventListener('input',()=>update(Number(slider.value)));
   const axis=element('div','portfolio-chart-axis');axis.append(element('span','',portfolioDate(points[0].timestamp)),element('span','',portfolioDate(points.at(-1).timestamp)));
   const caption=element('p','portfolio-chart-caption',comparing?'Percent change from the start of this period · Account vs index proxies':'Account value · USD');
-  container.append(caption,readout,svg,axis,slider,benchmarkToggleRow(renderHoldings));
+  container.append(caption,readout,svg,axis,slider,benchmarkToggleRow(repaintHistoryViews));
   if(comparing){
     const legend=element('div','benchmark-legend');
     legend.append(element('span','benchmark-key benchmark-key-account','Account'));
@@ -974,7 +993,7 @@ function renderPortfolioPerformance(){
   }
   target.append(stats);
   if(data){
-    target.append(compareIndexRow(renderHoldings));
+    target.append(compareIndexRow(repaintHistoryViews));
     const note=comparison.excess!==null
       ?`Your period return ${percent(p?.returnPercent)} against ${comparison.choice.symbol} ${percent(comparison.theirs)} over its own observed window. ${comparison.choice.symbol} is a tradeable ETF proxy for the ${comparison.choice.label}, not the index itself.`
       :comparison.reason==='RETURN_UNAVAILABLE'
@@ -1142,7 +1161,7 @@ async function loadHoldingDetails(symbol,force=false){
 // position's own screen, and Back returns to the table you were comparing in.
 function openHolding(symbol){
   if(!Array.isArray(state.broker?.positions)||!state.broker.positions.some(row=>row.symbol===symbol))return;
-  disposeExpandedChart();
+  disposeExpandedChart({resetHost:true});
   state.expandedHolding=symbol;
   goTo('position');
   renderPosition();
