@@ -4,16 +4,22 @@ const api=await import('../src/history-window.mjs').catch(error=>{if(error.code=
 const instant=value=>Date.parse(value);
 const read=(range,now,sessionOpen)=>{assert.equal(typeof api.historyWindow,'function','Shared trailing windows must exist');return api.historyWindow(range,instant(now),sessionOpen===undefined?undefined:instant(sessionOpen));};
 
-test('a one-day window is the given regular session, not a rolling 24 hours',()=>{
- // The caller supplies the session open; the window runs open to cutoff.
- const out=read('1D','2026-11-17T20:27:30Z','2026-11-17T14:30:00Z');
- assert.equal(out.start,'2026-11-17T14:30:00.000Z');assert.equal(out.end,'2026-11-17T20:27:30.000Z');
- assert.equal(out.range,'1D');assert.equal(out.timeZone,'America/New_York');assert.equal(typeof out.label,'string');
- // A missing, future or implausibly distant open is rejected rather than
- // silently falling back to a rolling day.
- for(const open of [undefined,'2026-11-17T20:27:31Z','2026-11-16T13:00:00Z'])
-  assert.throws(()=>read('1D','2026-11-17T20:27:30Z',open),RangeError);
- // At the opening instant the window is legitimately empty, not an error.
+test('a one-day window runs from the previous regular close, which is what a day change means',()=>{
+ // Alpaca measures change_today and unrealized_intraday_pl from lastday_price,
+ // so an account curve starting at this session's open disagreed with every
+ // holding figure beside it. The overnight gap is part of the day's result.
+ const out=read('1D','2026-11-17T20:27:30Z','2026-11-16T21:00:00Z');
+ assert.equal(out.start,'2026-11-16T21:00:00.000Z');assert.equal(out.end,'2026-11-17T20:27:30.000Z');
+ assert.equal(out.range,'1D');assert.equal(out.timeZone,'America/New_York');assert.match(out.label,/previous close/);
+ // A Monday reads back to Friday's close, so the bound is five days and not one.
+ const monday=read('1D','2026-11-16T15:00:00Z','2026-11-13T21:00:00Z');
+ assert.equal(monday.start,'2026-11-13T21:00:00.000Z');
+ // A missing, future, same-instant or implausibly distant prior close is
+ // rejected rather than silently falling back to a rolling day.
+ for(const prior of [undefined,'2026-11-17T20:27:31Z','2026-11-10T21:00:00Z'])
+  assert.throws(()=>read('1D','2026-11-17T20:27:30Z',prior),RangeError);
+ // The same helper still serves the stock chart, which passes this session's
+ // open: at the opening instant that window is legitimately empty, not an error.
  const atOpen=read('1D','2026-11-17T14:30:00Z','2026-11-17T14:30:00Z');
  assert.equal(atOpen.start,atOpen.end);
 });
