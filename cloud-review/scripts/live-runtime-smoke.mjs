@@ -76,7 +76,7 @@ const outbound=async request=>{
  }
 };
 const mf=new Miniflare(convertV4MiniflareOptions({host:'127.0.0.1',port:0,workers:[{name:'isolated-live',modules:true,script:bundle.outputFiles[0].text,compatibilityDate:'2026-11-15',d1Databases:['DB'],outboundService:outbound,
- bindings:{APP_ORIGIN:origin,SETUP_TOKEN_HASH:Buffer.from(await hash(setupToken)).toString('hex'),RESEARCH_TOKEN_HASH:Buffer.from(await hash(researchToken)).toString('hex'),ALPACA_READ_KEY:'synthetic-key',ALPACA_READ_SECRET:'synthetic-secret',ALPACA_READ_MODE:'live',ALPACA_EXPECTED_ACCOUNT_ID:account.id,PORTFOLIO_INITIAL_CAPITAL:'3000.00',LIVE_TRADING_ENABLED:'true',LEGACY_WRITER_STOPPED_AT:'2026-11-16T16:00:00.000Z'}}]}));
+ bindings:{APP_ORIGIN:origin,SETUP_TOKEN_HASH:Buffer.from(await hash(setupToken)).toString('hex'),RESEARCH_TOKEN_HASH:Buffer.from(await hash(researchToken)).toString('hex'),ALPACA_READ_KEY:'synthetic-key',ALPACA_READ_SECRET:'synthetic-sec',ALPACA_READ_MODE:'live',ALPACA_EXPECTED_ACCOUNT_ID:account.id,PORTFOLIO_INITIAL_CAPITAL:'3000.00',LIVE_TRADING_ENABLED:'true',LEGACY_WRITER_STOPPED_AT:'2026-11-16T16:00:00.000Z'}}]}));
 try{
  const db=await mf.getD1Database('DB');
  for(const file of readdirSync('migrations').filter(f=>f.endsWith('.sql')).sort())for(const sql of unstable_splitSqlQuery(readFileSync('migrations/'+file,'utf8')))await db.prepare(sql).run();

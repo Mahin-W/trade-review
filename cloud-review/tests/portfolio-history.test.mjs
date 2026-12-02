@@ -4,7 +4,7 @@ import {historyWindow} from '../src/history-window.mjs';
 import {displayCalendarQuery,resolveDisplaySession} from '../src/display-session.mjs';
 const api=await import('../src/portfolio-history.mjs').catch(e=>{if(e.code==='ERR_MODULE_NOT_FOUND')return{};throw e;});
 const NOW=Date.parse('2026-11-17T20:27:30Z'),MINUTE=60000,DAY=86400000;
-const env={ALPACA_READ_MODE:'live',ALPACA_READ_KEY:'private-test-key',ALPACA_READ_SECRET:'private-test-secret',ALPACA_EXPECTED_ACCOUNT_ID:'private-test-account'};
+const env={ALPACA_READ_MODE:'live',ALPACA_READ_KEY:'private-key',ALPACA_READ_SECRET:'private-sec',ALPACA_EXPECTED_ACCOUNT_ID:'private-test-account'};
 const json=(v,status=200,headers={})=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json',...headers}});
 const seconds=ms=>Math.floor(ms/1000),iso=ms=>new Date(ms).toISOString();
 function history(points,timeframe='5Min',cashflow={}){return {timeframe,timestamp:points.map(p=>seconds(p[0])),equity:points.map(p=>p[1]),profit_loss:points.map(()=>99999),profit_loss_pct:points.map(()=>9),cashflow};}

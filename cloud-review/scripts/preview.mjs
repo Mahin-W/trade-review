@@ -7,7 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {database} from '../tests/db.mjs';
 import {createHandler} from '../src/worker.mjs';
 import {createResearch,researchRunKey} from '../src/research-store.mjs';
-import {syntheticBroker,ACCOUNT_ID,INITIAL_CAPITAL} from './preview-broker.mjs';
+import {syntheticBroker,ACCOUNT_ID,INITIAL_CAPITAL,READ_KEY,READ_SECRET} from './preview-broker.mjs';
 import {previewDesk} from './preview-desk.mjs';
 import {readBrokerStatus} from '../src/broker-status.mjs';
 import {readClosingValuation} from '../src/closing-valuation.mjs';
@@ -24,7 +24,7 @@ const types={'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg
 // They are not secrets and reach no network: every Alpaca request is answered
 // by syntheticBroker() below, and any non-GET is refused there.
 const env={DB:database(),APP_ORIGIN:origin,
-  ALPACA_READ_MODE:'live',ALPACA_READ_KEY:'preview-synthetic-read-key',ALPACA_READ_SECRET:'preview-synthetic-read-secret',
+  ALPACA_READ_MODE:'live',ALPACA_READ_KEY:READ_KEY,ALPACA_READ_SECRET:READ_SECRET,
   ALPACA_EXPECTED_ACCOUNT_ID:ACCOUNT_ID,PORTFOLIO_INITIAL_CAPITAL:INITIAL_CAPITAL,
   ASSETS:{async fetch(request){
   const url=new URL(request.url);

@@ -22,6 +22,12 @@ function etInstant(date,clock){
   return at;
 }
 
+// Deliberately short, non-key-shaped placeholders. The synthetic broker never
+// reads their value, and a repository must not carry strings that look like
+// ALPACA_READ_KEY='<32 characters>' -- the credential scan cannot tell those
+// apart from a real leak, and it should not have to.
+export const READ_KEY='synthetic';
+export const READ_SECRET='synthetic';
 export const ACCOUNT_ID='preview-synthetic-account';
 export const INITIAL_CAPITAL='9000';
 // Chosen from LIVE_POLICY.allowedAssets so the real eligibility checks pass.
