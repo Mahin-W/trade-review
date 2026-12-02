@@ -4,7 +4,16 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — December 2, 2026, the live quote and the slot grid:** Worker `d6367f47-d528-4eb0-8785-489a1df21396` is deployed after **997 unit tests, four isolated native runtime checks and the release gate**. The two screens the previous release left out now have real data behind them.
+**Current operational release — December 2, 2026, one basis for "today", and no dead controls:** Worker `a568de33-aa10-4c53-b93a-c5050c0082d3` is deployed after **999 unit tests, four isolated native runtime checks and the release gate**.
+
+Four defects the owner found on the live desk:
+
+- **Two screens disagreed about "today".** The hero showed holdings-only intraday P&L measured against holdings value; Holdings showed account equity change measured against starting equity. Both were correct and neither said what it measured, so `+$19.21 · +1.57%` sat beside `$9.79 · +0.39%` for the same session. The hero now quotes the **account's own** change over the charted period — the same figure Holdings reports as Period P&L — and the holdings-only figure is kept in the sub-line, labelled **Holdings today** so it cannot be read as the same measurement.
+- **Nothing in the sub-line was coloured.** `changeClass()` emits `is-positive`/`is-negative`, and several rules were written against `.up`/`.down`, so they matched nothing: the sub-line figures, the holdings table's change columns and the position price line were never coloured at all.
+- **The area button did nothing.** It set the chart style and the renderer ignored it. The account chart now fills under its line, per session, with the closures still drawn as breaks.
+- **The candles button could never do anything** on the account chart, because account equity is one value per bucket. It is no longer offered there rather than being rendered disabled beside an apology. Candles remain on every holding, where real highs and lows exist.
+
+**Previous release — December 2, 2026, the live quote and the slot grid:** Worker `d6367f47-d528-4eb0-8785-489a1df21396`, **997 unit tests**. The two screens the previous release left out now have real data behind them.
 
 - **A pending card shows the quote it is being decided against.** New owner-only read route `GET /api/quotes?symbols=…` (`src/owner-quotes.mjs`): a fixed-origin IEX read for between one and eight symbols, each of which must be in the verified trading policy — an arbitrary ticker is refused rather than proxied. It reports bid, ask, spread and the observation time, and the card states plainly whether the limit could cross the **observed** book. A crossed, zero, undated or future-dated book is reported as *no price*, not a bad one. `canExecute` is false and the note says the approval-time check re-reads the quote and applies the spread, price and freshness rules; this display is not that check. One read per desk refresh, only while something is pending, so the free data plan's request budget is unaffected.
 - **Status & Alerts has the research-slot grid**: nine weekdays by the seven Eastern slot hours, drawn from the run receipts' own keys (`research-YYYYMMDDTHH`, or `manual-…` for an owner re-run). It shows where the failures actually sit — the first slots of the day — which a list of receipts never did. The browser has no trading calendar, so a day with no receipts at all is marked **unrecorded**, not a row of failures: a market holiday and a day the scheduler never ran look identical from here.

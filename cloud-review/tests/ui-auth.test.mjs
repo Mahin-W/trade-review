@@ -2955,3 +2955,41 @@ test('an old book is labelled as one and draws no fill judgment',async()=>{
  // The figures themselves are still shown: they are a real observation.
  assert.match(text,/Bid \$99\.90/);
 });
+
+test('the hero change is the account figure Holdings reports, and the holdings-only one is named as such',async()=>{
+ // Two screens disagreed about "today": the hero showed holdings-only intraday
+ // P&L against holdings value, Holdings showed account equity change against
+ // starting equity, and nothing said why they differed.
+ const broker={...positionSnapshot(),portfolioTotals:totalsFixture(),accountSummary:accountSummaryFixture()};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});
+ const hero=descendants(h.elements.get('today-hero')).map(node=>node.textContent).join(' ');
+ // The account's own session change, matching Period P&L on Holdings.
+ assert.match(portfolioText(h),/Period P&L.*50\.00/);
+ assert.match(hero,/\$50\.00 · \+2\.50% this session/,'the hero quotes the account figure, on the account basis');
+ // The holdings-only figure is still there, but labelled so it cannot be read
+ // as the same measurement.
+ assert.match(hero,/Holdings today/);
+ const figures=descendants(h.elements.get('today-hero')).filter(node=>node.className?.startsWith('hero-sub-figure'));
+ assert.ok(figures.length>=2,'the sub-line figures are their own elements');
+ // This fixture's lifetime change is a loss, so it must read as one rather
+ // than as the muted provenance text around it.
+ // changeClass() emits is-positive/is-negative; rules written against .up and
+ // .down matched nothing, so these figures were never coloured at all.
+ assert.ok(figures.some(node=>node.className.includes('is-negative')),'a loss is coloured as one');
+ assert.ok(figures.some(node=>node.className.includes('is-positive')),'and a gain as one');
+});
+
+test('the account chart offers only the styles it can actually draw, and area is one of them',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ const buttons=()=>descendants(h.elements.get('today-hero')).filter(node=>node.tagName==='BUTTON'&&node.getAttribute('aria-label'));
+ const labels=buttons().map(node=>node.getAttribute('aria-label'));
+ // Account equity has one value per bucket, so there is no candle to draw and
+ // no button for one: a control that cannot act does not belong on the screen.
+ assert.deepEqual(labels,['Line','Area']);
+ const areaShapes=()=>descendants(h.elements.get('today-hero')).filter(node=>node.tagName==='POLYGON');
+ assert.equal(areaShapes().length,0,'line style draws no fill');
+ buttons().find(node=>node.getAttribute('aria-label')==='Area').events.get('click')();await h.settle();
+ // Area used to be selectable and then ignored by the renderer.
+ assert.ok(areaShapes().length>0,'choosing area actually fills the chart');
+ assert.equal(h.requests.some(request=>request.method==='POST'),false);
+});

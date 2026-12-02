@@ -643,15 +643,13 @@ function chartControls({onRange=chooseHoldingRange,candlesReal=true}={}){
     button.addEventListener('click',()=>onRange(range));ranges.append(button);
   }
   const styles=element('div','chart-style-group');styles.setAttribute('role','group');styles.setAttribute('aria-label','Chart style');
-  for(const style of chartStyles){
+  const offered=candlesReal?chartStyles:chartStyles.filter(style=>style!=='candles');
+  const active=offered.includes(state.chartStyle)?state.chartStyle:'line';
+  for(const style of offered){
     const button=element('button','');button.type='button';
-    button.setAttribute('aria-pressed',String(style===state.chartStyle));
+    button.setAttribute('aria-pressed',String(style===active));
     button.setAttribute('aria-label',style==='candles'?'Candlesticks':style==='line'?'Line':'Area');
     button.append(iconSvg(styleIcons[style]));
-    if(style==='candles'&&!candlesReal){
-      button.disabled=true;
-      button.title='Alpaca publishes account equity as one value per bucket, so this series has no high or low to draw.';
-    }
     button.addEventListener('click',()=>chooseChartStyle(style));styles.append(button);
   }
   row.append(ranges,styles);return row;
@@ -881,6 +879,19 @@ function makePortfolioChart(data,entry){
   const intraday=intradayFrame(data.observed?.timeframe),segments=sessionSegments(points,intraday);
   const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox',`0 0 ${width} ${height}`);svg.setAttribute('preserveAspectRatio','none');svg.setAttribute('class',`portfolio-chart ${changeClass(data.performance.equityChange===null?null:Number(data.performance.equityChange))}`);svg.setAttribute('role','img');svg.setAttribute('aria-label',`${data.range} observed account equity history`);
   const base=document.createElementNS('http://www.w3.org/2000/svg','line');for(const[k,v]of Object.entries({x1:pad,x2:width-pad,y1:y(points[0]),y2:y(points[0]),class:'portfolio-baseline'}))base.setAttribute(k,v);svg.append(base);
+  // Area was selectable but never drawn: the control set the state and the
+  // chart ignored it. One filled polygon per session, under that session's own
+  // line, so a closure stays a break here too.
+  if(state.chartStyle==='area')for(const segment of segments){
+    if(segment.length<2)continue;
+    const floor=height-pad;
+    const area=document.createElementNS('http://www.w3.org/2000/svg','polygon');
+    area.setAttribute('points',[`${xAt(segment[0].index).toFixed(2)},${floor}`,
+      ...segment.map(s=>`${xAt(s.index).toFixed(2)},${yAtIndex(s.index).toFixed(2)}`),
+      `${xAt(segment.at(-1).index).toFixed(2)},${floor}`].join(' '));
+    area.setAttribute('fill','currentColor');area.setAttribute('fill-opacity','0.16');
+    area.setAttribute('class','portfolio-area');svg.append(area);
+  }
   // One polyline per session, so a closure is a visible break rather than a
   // straight line drawn through hours the market was shut.
   for(const segment of segments){
@@ -2103,7 +2114,7 @@ function tradeCard(intent) {
       // No fill verdict on a book that is no longer current: "could fill" read
       // off an hours-old close is the kind of claim this desk must not make.
       panel.append(quoteCurrent
-        ?element('p',`trade-quote-verdict ${crosses?'up':''}`.trim(),crosses
+        ?element('p',`trade-quote-verdict ${crosses?'is-positive':''}`.trim(),crosses
           ?`Your limit is ${order.side==='buy'?'at or above the ask':'at or below the bid'}, so this could fill on the observed book.`
           :`Your limit is ${order.side==='buy'?'below the ask':'above the bid'}, so this would rest rather than fill on the observed book.`)
         :element('p','trade-quote-verdict',`This book was observed ${elapsedLabel(quote.observedAt).toLowerCase()} ago, so it is not the current market. No fill judgment is drawn from it.`));
@@ -2164,10 +2175,10 @@ function tradeCard(intent) {
         if(sub)box.append(element('p','trade-figure-sub',sub));
         figures.append(box);
       };
-      figure('Stop (sell)',usd(intent.payload.protection.stopPrice),`−${((limitNow-stopPrice)/limitNow*100).toFixed(2)}% · risks ${usdTotal((qtyNow*(limitNow-stopPrice)).toFixed(2))}`,'down');
+      figure('Stop (sell)',usd(intent.payload.protection.stopPrice),`−${((limitNow-stopPrice)/limitNow*100).toFixed(2)}% · risks ${usdTotal((qtyNow*(limitNow-stopPrice)).toFixed(2))}`,'is-negative');
       if(targetPrice!==null&&Number.isFinite(targetPrice)&&targetPrice>limitNow){
         const reward=(targetPrice-limitNow)/(limitNow-stopPrice);
-        figure('Target (sell)',usd(intent.payload.protection.takeProfitPrice),`+${((targetPrice-limitNow)/limitNow*100).toFixed(2)}% · gains ${usdTotal((qtyNow*(targetPrice-limitNow)).toFixed(2))}`,'up');
+        figure('Target (sell)',usd(intent.payload.protection.takeProfitPrice),`+${((targetPrice-limitNow)/limitNow*100).toFixed(2)}% · gains ${usdTotal((qtyNow*(targetPrice-limitNow)).toFixed(2))}`,'is-positive');
         figure('Reward to risk',`${reward.toFixed(2)} : 1`,`breaks even at a ${(100/(1+reward)).toFixed(0)}% win rate`);
         panel.append(figures);
         const bar=element('div','trade-ratio-bar');
@@ -2645,20 +2656,48 @@ function renderTodayHero(){
   host.append(element('p','eyebrow','PORTFOLIO VALUE'));
   const headline=element('div','hero-value-line');
   headline.append(element('span','today-value',usdTotal(accountEquity())));
-  const dayKnown=totals&&totals.dayUnrealizedPl!==null&&totals.dayUnrealizedPlPercent!==null;
-  const arrow=!dayKnown?'':Number(totals.dayUnrealizedPlPercent)>0?'↑ ':Number(totals.dayUnrealizedPlPercent)<0?'↓ ':'';
-  headline.append(element('span',`hero-change ${changeClass(dayKnown?totals.dayUnrealizedPlPercent:null)}`,dayKnown
-    ?`${arrow}${usdTotal(totals.dayUnrealizedPl)} · ${percent(totals.dayUnrealizedPlPercent)} today`
-    :totals?'No intraday change at the close':'Today’s change unavailable'));
+  // The big number is account equity, so the change beside it must be account
+  // equity's own change over the charted period -- the same figure Holdings
+  // reports as Period P&L. It used to show holdings-only intraday P&L, which is
+  // a different basis against a different denominator, so the two screens
+  // disagreed about "today" with nothing on either saying why.
+  const performance=portfolioHistoryEntry()?.data?.performance;
+  const label=portfolioHistoryEntry()?.data?.window?.label;
+  const equityChange=performance&&performance.equityChange!==null?performance.equityChange:null;
+  const equityPercent=performance&&typeof performance.returnPercent==='number'?performance.returnPercent:null;
+  const arrow=equityPercent===null?'':equityPercent>0?'↑ ':equityPercent<0?'↓ ':'';
+  const period=label?label.toLowerCase():state.holdingRange;
+  headline.append(element('span',`hero-change ${changeClass(equityPercent??(equityChange===null?null:Number(equityChange)))}`,
+    equityChange===null?'Account change unavailable'
+      :equityPercent===null?`${usdTotal(equityChange)} ${period}`
+      :`${arrow}${usdTotal(equityChange)} · ${percent(equityPercent)} ${period}`));
   host.append(headline);
-  host.append(element('p','hero-sub',[
-    state.offline?'Offline · these values may be stale'
-      :holdingsCurrent()?`Regular-session IEX marks · checked ${readableTime(state.broker.checkedAt)}`
-      :'Holdings are unavailable or stale. Refresh before acting on these numbers.',
-    totals&&totals.unrealizedPl!==null?`Open P&L ${usdTotal(totals.unrealizedPl)} across ${totals.positionCount} ${totals.positionCount===1?'position':'positions'}`
-      :totals?`${totals.positionCount} ${totals.positionCount===1?'position':'positions'}`:null,
-    account?.initialCapital?`Since your ${usdTotal(account.initialCapital)} start ${usdTotal(account.equityChange)} · ${percent(account.equityChangePercent)}`:null,
-  ].filter(Boolean).join(' · ')));
+  // Coloured where a figure is a gain or a loss, muted where it is provenance.
+  const sub=element('p','hero-sub');
+  const plain=text=>sub.append(element('span','',text));
+  const money=(prefix,value,amount)=>{
+    if(prefix)sub.append(element('span','',prefix));
+    sub.append(element('span',`hero-sub-figure ${changeClass(amount)}`,value));
+  };
+  plain(state.offline?'Offline · these values may be stale'
+    :holdingsCurrent()?`Regular-session IEX marks · checked ${readableTime(state.broker.checkedAt)}`
+    :'Holdings are unavailable or stale. Refresh before acting on these numbers.');
+  if(totals&&totals.dayUnrealizedPl!==null&&totals.dayUnrealizedPlPercent!==null){
+    // Named "Holdings today" on purpose: it excludes cash and is measured
+    // against each position's previous close, so it will not equal the
+    // account's session change above and should not look as though it should.
+    money(' · Holdings today ',`${usdTotal(totals.dayUnrealizedPl)} · ${percent(totals.dayUnrealizedPlPercent)}`,totals.dayUnrealizedPlPercent);
+  }
+  if(totals&&totals.unrealizedPl!==null){
+    money(' · Open P&L ',usdTotal(totals.unrealizedPl),Number(totals.unrealizedPl));
+    plain(` across ${totals.positionCount} ${totals.positionCount===1?'position':'positions'}`);
+  } else if(totals) plain(` · ${totals.positionCount} ${totals.positionCount===1?'position':'positions'}`);
+  if(account?.initialCapital){
+    plain(` · Since your ${usdTotal(account.initialCapital)} start `);
+    sub.append(element('span',`hero-sub-figure ${changeClass(account.equityChangePercent)}`,
+      `${usdTotal(account.equityChange)} · ${percent(account.equityChangePercent)}`));
+  }
+  host.append(sub);
   host.append(renderHeroChart());
 }
 // The account series is one equity value per bucket, so there is no candle to
@@ -2678,7 +2717,6 @@ function renderHeroChart(){
   if(entry?.error)wrap.append(element('p','tiny-note','Account history could not be verified for this period. The portfolio value above is unaffected.'));
   else if(!data)wrap.append(element('p','tiny-note','Loading account history…'));
   else wrap.append(makePortfolioChart(data,entry));
-  if(state.chartStyle==='candles')wrap.append(element('p','tiny-note','Account value has no high or low per bucket, so this one is drawn as a line. Candles are available on every holding, where real highs and lows exist.'));
   return wrap;
 }
 // A decision the owner has not made outranks every notice. Alerts below it are
@@ -2844,8 +2882,8 @@ function renderTicketPreview(){
   const cash=summary?.availableCash==null?null:Number(summary.availableCash);
   if(cash!==null&&Number.isFinite(cash))row('Cash after',usdTotal((side==='buy'?Math.max(0,cash-notional):cash+notional).toFixed(2)));
   if(side==='buy'&&Number.isFinite(stop)&&stop>0&&stop<limit){
-    row('Most you can lose',usdTotal((qty*(limit-stop)).toFixed(2)),'down');
-    row('Stop distance',`−${((limit-stop)/limit*100).toFixed(2)}%`,'down');
+    row('Most you can lose',usdTotal((qty*(limit-stop)).toFixed(2)),'is-negative');
+    row('Stop distance',`−${((limit-stop)/limit*100).toFixed(2)}%`,'is-negative');
   }
   const equity=Number(accountEquity());
   if(Number.isFinite(equity)&&equity>0)row('Share of the account',`${(notional/equity*100).toFixed(1)}%`);
