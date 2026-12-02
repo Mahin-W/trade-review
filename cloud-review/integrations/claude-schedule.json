@@ -398,5 +398,38 @@
       "words": 2027
     },
     "contract": "Report first, every-holding pass, selected candidates; transient refresh only within returned hourly context budget; at most three exact pending cards, objective three supported distinct daily proposals, no minimum or fill promise; owner approves every order."
+  },
+  "warmupTask": {
+    "time": "08:30",
+    "id": "trig_01NFPxz8Kk2Ad6Rm3accoR5c",
+    "purpose": "Register the Trade Review Research connector before the 09:00 slot dispatches",
+    "model": "Haiku 5.5",
+    "promptFile": "claude-warmup-instructions.txt",
+    "scheduledHour": null,
+    "claimsNoSlot": true,
+    "readsNoAccountData": true,
+    "addedOn": "2026-12-01",
+    "reason": "Connector registration fails on the first sessions of the trading day. Since 2026-11-17 slot 9 reached the server 4 of 11 weekdays and slot 10 8 of 11, while slots 11-15 reached it 44 of 46. On 2026-12-01 the 09:00 and 10:00 sessions each retried get_research_policy to their window and got 'No matching tools found' every time; the 11:00 session connected on its first call. This task makes one get_research_policy call with no scheduledHour, so it lands in the manual namespace and cannot consume the 09:00 slot.",
+    "unverified": "Whether a successful warm-up call actually makes the following scheduled session register the connector is the hypothesis under test, not an established fact."
+  },
+  "retryWindow": {
+    "morning": "slot+70",
+    "intraday": "slot+45",
+    "leaseAcceptsStartUntil": "slot+75",
+    "changedOn": "2026-12-01",
+    "reason": "Three of the four 09:00 slots that ever started connected at slot+16, +31 and +33, so a late in-session connection is the normal recovery. On 2026-12-01 the 09:00 session stopped at its slot+45 window with 30 minutes of lease left. The six intraday prompts stay at slot+45 by the owner's decision: extending them would let a failed slot's session overlap the next slot's session."
+  },
+  "declaredCoverageRule": {
+    "changedOn": "2026-12-01",
+    "rule": "Model-declared coverage counts (searches, sourceOpens, unavailableSources, and the per-run source budget) are recorded, never fatal. Admitted tool counts (market, context, proposal) stay gated before the spend.",
+    "mcpBounds": {
+      "searches": 50,
+      "sourceOpens": 50,
+      "unavailableSources": 50,
+      "sources": "RESEARCH_LIMITS.sources"
+    },
+    "reason": "The 13:00 slot declared 6 searches against a budget of 5, was refused, and lost an hour of paid-for research. Refusing a declared count cannot reclaim the spend; it only destroys the output and rewards under-reporting.",
+    "permissionReset": "This edited coverageSchema, so create_research_draft and complete_research_run reset to Needs approval and had to be set back to Always allow.",
+    "promptRule": "Both templates now forbid delegating search to sub-agents and require the true count to be declared, never shrunk to fit."
   }
 }

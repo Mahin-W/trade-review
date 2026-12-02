@@ -6,6 +6,7 @@ import { saveSubscription, sendNotification } from './push.mjs';
 import { listResearch } from './research-store.mjs';
 import { createResearchMcpHandler } from './research-mcp.mjs';
 import { readBrokerStatus } from './broker-status.mjs';
+import { readOwnerQuotes, requestedQuoteSymbols } from './owner-quotes.mjs';
 import { sanitizeActivationDiagnostic } from './activation-diagnostics.mjs';
 import { createWatchdog } from './watchdog.mjs';
 import { normalizeManualOrder } from './manual-order.mjs';
@@ -76,7 +77,7 @@ async function authorizeMonitor(request,env){
   if(difference)throw new ReviewError(401,'The monitor credential is invalid.');
   if(request.headers.has('Origin'))throw new ReviewError(403,'The monitor endpoint is server-only.');
 }
-export function createHandler({authorize=authenticate,now=Date.now,push=sendNotification,brokerStatus=readBrokerStatus,tradingFactory=liveTradingFactory,watchdogFactory=createWatchdog,portfolioReviewReader=readPrivatePortfolioReview,holdingDetailsReader=readPrivateHoldingDetails,holdingHistoryReader=readPrivateHoldingHistory,portfolioHistoryReader=readPrivatePortfolioHistory} = {}) {
+export function createHandler({authorize=authenticate,now=Date.now,push=sendNotification,brokerStatus=readBrokerStatus,tradingFactory=liveTradingFactory,watchdogFactory=createWatchdog,portfolioReviewReader=readPrivatePortfolioReview,holdingDetailsReader=readPrivateHoldingDetails,holdingHistoryReader=readPrivateHoldingHistory,portfolioHistoryReader=readPrivatePortfolioHistory,ownerQuoteReader=readOwnerQuotes} = {}) {
   const watchdog=env=>watchdogFactory(env,{now,push});
   // Telemetry must never turn a durable trade result into an apparent failure.
   const observe=async(env,value)=>{try{await watchdog(env).observe(value);}catch{}};
@@ -239,6 +240,13 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
         method(request,'GET');
         const result=await brokerStatus(env,{now});
         if(result.configured!==false)await observe(env,{component:'requests',subject:'api.broker',ok:true});
+        return json(result);
+      }
+      if (url.pathname === '/api/quotes') {
+        method(request,'GET');
+        const symbols=requestedQuoteSymbols(url.searchParams.get('symbols'));
+        const result=await ownerQuoteReader(env,{symbols,owner:user.id},{now});
+        await observe(env,{component:'quotes',subject:'api.quotes',ok:true});
         return json(result);
       }
       if (url.pathname === '/api/proposals') {

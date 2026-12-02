@@ -41,6 +41,7 @@ class Element {
     this.children = [];
     this.append(...children);
   }
+  style = {};
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   // The desk opens the disclosure around anything that needs an owner decision
   // by walking up from the panel, so the fake DOM has to support that walk or
@@ -53,6 +54,7 @@ class Element {
     return null;
   }
   getAttribute(name) { return this.attributes.get(name); }
+  removeAttribute(name) { this.attributes.delete(name); }
   focus() { this.focused = true; }
   set innerHTML(_value) { throw new Error('Untrusted report content must not use innerHTML'); }
   addEventListener(name, callback) { this.events.set(name, callback); }
@@ -94,13 +96,19 @@ const tradeIntent = (overrides = {}) => ({
   clientOrderId:null, dispatchStartedAt:null, reason:null, approval:null, ...overrides
 });
 
+// Holdings render as one scrollable table: each position is a <tbody>, whose
+// first row is the summary line and whose second row holds the detail panel.
+const holdingCards=h=>descendants(h.elements.get('holdings-list')).filter(node=>node.className==='holding-card');
+const holdingPrimary=card=>descendants(card.children[0]).map(node=>node.textContent).join(' ');
+const holdingsHeader=h=>descendants(h.elements.get('holdings-list')).filter(node=>node.tagName==='THEAD').flatMap(descendants).map(node=>node.textContent).join(' ');
+
 function tradeNodes(h){return [...descendants(h.elements.get('trade-intents')),...descendants(h.elements.get('claude-intents'))];}
 
 function descendants(element) {
   return [element, ...element.children.flatMap(descendants)];
 }
 
-async function makeHarness({ enrolled = false, authenticated = false, fragment = '', query = `?trade=${tradeIntent().id}`, reports = [], broker = { configured: false, executionEnabled: false }, push = null, intents = [], executionAudits = [], trading = tradingStatus({configured:false,enabled:false}), session } = {}) {
+async function makeHarness({ enrolled = false, authenticated = false, fragment = '', query = `?trade=${tradeIntent().id}`, reports = [], broker = { configured: false, executionEnabled: false }, push = null, intents = [], executionAudits = [], trading = tradingStatus({configured:false,enabled:false}), session, quotes = null } = {}) {
   const elements = new Map();
   const requests = [];
   const replacements = [];
@@ -108,7 +116,7 @@ async function makeHarness({ enrolled = false, authenticated = false, fragment =
   const documentEvents = new Map();
   const windowEvents = new Map();
   const nativeCalls = { imports: 0, registration: 0, authentication: 0 };
-  const backend = { enrolled, authenticated, reports, broker, intents, executionAudits, trading, session, health:healthStatus(), private401: false, ceremonyError: null, researchFailure: null, brokerFailure: null };
+  const backend = { enrolled, authenticated, reports, broker, intents, executionAudits, trading, session, quotes, health:healthStatus(), private401: false, ceremonyError: null, researchFailure: null, brokerFailure: null };
   const pushCalls = [];
   const subscription = { options:{applicationServerKey:Uint8Array.from(Buffer.from('test-public-key')).buffer}, toJSON: () => ({ endpoint: 'https://push.example/private-device-sentinel', keys: { auth: 'private-push-key-sentinel', p256dh: 'private-encryption-sentinel' } }) };
   const pushState = { standalone: true, permission: 'default', subscription: null, result: { accepted: 1, failed: 0, removed: 0 }, ...push };
@@ -153,6 +161,7 @@ async function makeHarness({ enrolled = false, authenticated = false, fragment =
       if (selector === '.order-controls button') return trades.filter((el) => el.tagName === 'BUTTON' && el.parent?.className === 'order-controls');
       if (selector === '.protection-actions button') return descendants(this.getElementById('protection-coverage')).filter(el=>el.tagName==='BUTTON'&&el.parent?.className==='protection-actions');
       if (selector === 'time[data-trade-expires]') return trades.filter((el) => el.tagName === 'TIME' && el.dataset.tradeExpires);
+      if (selector === '[data-review-expires]') return trades.filter((el) => el.dataset.reviewExpires);
       if (selector === '.resting-expiry-input') return trades.filter((el) => el.className === 'resting-expiry-input');
       if (selector === '.approve-blocked') return trades.filter((el) => el.className === 'tiny-note approve-blocked');
       throw new Error(`Unexpected selector: ${selector}`);
@@ -222,6 +231,7 @@ async function makeHarness({ enrolled = false, authenticated = false, fragment =
         return backend.holdingDetailsFailure ? reply(backend.holdingDetailsFailure,{error:'Private holding details sentinel'}) : reply(200,backend.holdingDetails?.[symbol]??holdingDetailSnapshot(symbol));
       }
       if (path === '/api/health') return backend.healthFailure ? reply(backend.healthFailure,{error:'Private health sentinel'}) : reply(200,backend.health);
+      if (path.startsWith('/api/quotes')) return backend.quotes ? reply(200,backend.quotes) : reply(503,{error:'Quotes are unavailable.'});
       if (path === '/api/trade-intents') {
         if (options.method === 'POST') {
           backend.onTradeCreate?.();
@@ -1805,12 +1815,16 @@ test('readiness details expire on the clock tick even when refresh is busy or de
 });
 
 
-test('operational tabs default to holdings and preserve an unsaved ticket across navigation',async()=>{
+test('operational tabs default to Today and preserve an unsaved ticket across navigation',async()=>{
+ // The desk used to open on a list of holdings, so a card with a one-hour life
+ // sat behind a tab. Today leads, and it is the screen that names what is
+ // waiting; Holdings is one tap away and keeps everything it had.
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus()});
- assert.match(markup,/id="tab-holdings"/);assert.match(markup,/id="panel-settings"/);
- assert.equal(h.elements.get('panel-holdings').hidden,false);assert.equal(h.elements.get('panel-settings').hidden,true);
+ assert.match(markup,/id="tab-today"/);assert.match(markup,/id="tab-holdings"/);assert.match(markup,/id="panel-settings"/);
+ assert.equal(h.elements.get('panel-today').hidden,false);
+ for(const other of ['holdings','proposals','settings','research'])assert.equal(h.elements.get('panel-'+other).hidden,true,other+' must start hidden');
  h.fillTrade();await h.click('tab-proposals');
- assert.equal(h.elements.get('panel-holdings').hidden,true);assert.equal(h.elements.get('panel-proposals').hidden,false);
+ assert.equal(h.elements.get('panel-today').hidden,true);assert.equal(h.elements.get('panel-proposals').hidden,false);
  assert.equal(h.elements.get('tab-proposals').getAttribute('aria-selected'),'true');
  await h.click('tab-settings');assert.equal(h.elements.get('panel-settings').hidden,false);
  await h.click('tab-holdings');assert.equal(h.elements.get('trade-symbol').value,'AAPL');
@@ -1818,9 +1832,11 @@ test('operational tabs default to holdings and preserve an unsaved ticket across
 });
 
 test('operational deep links select the appropriate tab without changing authorization',async()=>{
- for(const [query,tab] of [['?health=12345678-1234-1234-1234-123456789abc','settings'],['?research='+researchReport().id,'research'],['?trade='+tradeIntent().id,'holdings']]){
-  const h=await makeHarness({enrolled:true,authenticated:true,query});assert.equal(h.elements.get('panel-'+tab).hidden,false);
-  for(const other of ['proposals','holdings','research','settings'].filter(x=>x!==tab))assert.equal(h.elements.get('panel-'+other).hidden,true);
+ // A push about one card now opens that card's tab instead of dropping the
+ // owner on a list one tap away from the thing the alert was about.
+ for(const [query,tab] of [['?health=12345678-1234-1234-1234-123456789abc','settings'],['?research='+researchReport().id,'research'],['?trade='+tradeIntent().id,'proposals'],['','today']]){
+  const h=await makeHarness({enrolled:true,authenticated:true,query});assert.equal(h.elements.get('panel-'+tab).hidden,false,query+' should open '+tab);
+  for(const other of ['today','proposals','holdings','research','settings'].filter(x=>x!==tab))assert.equal(h.elements.get('panel-'+other).hidden,true);
   h.backend.private401=true;await h.click('refresh');assert.equal(h.elements.get('private-desk').hidden,true);
  }
 });
@@ -1843,7 +1859,8 @@ const positionSnapshot=(changes={})=>({...brokerSnapshot(),checkedAt:new Date().
 
 test('holdings shows broker P&L and unknown holding age without treating retrieval time as quote time',async()=>{
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
- const text=descendants(h.elements.get('holdings-list')).map(x=>x.textContent).join(' ');
+ holdingToggle(h).events.get('click')();await h.settle();
+ const text=positionText(h);
  assert.match(text,/Purchase cost/);assert.match(text,/225.00/);assert.match(text,/Current worth/);assert.match(text,/250.00/);assert.match(text,/Unrealized P&L/);assert.match(text,/25.00/);assert.match(text,/Percent change/);assert.match(text,/11.11%/);assert.match(text,/Time held Unknown/);
  assert.match(text,/not an executable quote/);assert.doesNotMatch(text,/held for 0|quote observed/);
 });
@@ -1889,12 +1906,14 @@ test('Holdings renders the complete broker position set including legacy and pol
  const old=positionSnapshot({symbol:'LEGACY',canPrepareSell:false,sellBlockers:['SYMBOL_NOT_ALLOWED'],avgEntryPrice:null,unrealizedPl:null,unrealizedPlPercent:null}).positions[0];
  const broker={...positionSnapshot(),positionsCount:3,positions:[positionSnapshot().positions[0],old,{...old,symbol:'OLDER'}]};
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});
- assert.equal(h.elements.get('holdings-list').children.length,3);
- const cards=h.elements.get('holdings-list').children;
+ const cards=holdingCards(h);
+ assert.equal(cards.length,3);
  assert.deepEqual(cards.map(card=>descendants(card).find(el=>el.dataset.holdingSymbol).dataset.holdingSymbol),['AAPL','LEGACY','OLDER']);
- for(const card of cards)assert.match(descendants(card).map(x=>x.textContent).join(' '),/Time held Unknown/);
- assert.match(descendants(cards[1]).map(x=>x.textContent).join(' '),/Unavailable/);
+ assert.match(holdingPrimary(cards[1]),/Unavailable/);
  assert.equal(descendants(cards[1]).find(x=>x.dataset.sellSymbol).disabled,true);
+ // Opening the policy-ineligible one still reaches its own screen.
+ descendants(cards[1]).find(x=>x.dataset.holdingSymbol).events.get('click')();await h.settle();
+ assert.match(positionText(h),/Time held Unknown/);
 });
 
 test('Sell prefill cannot restore private holdings or populate a ticket after401 or an offline transition',async()=>{
@@ -1944,13 +1963,19 @@ test('signed legacy holdings remain visible but never gain a Sell action',async(
 
 test('compact holding row emphasizes total worth and keeps purchase and per-share facts in details',async()=>{
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
- const card=h.elements.get('holdings-list').children[0],body=descendants(card).find(x=>x.className==='holding-detail-body');assert.ok(body);assert.equal(body.hidden,true);
- const primary=card.children.filter(x=>x!==body).flatMap(descendants).map(x=>x.textContent).join(' ');
- assert.match(primary,/Current worth/);assert.match(primary,/250.00/);assert.match(primary,/Open P&L/);assert.doesNotMatch(primary,/Purchase cost|225.00/);
- assert.match(descendants(body).map(x=>x.textContent).join(' '),/Purchase cost.*225.00/);
- assert.doesNotMatch(primary,/Average purchase price|Current price|90.00|100.00/);
+ const card=holdingCards(h)[0];
+ assert.equal(holdingBody(h),undefined,'no detail panel is built until a position is opened');
+ const primary=holdingPrimary(card);
+ assert.match(holdingsHeader(h),/Value/);assert.match(holdingsHeader(h),/Open P&L/);
+ assert.match(primary,/250.00/);assert.doesNotMatch(primary,/Purchase cost|225.00/);
+ assert.equal(h.requests.some(x=>/^\/api\/holdings\/[^/]+\/details$/.test(x.path)),false,'no detail is fetched until a position is opened');
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.match(positionText(h),/Purchase cost.*225.00/);
+ // The agreed table carries a Last column, so a per-share mark on the row is
+ // intended now. What must stay in the detail is the cost side: entry price,
+ // purchase cost and the labelled metric list.
+ assert.doesNotMatch(primary,/Average purchase price|Current price per share|90\.00/);
  assert.equal(descendants(card).find(x=>x.dataset.holdingSymbol==='AAPL').tagName,'BUTTON');
- assert.equal(h.requests.some(x=>/^\/api\/holdings\/[^/]+\/details$/.test(x.path)),false);
 });
 
 
@@ -1959,17 +1984,26 @@ function holdingDetailSnapshot(symbol='AAPL',changes={}){const at=new Date().toI
  news:{requested:true,status:'available',reason:'NO_NEWS',retrievedAt:at,queryThrough:at,possibleDelayMinutes:15,coverage:'Alpaca news coverage is not exhaustive',moreAvailable:false,articles:[]},
  evaluations:{status:'available',reason:null,snapshot:null,proposals:[],note:'No stored hold/trim/sell judgment; snapshots are dated observations.'},...changes};}
 const holdingToggle=(h,symbol='AAPL')=>descendants(h.elements.get('holdings-list')).find(x=>x.dataset.holdingSymbol===symbol);
-const holdingBody=(h,symbol='AAPL')=>descendants(h.elements.get('holdings-list')).find(x=>x.id==='holding-details-'+symbol);
+// A holding opens its own screen now, so its detail panel lives in the position
+// view rather than inside the table row that linked to it.
+const holdingBody=(h,symbol='AAPL')=>descendants(h.elements.get('position-view')).find(x=>x.id==='holding-details-'+symbol);
+const positionNodes=h=>descendants(h.elements.get('position-view'));
+const positionText=h=>positionNodes(h).map(node=>node.textContent).join(' ');
 
 test('holding details load only on expansion and remain separate from Sell and other holdings',async()=>{
  const broker={...positionSnapshot(),positions:[...positionSnapshot().positions,{...positionSnapshot().positions[0],symbol:'MSFT'}]};
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});
  assert.equal(h.requests.some(r=>/^\/api\/holdings\/[^/]+\/details$/.test(r.path)),false);
- holdingToggle(h).events.get('click')();await h.settle();assert.equal(holdingBody(h).hidden,false);assert.equal(holdingToggle(h).getAttribute('aria-expanded'),'true');
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.ok(holdingBody(h),'opening a holding builds its detail panel');
  assert.deepEqual(h.requests.filter(r=>/^\/api\/holdings\/[^/]+\/details$/.test(r.path)).map(r=>r.path),['/api/holdings/AAPL/details']);
- holdingToggle(h).events.get('click')();await h.settle();holdingToggle(h).events.get('click')();await h.settle();
+ // Going back and reopening the same position must not re-fetch within the
+ // cache window, and must never leave MSFT's screen showing AAPL's detail.
+ h.elements.get('tab-holdings').events.get('click')();await h.settle();
+ holdingToggle(h).events.get('click')();await h.settle();
  assert.equal(h.requests.filter(r=>/^\/api\/holdings\/[^/]+\/details$/.test(r.path)).length,1);
- assert.equal(holdingBody(h,'MSFT').hidden,true);assert.equal(h.requests.some(r=>r.method==='POST'),false);
+ assert.equal(holdingBody(h,'MSFT'),undefined,'only the open position has a detail panel');
+ assert.equal(h.requests.some(r=>r.method==='POST'),false);
  assert.match(descendants(holdingBody(h)).map(x=>x.textContent).join(' '),/Average purchase price per share.*90.00/);
 });
 
@@ -2047,9 +2081,11 @@ test('one expanded holding refreshes after the cache interval only on a normal r
  h.run("state.holdingDetails.AAPL.requestedAt=Date.now()-61000");await h.click('refresh');assert.equal(h.requests.filter(r=>r.path==='/api/holdings/AAPL/details').length,2);
  h.run('updateClocks()');await h.settle();assert.equal(h.requests.filter(r=>r.path==='/api/holdings/AAPL/details').length,2);
  let resolve;h.backend.holdingDetailsPromise=new Promise(r=>{resolve=r;});h.run("state.holdingDetails.AAPL.requestedAt=Date.now()-61000");
- descendants(holdingBody(h)).find(x=>x.dataset.refreshHolding).events.get('click')();h.backend.holdingDetailsPromise=null;
+ positionNodes(h).find(x=>x.dataset.refreshHolding).events.get('click')();h.backend.holdingDetailsPromise=null;
  holdingToggle(h,'MSFT').events.get('click')();resolve(holdingDetailSnapshot('AAPL'));await h.settle();
- assert.equal(holdingBody(h).hidden,true);assert.equal(holdingBody(h,'MSFT').hidden,false);assert.equal(h.run("state.holdingDetails.AAPL?.data??null"),null);
+ assert.equal(holdingBody(h),undefined,'AAPL is no longer the open position');
+ assert.ok(holdingBody(h,'MSFT'),'MSFT is');
+ assert.equal(h.run("state.holdingDetails.AAPL?.data??null"),null,'and the late AAPL response was discarded');
 });
 
 test('a late details response cannot restore signed-out data or a private holding search',async()=>{
@@ -2105,19 +2141,22 @@ test('an index comparison is refused when external flows make the percentage ret
 });
 test('each holding leads with percent and shows its gap against the chosen index',async()=>{
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
- const card=h.elements.get('holdings-list').children[0];
- const primary=card.children.filter(x=>x.className!=='holding-detail-body').flatMap(descendants).map(x=>x.textContent).join(' ');
- // Holding +2.00%, SPY +1.00%, so the position is one point ahead.
- assert.match(primary,/vs SPY \+1\.00 pts/);
- // Percent leads the open P&L figure; the dollar amount follows it.
- assert.match(primary,/Open P&L \+11\.11% · \$25\.00/);
+ const card=holdingCards(h)[0];
+ const primary=holdingPrimary(card);
+ // Holding +2.00%, SPY +1.00%, so the position is one point ahead. The column
+ // names the index once in the header; the row carries only the figure.
+ assert.match(holdingsHeader(h),/vs SPY/);
+ assert.match(primary,/\+1\.00 pts/);
+ // Both halves of open P&L stay on the row: dollars, then the percentage.
+ assert.match(primary,/\$25\.00\s*\+11\.11%/);
  // Switching the comparison index updates the holding rows too, not just the
  // account panel, and says when the chosen index has no observations.
  portfolioNodes(h).find(x=>x.tagName==='BUTTON'&&x.textContent==='IWM').events.get('click')();await h.settle();
- const after=h.elements.get('holdings-list').children[0];
- const refreshed=after.children.filter(x=>x.className!=='holding-detail-body').flatMap(descendants).map(x=>x.textContent).join(' ');
- assert.match(refreshed,/vs IWM —/);
- assert.doesNotMatch(refreshed,/vs SPY/);
+ assert.match(holdingsHeader(h),/vs IWM/);
+ assert.doesNotMatch(holdingsHeader(h),/vs SPY/);
+ // No IWM observations, so the gap column reads as a dash rather than keeping
+ // the SPY figure the owner is no longer comparing against.
+ assert.doesNotMatch(holdingPrimary(holdingCards(h)[0]),/pts/);
 });
 test('period return is reported against a switchable index proxy in percentage points',async()=>{
  const broker={...positionSnapshot(),portfolioTotals:totalsFixture(),accountSummary:accountSummaryFixture()};
@@ -2169,10 +2208,14 @@ test('the account chart overlays index proxies as thin percent lines, and says t
 });
 test('holdings charts use actual adjusted prices and one shared range without inventing period profit',async()=>{
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
- assert.equal(historyReads(h).length,1);const card=h.elements.get('holdings-list').children[0],chart=descendants(card).find(x=>x.tagName==='SVG');assert.ok(chart);
+ assert.equal(historyReads(h).length,1);
+ // The chart lives on the position screen the row opens, drawn from the same
+ // shared range as the account curve.
+ assert.match(holdingPrimary(holdingCards(h)[0]),/\+2.00%/);
+ holdingToggle(h).events.get('click')();await h.settle();
+ const chart=descendants(h.elements.get('position-view')).find(x=>x.tagName==='SVG');assert.ok(chart);
  const line=descendants(chart).find(x=>x.tagName==='POLYLINE');assert.equal(line.getAttribute('points').split(' ').length,3);
- const primary=card.children.filter(x=>x.className!=='holding-detail-body').flatMap(descendants).map(x=>x.textContent).join(' ');
- assert.match(primary,/1D price.*\+2.00%/);assert.match(primary,/Current worth.*250.00/);assert.doesNotMatch(primary,/period profit|1D P&L/);
+ assert.match(positionText(h),/1D price.*\+2.00%/);assert.match(positionText(h),/Current worth.*250.00/);assert.doesNotMatch(positionText(h),/period profit|1D P&L/);
  await h.click('history-range-1W');assert.equal(historyReads(h).length,2);assert.equal(h.elements.get('history-range-1W').getAttribute('aria-pressed'),'true');
  await h.click('history-range-1D');assert.equal(historyReads(h).length,2);
  assert.equal(h.requests.some(r=>r.method==='POST'),false);
@@ -2182,16 +2225,22 @@ test('unavailable history keeps every holding and uses a dash instead of a fabri
  const broker={...positionSnapshot(),positions:[...positionSnapshot().positions,{...positionSnapshot().positions[0],symbol:'LEGACY'}]};
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});
  const data=holdingHistorySnapshot('1M',['AAPL','LEGACY']);data.status='partial';Object.assign(data.symbols[1],{status:'unavailable',reason:'NO_BARS',points:[],firstObservedAt:null,asOf:null,priceChange:null,priceChangePercent:null});h.backend.holdingHistory={'1M':data};
- await h.click('history-range-1M');const cards=h.elements.get('holdings-list').children;assert.equal(cards.length,2);
- assert.equal(descendants(cards[1]).some(x=>x.tagName==='SVG'),false);assert.match(descendants(cards[1]).map(x=>x.textContent).join(' '),/1M price.*—/);
- assert.equal(descendants(cards[0]).some(x=>x.tagName==='SVG'),true);
+ await h.click('history-range-1M');const cards=holdingCards(h);assert.equal(cards.length,2);
+ // The table draws no line at all, so an unavailable range must read as a dash
+ // in its own column rather than borrowing the other holding's movement.
+ assert.match(holdingsHeader(h),/1M/);
+ // The unavailable holding's range cell is a dash; the available one carries a
+ // real movement. Comparing the two rows is what proves nothing was borrowed.
+ assert.match(holdingPrimary(cards[1]),/—/);
+ assert.doesNotMatch(holdingPrimary(cards[1]),/\+2\.00%/);
+ assert.match(holdingPrimary(cards[0]),/\+2\.00%/);
 });
 
 test('old range, offline and unauthenticated history responses cannot replace current chart state',async()=>{
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
  let resolve;h.backend.holdingHistoryPromises={'1H':new Promise(r=>{resolve=r;})};h.elements.get('history-range-1H').events.get('click')();
  h.elements.get('history-range-1M').events.get('click')();resolve(holdingHistorySnapshot('1H'));await h.settle();
- assert.equal(h.run('state.holdingRange'),'1M');assert.match(h.text(),/1M price/);assert.doesNotMatch(h.text(),/1H price/);
+ assert.equal(h.run('state.holdingRange'),'1M');assert.match(holdingsHeader(h),/1M/);assert.doesNotMatch(holdingsHeader(h),/1H/);
  h.windowEvents.get('offline')();const count=historyReads(h).length;h.elements.get('history-range-5Y').events.get('click')();await h.settle();assert.equal(historyReads(h).length,count);
  h.backend.holdingHistoryFailure=401;h.windowEvents.get('online')();await h.settle();assert.equal(h.elements.get('private-desk').hidden,true);assert.equal(h.run('Object.keys(state.holdingHistoryCache).length'),0);
 });
@@ -2201,7 +2250,7 @@ test('history refresh stays bounded to the current range and cache validity trac
  h.run('for(const entry of Object.values(state.holdingHistoryCache))entry.requestedAt=Date.now()-61000');await h.click('refresh');assert.equal(historyReads(h).length,2);
  h.run('updateClocks()');await h.settle();assert.equal(historyReads(h).length,2);
  h.backend.broker={...positionSnapshot(),positions:[...positionSnapshot().positions,{...positionSnapshot().positions[0],symbol:'MSFT'}]};await h.click('refresh');assert.equal(historyReads(h).length,3);
- assert.equal(h.elements.get('holdings-list').children.length,2);
+ assert.equal(holdingCards(h).length,2);
 });
 
 test('history remains idle on other tabs and while hidden, then refreshes on return to Holdings',async()=>{
@@ -2214,7 +2263,7 @@ test('history remains idle on other tabs and while hidden, then refreshes on ret
 test('foreign or invalid history cannot draw a chart or replace operational holding values',async()=>{
  for(const corrupt of [data=>{data.symbols[0].symbol='FOREIGN';},data=>{data.symbols[0].points[1].price=-1;},data=>{data.symbols[0].points[1].timestamp=data.symbols[0].points[0].timestamp;}]){
   const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});const data=holdingHistorySnapshot('1W');corrupt(data);h.backend.holdingHistory={'1W':data};await h.click('history-range-1W');
-  const card=h.elements.get('holdings-list').children[0];assert.equal(descendants(card).some(x=>x.tagName==='SVG'),false);assert.match(descendants(card).map(x=>x.textContent).join(' '),/Current worth.*250.00/);assert.match(h.elements.get('holding-history-status').textContent,/unavailable/i);assert.doesNotMatch(h.text(),/FOREIGN|Private history sentinel/);
+  const card=holdingCards(h)[0];assert.equal(descendants(card).some(x=>x.tagName==='SVG'),false);assert.match(holdingPrimary(card),/\$250\.00/);assert.match(h.elements.get('holding-history-status').textContent,/unavailable/i);assert.doesNotMatch(h.text(),/FOREIGN|Private history sentinel/);
  }
 });
 
@@ -2222,11 +2271,11 @@ test('selected period sorting keeps unavailable symbols last and leaves total P&
  const base=positionSnapshot(),broker={...base,positions:[...base.positions,{...base.positions[0],symbol:'MSFT'},{...base.positions[0],symbol:'UNKNOWN'}]};
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});const data=holdingHistorySnapshot('1W',['AAPL','MSFT','UNKNOWN']);Object.assign(data.symbols[1],{priceChange:-3,priceChangePercent:-3});data.symbols[1].points.at(-1).price=97;
  Object.assign(data.symbols[2],{status:'unavailable',reason:'NO_BARS',points:[],firstObservedAt:null,asOf:null,priceChange:null,priceChangePercent:null});data.status='partial';h.backend.holdingHistory={'1W':data};await h.click('history-range-1W');
- const names=()=>h.elements.get('holdings-list').children.map(card=>descendants(card).find(x=>x.className==='holding-symbol').textContent);
+ const names=()=>holdingCards(h).map(card=>descendants(card).find(x=>x.className==='holding-symbol').textContent);
  h.elements.get('holdings-sort').value='periodChangePercent';h.elements.get('holdings-direction').value='asc';h.elements.get('holdings-sort').events.get('change')();assert.deepEqual(names(),['MSFT','AAPL','UNKNOWN']);
  h.elements.get('holdings-direction').value='desc';h.elements.get('holdings-direction').events.get('change')();assert.deepEqual(names(),['AAPL','MSFT','UNKNOWN']);
- assert.match(descendants(h.elements.get('holdings-list').children[1]).map(x=>x.textContent).join(' '),/Open P&L.*25.00.*11.11%/);
- holdingToggle(h,'MSFT').events.get('click')();await h.settle();const detail=holdingBody(h,'MSFT');const range=descendants(detail).find(x=>x.tagName==='BUTTON'&&x.textContent==='1M');range.events.get('click')();await h.settle();assert.equal(h.run('state.holdingRange'),'1M');assert.equal(h.elements.get('history-range-1M').getAttribute('aria-pressed'),'true');
+ assert.match(holdingPrimary(holdingCards(h)[1]),/\$25\.00\s*\+11\.11%/);
+ holdingToggle(h,'MSFT').events.get('click')();await h.settle();const range=positionNodes(h).find(x=>x.tagName==='BUTTON'&&x.textContent==='1M');range.events.get('click')();await h.settle();assert.equal(h.run('state.holdingRange'),'1M');assert.equal(h.elements.get('history-range-1M').getAttribute('aria-pressed'),'true');
 });
 
 function portfolioHistorySnapshot(range='1D',changes={}){
@@ -2243,8 +2292,9 @@ test('closed-session holdings show dated closing marks while cash and available 
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});
  assert.match(h.elements.get('holdings-sync').textContent,/Regular-session close/);
  assert.match(summaryText(h),/2,100.00/);assert.doesNotMatch(summaryText(h),/9,999.00/);
- const text=descendants(h.elements.get('holdings-list')).map(x=>x.textContent).join(' ');
- assert.match(text,/Regular-session close/);assert.match(text,/Available to sell: 0.5 shares/);
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.match(positionText(h),/Regular-session close/);
+ assert.match(positionText(h),/Available to sell.*0.5/);
  assert.equal(h.requests.some(r=>r.method==='POST'),false);
 });
 
@@ -2292,7 +2342,7 @@ test('shared range controls load account period dollars and percent separately f
   +portfolioNodes(h).filter(x=>x.tagName==='CIRCLE'&&x.getAttribute('r')==='1.5').length;
  assert.equal(vertices(h),3);
  await h.click('history-range-1W');assert.equal(portfolioReads(h).length,2);assert.equal(historyReads(h).length,2);assert.match(portfolioText(h),/Last 7 days/);
- holdingToggle(h).events.get('click')();await h.settle();descendants(holdingBody(h)).find(x=>x.tagName==='BUTTON'&&x.textContent==='1M').events.get('click')();await h.settle();
+ holdingToggle(h).events.get('click')();await h.settle();positionNodes(h).find(x=>x.tagName==='BUTTON'&&x.textContent==='1M').events.get('click')();await h.settle();
  assert.equal(portfolioReads(h).at(-1).path,'/api/portfolio/history?range=1M');assert.equal(h.run('state.holdingRange'),'1M');assert.equal(h.requests.some(r=>r.method==='POST'),false);
 });
 
@@ -2541,4 +2591,367 @@ test('recent fills show approved orders and automatic stop sales distinctly',asy
  // Newest first.
  const rows=h.elements.get('activity-list').children.map(c=>descendants(c).map(x=>x.textContent).join(' '));
  assert.match(rows[0],/Protective stop/);
+});
+
+test('a ticket refused because new orders are blocked says so, instead of doing nothing',async()=>{
+ // 2026-11-30: one stale execution-discrepancy row set trading.enabled false,
+ // and "Review trade" then did nothing at all -- no request, no message, on
+ // every symbol -- while the reason sat on another tab. The owner reported the
+ // button as broken, which is exactly what it looked like.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',
+  trading:tradingStatus({enabled:false,executionDiscrepancy:true,
+   blockReasons:['An execution discrepancy requires explicit review.']})});
+ for(const [field,value] of [['symbol','cfr'],['side','sell'],['qty','0.303297223'],['limit','141.80']])h.elements.get('trade-'+field).value=value;
+ h.elements.get('trade-create').events.get('click')();await h.settle();
+ const text=h.elements.get('error').textContent;
+ assert.match(text,/blocked/i,'the refusal must be stated');
+ assert.match(text,/An execution discrepancy requires explicit review\./,'it must name the actual blocker');
+ assert.match(text,/ticket has been kept/i,'the owner must know their entries survived');
+ assert.equal(h.requests.some(r=>r.method==='POST'),false,'a refused ticket must send nothing');
+ // The entries really do survive, so the owner can clear the block and submit.
+ assert.equal(h.elements.get('trade-symbol').value,'cfr');
+ assert.equal(h.elements.get('trade-limit').value,'141.80');
+});
+
+test('an approved card repaints the moment the broker answers, not after the refresh',async()=>{
+  // perform() awaited load() before anything repainted: a serial
+  // /api/auth/status round trip plus the slowest of five parallel reads, one of
+  // which (/api/broker) calls Alpaca. So the order was already gone while the
+  // card still read "Awaiting your approval" beside a dead grey button, for a
+  // second or more. The decision response is server-verified and already in
+  // state by then, so it must reach the screen without waiting for the refresh.
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[tradeIntent()]});
+  const original=h.context.fetch;
+  let releaseDecision=null,releaseRefresh=null,decisionEntered,refreshEntered;
+  const decisionInFlight=new Promise(resolve=>{decisionEntered=resolve;});
+  const refreshHeld=new Promise(resolve=>{refreshEntered=resolve;});
+  h.context.fetch=async(path,options)=>{
+    if(path.endsWith('/decision')){decisionEntered();await new Promise(resolve=>{releaseDecision=resolve;});}
+    else if(path==='/api/auth/status'&&releaseDecision){refreshEntered();await new Promise(resolve=>{releaseRefresh=resolve;});}
+    return original(path,options);
+  };
+  const approve=h.tradeButtons().find(b=>b.dataset.decision==='approve');
+  assert.equal(approve.disabled,false);
+  assert.equal(approve.textContent,'Approve & send to Alpaca');
+  assert.match(h.text(),/Awaiting your approval/);
+
+  approve.events.get('click')();
+  await decisionInFlight;
+  // The one wait that cannot be removed -- a live order is being submitted --
+  // must at least say so, rather than leaving the send label on a grey button.
+  assert.equal(approve.disabled,true,'the control must be locked while the order is in flight');
+  assert.equal(approve.textContent,'Sending to Alpaca…','an in-flight decision must name itself on the button');
+
+  releaseDecision();
+  await refreshHeld;
+  // The refresh has not returned a single byte, and the card is already updated.
+  assert.equal(h.run('state.intents[0].state'),'ACKNOWLEDGED');
+  assert.doesNotMatch(h.text(),/Awaiting your approval/,
+    'the card must be repainted from the verified decision, not after load() finishes');
+  assert.match(h.text(),/Accepted by Alpaca/);
+  assert.doesNotMatch(h.text(),/Sending to Alpaca/,'the in-flight label must clear as soon as the broker answers');
+
+  releaseRefresh();
+  await h.settle();
+  h.context.fetch=original;
+  assert.equal(h.requests.filter(r=>r.path.endsWith('/decision')).length,1,'exactly one decision may be sent');
+  assert.equal(h.run('state.deciding'),null);
+});
+
+test('Today names what is waiting, and its review control opens the actual card',async()=>{
+  // The desk's one time-critical object is a card with a one-hour life, and it
+  // used to sit behind a tab on a screen that opened with a list of holdings.
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[tradeIntent()]});
+  assert.equal(h.elements.get('panel-today').hidden,false);
+  const needs=descendants(h.elements.get('needs-list'));
+  const text=needs.map(node=>node.textContent).join(' ');
+  assert.match(text,/Sell 0\.125 AAPL/,'the pending decision must be named on Today');
+  assert.match(text,/100\.00/,'with the price it would be sent at');
+  assert.match(h.elements.get('needs-count').textContent,/1 decision/);
+  const review=needs.find(node=>node.tagName==='BUTTON');
+  assert.ok(review,'a decision must carry a control that reaches the card');
+  review.events.get('click')();await h.settle();
+  assert.equal(h.elements.get('panel-proposals').hidden,false,'review must open the card, not just the tab list');
+  assert.equal(h.requests.some(request=>request.method==='POST'),false,'surfacing a decision must never send one');
+});
+
+test('Today surfaces what already happened without being asked: a block and a stop that sold itself',async()=>{
+  const sold={...tradeIntent(),id:'d2c03fb3-47e5-4a05-b235-f55d4b9f3f90',state:'FILLED',filledQty:1,
+    payload:{...tradeIntent().payload,order:{symbol:'AES',side:'sell',qty:'1',limitPrice:'12.84',timeInForce:'day'}},
+    filledAveragePrice:'12.84'};
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',intents:[sold],
+    trading:tradingStatus({enabled:false,blockReasons:['An execution record needs your confirmation.']})});
+  const text=descendants(h.elements.get('alerts-list')).map(node=>node.textContent).join(' ');
+  assert.match(text,/New orders are blocked/);
+  assert.match(text,/needs your confirmation/,'the reason the server gave must be shown, not a generic line');
+  assert.doesNotMatch(h.elements.get('alerts-count').textContent,/Nothing outstanding/);
+});
+
+test('an empty desk says so rather than showing an empty box',async()=>{
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus()});
+  assert.match(descendants(h.elements.get('needs-list')).map(node=>node.textContent).join(' '),/No order is waiting on you/);
+  assert.match(descendants(h.elements.get('alerts-list')).map(node=>node.textContent).join(' '),/Nothing else needs a look/);
+  assert.equal(h.elements.get('needs-count').textContent,'All clear');
+  assert.equal(h.elements.get('alerts-count').textContent,'Nothing outstanding');
+});
+
+test('a holding row says whether it is actually protected, and the exposed ones can be isolated',async()=>{
+ // Coverage lived in a collapsed disclosure on another tab, so on the screen
+ // where you decide what to sell, an unprotected position looked exactly like
+ // a covered one.
+ const base=positionSnapshot().positions[0];
+ const broker={...positionSnapshot(),positionsCount:2,positions:[base,{...base,symbol:'MSFT',qtyAvailable:'2.5'}]};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});
+ h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,unresolvedProtection:0,
+  positions:[{symbol:'AAPL',coverage:'full',heldQty:'2.5',protectedQty:'2.5',unprotectedQty:'0'},
+             {symbol:'MSFT',coverage:'none',heldQty:'2.5',protectedQty:'0',unprotectedQty:'2.5'}],
+  reviewedChildren:[{id:'12345678-1234-1234-1234-123456789abc',parentId:tradeIntent().id,parentPayloadHash:'b'.repeat(64),
+    symbol:'AAPL',qty:2,filledQty:0,stopPrice:'95.00',state:'ACKNOWLEDGED'}]};
+ await h.click('refresh');
+ const rows=()=>descendants(h.elements.get('holdings-list')).map(node=>node.textContent).join(' ');
+ assert.match(rows(),/Stop \$95\.00/,'a covered holding must show the stop it is covered by');
+ assert.match(rows(),/No stop/,'an uncovered holding must say so on its own row');
+ assert.match(rows(),/Shares reserved/,'AAPL has 0.5 of 2.5 available, so its shares are reserved');
+
+ const chips=descendants(h.elements.get('holding-filters')).filter(node=>node.tagName==='BUTTON');
+ const exposed=chips.find(node=>node.textContent.startsWith('No complete stop'));
+ assert.ok(exposed,'an exposed-positions filter must appear when something is exposed');
+ assert.match(exposed.textContent,/1$/,'and it must count them');
+ exposed.events.get('click')();await h.settle();
+ assert.match(rows(),/MSFT/);
+ assert.doesNotMatch(rows(),/AAPL/,'the filter must actually remove the covered holding');
+ exposed.events.get('click')();await h.settle();
+ assert.match(rows(),/AAPL/,'and tapping it again must restore the full list');
+ assert.equal(h.requests.some(request=>request.method==='POST'),false,'filtering must never send anything');
+});
+
+test('a buy card states the money at stake, not just a quantity and two prices',async()=>{
+  // The card gave a quantity, a limit and a stop and left the multiplication to
+  // the owner. A percentage is easy to wave through at the moment of approval;
+  // the dollar figure is not.
+  const base=tradeIntent();
+  const buy={...base,payload:{...base.payload,
+    order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.00',timeInForce:'day'},
+    protection:{type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false}}};
+  const h=await makeHarness({enrolled:true,authenticated:true,intents:[buy],trading:tradingStatus()});
+  const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+  assert.match(text,/Estimated cost/);assert.match(text,/\$400\.00/,'4 shares at 100.00 is 400.00');
+  assert.match(text,/5\.00% below your limit/,'the stop distance must be stated, not left to arithmetic');
+  assert.match(text,/Most this can lose/);assert.match(text,/\$20\.00/,'4 shares losing 5.00 each is 20.00');
+  assert.match(text,/fills exactly at its trigger/,'and it must say that figure assumes a clean fill');
+});
+
+test('an exit pair states its gain, and the win rate it needs just to break even',async()=>{
+  const base=tradeIntent();
+  const paired={...base,payload:{...base.payload,
+    order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.00',timeInForce:'day'},
+    protection:{type:'stop',stopPrice:'95.00',takeProfitPrice:'110.00',timeInForce:'gtc',extendedHours:false}}};
+  const h=await makeHarness({enrolled:true,authenticated:true,intents:[paired],trading:tradingStatus()});
+  const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+  assert.match(text,/reward:risk 2\.00:1/);
+  assert.match(text,/Gain at the target/);assert.match(text,/\$40\.00/,'4 shares gaining 10.00 each is 40.00');
+  assert.match(text,/breaks even at a 33% win rate/,'2:1 needs one win in three; say so rather than implying it is free');
+});
+
+test('a sell card shows proceeds and carries no protection arithmetic',async()=>{
+  const h=await makeHarness({enrolled:true,authenticated:true,intents:[tradeIntent()],trading:tradingStatus()});
+  const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+  assert.match(text,/Estimated proceeds/);assert.match(text,/\$12\.50/,'0.125 shares at 100.00 is 12.50');
+  assert.doesNotMatch(text,/Most this can lose/,'a sell has no stop, so it must claim no downside figure');
+});
+
+test('opening a holding goes to its own screen, and Back returns to the table',async()=>{
+ // The desk looked like pages but behaved like tabs: following a row into a
+ // position left no route back to the table you were comparing in.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ assert.equal(h.elements.get('panel-position').hidden,true);
+ await h.click('tab-holdings');
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.equal(h.elements.get('panel-position').hidden,false,'the position screen opens');
+ assert.equal(h.elements.get('panel-holdings').hidden,true);
+ assert.equal(h.elements.get('tab-holdings').getAttribute('aria-selected'),'true','the rail keeps Holdings lit');
+ assert.equal(h.elements.get('desk-back').hidden,false);
+ assert.equal(h.elements.get('desk-back-label').textContent,'Back to Holdings');
+ assert.match(positionText(h),/All holdings/);
+ h.elements.get('desk-back').events.get('click')();await h.settle();
+ assert.equal(h.elements.get('panel-holdings').hidden,false,'Back returns to the table it came from');
+ assert.equal(h.elements.get('panel-position').hidden,true);
+ assert.equal(h.requests.some(request=>request.method==='POST'),false);
+});
+
+test('the position screen states coverage and the index gap without repeating one fact twice',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,unresolvedProtection:0,
+  positions:[{symbol:'AAPL',coverage:'full',heldQty:'2.5',protectedQty:'2.5',unprotectedQty:'0'}],
+  reviewedChildren:[{id:'12345678-1234-1234-1234-123456789abc',parentId:tradeIntent().id,parentPayloadHash:'b'.repeat(64),
+    symbol:'AAPL',qty:2,filledQty:0,stopPrice:'95.00',state:'ACKNOWLEDGED'}]};
+ await h.click('refresh');
+ holdingToggle(h).events.get('click')();await h.settle();
+ const text=positionText(h);
+ assert.match(text,/Stop price.*\$95\.00/,'the stop it is covered by');
+ assert.match(text,/Distance.*5\.00% below the mark/,'and how far away that is');
+ assert.match(text,/Shares covered.*2\.5 of 2\.5/);
+ assert.match(text,/Against SPY/);
+ assert.match(text,/Gap.*\+1\.00 pts/);
+ // One source per fact: the shared detail body no longer repeats the totals
+ // that the position panel already carries.
+ assert.equal(text.match(/Current worth/g).length,1,'one source per fact');
+ assert.equal(descendants(holdingBody(h)).some(node=>node.className==='holding-metrics'),false,
+  'the shared detail body no longer repeats the totals the panel carries');
+});
+
+test('a pending card states what it costs and what cash is left, beside the case for it',async()=>{
+ const broker={...positionSnapshot(),accountSummary:accountSummaryFixture({availableCash:'1000.00'})};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,
+  intents:[tradeIntent({payload:{...tradeIntent().payload,
+    order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.00',timeInForce:'day'},
+    protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}})],
+  trading:tradingStatus()});
+ const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+ assert.match(text,/Buy 4 AAPL at \$100\.00 or better/,'the headline says the whole order in one line');
+ assert.match(text,/About \$400\.00, leaving \$600\.00 in cash\./,'and what it leaves behind');
+ assert.match(text,/What approving does/);
+ assert.match(text,/One day limit order goes to Alpaca\. One\./);
+ assert.match(text,/Checked against your limits/);
+ assert.match(text,/Per name at most 5% of the account/,'the caps come from the server, not a constant');
+ // The arithmetic the owner would otherwise do in their head.
+ assert.match(text,/Stop \(sell\)/);
+ assert.match(text,/risks \$40\.00/);
+});
+
+test('the order ticket prices itself as it is typed, and says nothing it cannot verify',async()=>{
+ const broker={...positionSnapshot(),accountSummary:accountSummaryFixture({availableCash:'1000.00'})};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});
+ const preview=()=>descendants(h.elements.get('ticket-preview')).map(node=>node.textContent).join(' ');
+ assert.match(preview(),/Enter a side, symbol, quantity and limit/,'an empty ticket computes nothing');
+ h.elements.get('trade-side').value='buy';h.elements.get('trade-symbol').value='AAPL';
+ h.elements.get('trade-qty').value='4';h.elements.get('trade-limit').value='100.00';
+ h.elements.get('trade-limit').events.get('input')();
+ assert.match(preview(),/Cost \$400\.00/);
+ assert.match(preview(),/Cash after \$600\.00/);
+ assert.doesNotMatch(preview(),/Most you can lose/,'no stop yet, so no downside is claimed');
+ h.elements.get('trade-stop').value='90.00';h.elements.get('trade-stop').events.get('input')();
+ assert.match(preview(),/Most you can lose \$40\.00/);
+ assert.match(preview(),/Stop distance −10\.00%/);
+ assert.match(preview(),/Nothing here reserves cash, checks a quote or sends an order/);
+ assert.equal(h.requests.some(request=>request.method==='POST'),false,'pricing a ticket sends nothing');
+});
+
+test('component health is on the screen, not inside a disclosure',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus()});
+ const at=new Date().toISOString();
+ h.backend.health=healthStatus({healthy:false,observations:[
+  {component:'broker',subject:'private-account',ok:true,code:'OK',lastAttemptAt:at,lastSuccessAt:at,consecutiveFailures:0},
+  {component:'quotes',subject:'private-quotes',ok:false,code:'STALE_QUOTE',lastAttemptAt:at,lastSuccessAt:null,consecutiveFailures:2}]});
+ await h.click('refresh');
+ const tiles=descendants(h.elements.get('health-components')).filter(node=>node.className?.startsWith('health-tile '));
+ assert.equal(tiles.length,2,'both components render as tiles outside any disclosure');
+ assert.match(tiles[0].className,/is-ok/);
+ assert.match(tiles[1].className,/is-bad/);
+ assert.match(descendants(tiles[1]).map(node=>node.textContent).join(' '),/No success recorded/);
+});
+
+const ownerQuotes=(overrides={})=>{
+ const at=new Date().toISOString();
+ return {schemaVersion:1,checkedAt:at,canExecute:false,feed:'iex',
+  note:'Observed IEX quote for display. The approval-time check re-reads the quote.',
+  quotes:{AAPL:{bid:'99.9000',ask:'100.1000',spread:'0.2000',observedAt:at,status:'available'}},...overrides};
+};
+
+test('a pending card shows the quote it is being decided against, and never calls it the approval check',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[tradeIntent({payload:{...tradeIntent().payload,
+    order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.50',timeInForce:'day'},
+    protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}})],
+  trading:tradingStatus(),quotes:ownerQuotes()});
+ assert.deepEqual(h.requests.filter(request=>request.path.startsWith('/api/quotes')).map(request=>request.path),
+  ['/api/quotes?symbols=AAPL'],'one display read, for the symbol actually awaiting a decision');
+ const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+ assert.match(text,/Quote right now/);
+ assert.match(text,/Bid \$99\.90/);assert.match(text,/Ask \$100\.10/);assert.match(text,/Spread \$0\.20/);
+ assert.match(text,/Your limit \$100\.50/);
+ assert.match(text,/at or above the ask, so this could fill on the observed book/);
+ assert.match(text,/approval-time check re-reads the quote/,'the card must not present this as the approval check');
+});
+
+test('a limit that would rest says so, and an unusable book claims no price at all',async()=>{
+ const resting=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[tradeIntent({payload:{...tradeIntent().payload,
+    order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'99.00',timeInForce:'day'},
+    protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}})],
+  trading:tradingStatus(),quotes:ownerQuotes()});
+ assert.match(tradeNodes(resting).map(node=>node.textContent).join(' '),/below the ask, so this would rest rather than fill/);
+
+ const at=new Date().toISOString();
+ const broken=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[tradeIntent({payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.50',timeInForce:'day'},
+    protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}})],
+  trading:tradingStatus(),quotes:ownerQuotes({quotes:{AAPL:{bid:null,ask:null,spread:null,observedAt:at,status:'unavailable'}}})});
+ const text=tradeNodes(broken).map(node=>node.textContent).join(' ');
+ assert.match(text,/No usable quote was observed/);
+ assert.doesNotMatch(text,/could fill on the observed book|would rest rather than fill/,'no verdict without a book');
+});
+
+test('a crossed or late quote response cannot reach the card',async()=>{
+ const at=new Date().toISOString();
+ for(const corrupt of [
+  {bid:'100.5000',ask:'99.5000',spread:'1.0000',observedAt:at,status:'available'},
+  {bid:'0',ask:'100.1000',spread:'100.1000',observedAt:at,status:'available'},
+  {bid:'99.9000',ask:'100.1000',spread:'0.2000',observedAt:new Date(Date.now()+600000).toISOString(),status:'available'},
+ ]){
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+   intents:[tradeIntent({payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.50',timeInForce:'day'},
+     protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}})],
+   trading:tradingStatus(),quotes:ownerQuotes({quotes:{AAPL:corrupt}})});
+  const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+  assert.doesNotMatch(text,/Bid \$/,'an unverified quote draws no figures');
+  assert.match(text,/No usable quote was observed/);
+ }
+});
+
+test('research slots are placed by Eastern hour, and an unrecorded day is not called a failure',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus()});
+ // 2026-11-30 was a Monday. 14:00Z is 09:00 Eastern in standard time.
+ const run=(key,status,outcome,reportId=null)=>({runKey:key,status,outcome,reportId,
+  startedAt:'2026-11-30T14:10:00.000Z',finishedAt:'2026-11-30T14:25:00.000Z'});
+ h.backend.health=healthStatus({researchRuns:[
+  run('research-20261130T14','FAILED','failed'),
+  run('research-20261130T15','COMPLETED','report_created','11111111-1111-4111-8111-111111111111'),
+  run('manual-20261130T16-11111111-1111-4111-8111-111111111111','COMPLETED','report_created','11111111-1111-4111-8111-111111111111'),
+ ]});
+ await h.click('refresh');
+ const grid=descendants(h.elements.get('research-grid'));
+ const row=grid.filter(node=>node.tagName==='TR').find(line=>descendants(line).some(cell=>cell.textContent==='11-30'));
+ assert.ok(row,'the day appears as its own row');
+ const cells=descendants(row).filter(node=>node.className?.startsWith('slot-'));
+ assert.equal(cells.length,7,'one cell per Eastern slot hour');
+ assert.equal(cells[0].textContent,'✕','09:00 Eastern failed');
+ assert.equal(cells[1].textContent,'✓','10:00 Eastern saved a report');
+ assert.equal(cells[2].textContent,'M','11:00 Eastern was recovered by hand');
+ // A day with no receipts at all is unknown, not a row of failures: the browser
+ // has no trading calendar and a holiday looks identical from here.
+ const blank=grid.filter(node=>node.tagName==='TR').filter(line=>descendants(line).some(cell=>cell.className==='slot-cell slot-unknown'));
+ assert.ok(blank.length,'days without receipts are marked unrecorded');
+ assert.ok(grid.some(node=>node.textContent==='? No receipt recorded for this day'),'and the key says what that means');
+});
+
+test('an old book is labelled as one and draws no fill judgment',async()=>{
+ const at=new Date().toISOString();
+ const old=new Date(Date.now()-20*60000).toISOString();
+ const card=quotes=>makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[tradeIntent({payload:{...tradeIntent().payload,
+    order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.50',timeInForce:'day'},
+    protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}})],
+  trading:tradingStatus(),quotes});
+ // After the close the provider's last book is hours old. Presenting it as
+ // "Quote right now … could fill" is the claim this desk must never make.
+ const stale=await card({schemaVersion:1,checkedAt:at,canExecute:false,feed:'iex',note:'Observed IEX quote for display.',
+  quotes:{AAPL:{bid:'99.9000',ask:'100.1000',spread:'0.2000',observedAt:old,status:'available'}}});
+ const text=tradeNodes(stale).map(node=>node.textContent).join(' ');
+ assert.match(text,/Last observed quote/);
+ assert.doesNotMatch(text,/Quote right now/);
+ assert.match(text,/not the current market\. No fill judgment is drawn from it/);
+ assert.doesNotMatch(text,/could fill on the observed book/);
+ // The figures themselves are still shown: they are a real observation.
+ assert.match(text,/Bid \$99\.90/);
 });

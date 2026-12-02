@@ -113,3 +113,48 @@ test('the owner-cancellable protection states live only in the contract',()=>{
  assert.equal(contract.cancellableProtection(undefined),false);
  assert.equal(contract.cancellableProtection(null),false);
 });
+
+test('every pre-POST refusal code is in the shared list, and the list is the only copy',()=>{
+ // A refusal raised before the one permitted broker POST cannot have left an
+ // order behind. That is decided from the reason, because a null dispatch
+ // timestamp is NOT proof on its own -- legacy rows predate the column and a
+ // generic BROKER_REJECTED means the POST did happen. So the list's
+ // completeness is load-bearing, and it was incomplete: five codes server-side,
+ // only three in the browser. CFR was correctly refused ASSET_UNAVAILABLE on
+ // 2026-11-30, the audit read that as a real ORDER_NOT_FOUND, and that single
+ // row blocked EVERY new proposal on the account -- with the acknowledge
+ // control gated on the same list, so there was no owner exit from it either.
+ // This reads live-risk.mjs so a new check cannot silently fall off the list.
+ const raised=[...read('src/live-risk.mjs').matchAll(/(?:check|fail)\(\s*(?:[^,]*,\s*)?'([A-Z][A-Z0-9_]*)'/g)].map(m=>m[1]);
+ assert.ok(raised.length>=30,'expected to find the validator refusal codes');
+ for(const code of new Set(raised))
+  assert.ok(contract.PREFLIGHT_REJECTIONS.includes(code),
+   `live-risk.mjs can raise ${code} before the POST, but PREFLIGHT_REJECTIONS omits it; that refusal would be recorded as a missing broker order and block every new proposal.`);
+ // The module that makes the safety decision must hold no list of its own.
+ assert.doesNotMatch(read('src/live-execution.mjs'),/'WIDE_QUOTE'/,
+  'src/live-execution.mjs keeps its own rejection-reason list. Use the shared contract.');
+ for(const file of ['public/app.js','src/live-execution.mjs'])
+  assert.match(read(file),/localPreflightRejection/,`${file} must decide this through the shared predicate.`);
+ // public/app.js still names quote reasons, for per-reason wording and the
+ // retry affordance. That is presentation, not the no-submission decision --
+ // but it must stay a subset, or it would explain a refusal the contract does
+ // not consider pre-POST at all.
+ for(const quoteReason of [...read('public/app.js').matchAll(/'(WIDE_QUOTE|PRICE_MOVED|STALE_DATA|RESTING_MARKETABLE|RESTING_EXPIRED)'/g)].map(m=>m[1]))
+  assert.ok(contract.PREFLIGHT_REJECTIONS.includes(quoteReason),`${quoteReason} is explained in the browser but is not a pre-POST reason.`);
+ const sent={state:'REJECTED',reason:'ASSET_UNAVAILABLE',dispatchStartedAt:null,brokerOrderId:null,brokerStatus:null,
+  filledQty:0,reservedCash:0,remainingQty:0,filledAveragePrice:null,filledNotionalCents:null};
+ for(const reason of ['ASSET_UNAVAILABLE','WIDE_QUOTE','PRICE_MOVED','STALE_DATA','RESTING_MARKETABLE','RESTING_EXPIRED','PROTECTION_UNRESOLVED','PACING_WINDOW','MARKET_CLOSED'])
+  assert.equal(contract.localPreflightRejection({...sent,reason}),true,`${reason} is refused before the POST`);
+ // A reason that is not provably pre-POST stays unresolved, however clean the
+ // row looks. This is the safety property the reason list exists for.
+ for(const reason of ['BROKER_REJECTED','SUBMISSION_UNCERTAIN','RESULT_UNCERTAIN','OPERATOR_CONFIRMED_NOT_DISPATCHED',undefined,null,''])
+  assert.equal(contract.localPreflightRejection({...sent,reason}),false,`${String(reason)} must stay unresolved`);
+ // Every hint of a dispatch or a fill keeps it unresolved: fail closed.
+ for(const [field,value] of [['dispatchStartedAt','2026-11-30T15:21:19.000Z'],['brokerOrderId','broker-1'],['brokerStatus','new'],
+  ['filledQty',1],['reservedCash',10],['remainingQty',1],['filledAveragePrice','84.46'],['filledNotionalCents','100']])
+  assert.equal(contract.localPreflightRejection({...sent,[field]:value}),false,`${field} present must stay unresolved`);
+ for(const state of ['SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED'])
+  assert.equal(contract.localPreflightRejection({...sent,state}),false,`${state} is not a local refusal`);
+ assert.equal(contract.localPreflightRejection(undefined),false);
+ assert.equal(contract.localPreflightRejection(null),false);
+});

@@ -21,11 +21,9 @@
       <a class="wordmark" href="/" aria-label="Trade Review home"><img src="/icon.svg" width="35" height="35" alt=""><span>Trade Review</span></a>
       <div class="header-actions"><button id="sign-out" type="button" class="button button-quiet sign-out" hidden>Sign out</button><span class="mode-label" id="trade-mode">Review desk</span></div>
     </header>
+    <nav class="desk-rail" id="desk-rail" aria-label="Trade Review sections" hidden><a class="rail-brand" href="/" aria-label="Trade Review home"><img src="/icon.svg" width="30" height="30" alt=""><span>Trade Review</span></a><div class="desk-tabs" role="tablist" aria-label="Sections"><button id="tab-today" type="button" role="tab" aria-controls="panel-today" aria-selected="true" tabindex="0"><svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12l9-8 9 8"/><path d="M5 10v10h14V10"/></svg><span class="rail-label">Today</span><span class="rail-meta" id="meta-today" aria-hidden="true"></span></button><button id="tab-holdings" type="button" role="tab" aria-controls="panel-holdings" aria-selected="false" tabindex="-1"><svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg><span class="rail-label">Holdings</span><span class="rail-meta" id="meta-holdings" aria-hidden="true"></span></button><button id="tab-proposals" type="button" role="tab" aria-controls="panel-proposals" aria-selected="false" tabindex="-1"><svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span class="rail-label">Proposals</span><span class="rail-meta" id="meta-proposals" aria-hidden="true"></span></button><button id="tab-settings" type="button" role="tab" aria-controls="panel-settings" aria-selected="false" tabindex="-1"><svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span class="rail-label">Status &amp; Alerts</span><span class="rail-meta" id="meta-settings" aria-hidden="true"></span></button><button id="tab-research" type="button" role="tab" aria-controls="panel-research" aria-selected="false" tabindex="-1"><svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M9 12h7M9 16h5"/></svg><span class="rail-label">Research</span><span class="rail-meta" id="meta-research" aria-hidden="true"></span></button></div><div class="rail-foot"><p class="rail-eyebrow">Live account</p><p class="rail-note">Claude proposes. <strong>You approve every order.</strong></p></div></nav>
     <main id="review-desk">
-      <div class="intro">
-        <div><p class="eyebrow">YOU HAVE THE FINAL SAY</p><h1>Your portfolio.</h1><p class="intro-copy">Holdings, proposals and decisions in one place.</p></div>
-        <button class="button button-quiet refresh-button" id="refresh" type="button" disabled><span aria-hidden="true">↻</span> Refresh</button>
-      </div>
+      <div class="desk-topbar"><button id="desk-back" class="button button-quiet desk-back" type="button" hidden><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg><span id="desk-back-label">Back</span></button><p id="market-pill" class="market-pill" hidden></p><button class="button button-quiet refresh-button" id="refresh" type="button" disabled><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg><span id="refresh-label">Refresh</span></button></div>
       
       <div id="message" class="message" role="status" aria-live="polite" tabindex="-1" hidden></div>
       <div id="error" class="message message-error" role="alert" tabindex="-1" hidden></div>
@@ -45,8 +43,28 @@
         <details id="auth-recovery" hidden><summary>Recover with my saved recovery code</summary><p class="tiny-note">Creates a replacement passkey and signs out every device. Use only your saved Trade Review recovery code.</p><label for="recovery-code">Recovery code</label><input id="recovery-code" type="password" autocomplete="off" maxlength="43" autocapitalize="off" spellcheck="false"><button id="recover-passkey" class="button button-secondary full-width" type="button">Recover my passkey</button></details>
       </section>
       <div class="desk-grid" id="private-desk" hidden>
-<nav class="desk-tabs" role="tablist" aria-label="Trade Review sections"><button id="tab-holdings" type="button" role="tab" aria-controls="panel-holdings" aria-selected="true" tabindex="0">Holdings</button><button id="tab-proposals" type="button" role="tab" aria-controls="panel-proposals" aria-selected="false" tabindex="-1">Proposals</button><button id="tab-settings" type="button" role="tab" aria-controls="panel-settings" aria-selected="false" tabindex="-1">Status & Alerts</button><button id="tab-research" type="button" role="tab" aria-controls="panel-research" aria-selected="false" tabindex="-1">Research</button></nav>
-<section id="panel-holdings" class="desk-panel" role="tabpanel" aria-labelledby="tab-holdings">
+<section id="panel-today" class="desk-panel" role="tabpanel" aria-labelledby="tab-today">
+ <div class="today-grid">
+  <div class="today-main">
+   <section id="today-hero" class="today-hero" aria-label="Portfolio value"></section>
+   <section class="today-alerts" aria-labelledby="alerts-title">
+    <div class="section-heading"><h2 id="alerts-title">Also needs a look</h2><span id="alerts-count" class="sync-status"></span></div>
+    <div id="alerts-list"></div>
+   </section>
+   <section class="today-capacity" aria-labelledby="capacity-title">
+    <div class="section-heading"><h2 id="capacity-title">Capacity</h2></div>
+    <div id="capacity-body"></div>
+   </section>
+  </div>
+  <aside class="today-side">
+   <section class="needs-you" aria-labelledby="needs-title">
+    <div class="section-heading"><h2 id="needs-title">Needs you</h2><span id="needs-count" class="sync-status"></span></div>
+    <div id="needs-list"></div>
+   </section>
+  </aside>
+ </div>
+</section>
+<section id="panel-holdings" class="desk-panel" role="tabpanel" aria-labelledby="tab-holdings" hidden>
  <div class="section-heading"><h2>Current holdings</h2><button id="manual-buy" class="button button-primary" type="button" disabled>Buy</button></div>
  <p id="holdings-sync" class="sync-status">Not checked</p>
  <div id="holdings-summary" aria-label="Account summary"></div>
@@ -59,6 +77,7 @@
  </div>
 
  <p id="holding-history-status" class="tiny-note" role="status"></p>
+ <div id="holding-filters" class="holding-filters" role="group" aria-label="Filter holdings"></div>
  <div id="holdings-list"></div>
  <section id="activity" class="activity" aria-labelledby="activity-title">
   <div class="section-heading"><h2 id="activity-title">Recent fills</h2></div>
@@ -81,6 +100,7 @@
             <p class="broker-disabled">Account snapshot only · Trade controls and order status appear separately below.</p>
           </section></details>
 </section>
+<section id="panel-position" class="desk-panel" role="region" aria-label="Position detail" hidden><div id="position-view"></div></section>
 <section id="panel-proposals" class="desk-panel" role="tabpanel" aria-labelledby="tab-proposals" hidden>
  <div class="section-heading"><h2>Proposals</h2><span id="claude-proposals-count" class="sync-status"></span></div>
  <p class="tiny-note">All trade requests, including Claude proposals, attached research and your tickets. You decide whether to send each exact order.</p>
@@ -93,6 +113,7 @@
                 <div class="trade-field"><label for="trade-qty">Shares</label><input id="trade-qty" type="text" inputmode="decimal" maxlength="20" autocomplete="off" placeholder="e.g. 0.5"></div>
                 <div class="trade-field"><label for="trade-limit">Limit price (USD)</label><input id="trade-limit" type="text" inputmode="decimal" maxlength="17" autocomplete="off" placeholder="e.g. 100.00"></div>
                 <div class="trade-field"><label for="trade-stop">Protective stop for a buy (USD)</label><input id="trade-stop" type="text" inputmode="decimal" maxlength="17" autocomplete="off"><p class="tiny-note">Required for new whole-share buys. Leave blank for a sell.</p></div>
+                <section id="ticket-preview" class="ticket-preview" aria-label="If this fills in full"></section>
                 <p class="trade-terms">DAY limit entry · Regular session only. Buy approval also authorizes the exact GTC stop after confirmed whole-share fills. A triggered stop becomes a market sell.</p>
               </div>
               <details id="trade-analysis" class="trade-supporting">
@@ -113,6 +134,8 @@
 <section class="health-panel" aria-labelledby="health-title">
             <div class="section-heading"><h2 id="health-title">Operational health <span class="read-only-label">Read only</span></h2><span id="health-sync" class="sync-status">Not checked</span></div>
             <p id="health-summary" class="health-summary" role="status" aria-live="polite">Checking operational health…</p>
+            <div id="health-components" class="health-components"></div>
+            <section id="research-grid" class="research-grid" aria-label="Research slots by day and hour"></section>
             <details id="health-history"><summary>Checks, alerts and research receipts</summary><div id="health-details"></div></details>
             <p class="tiny-note">Updates automatically while this app is open, with slower retries after errors. A push accepted by the service does not confirm delivery to this phone.</p>
           </section>
@@ -150,11 +173,17 @@
           </details>
         </aside>
 </section>
-<section id="panel-research" class="desk-panel" role="tabpanel" aria-labelledby="tab-research" hidden><section class="research-inbox" aria-labelledby="research-title">
-            <div class="section-heading"><h2 id="research-title">Research inbox <span class="read-only-label">Read only</span></h2><span id="research-sync" class="sync-status">Connecting…</span></div>
-            <div id="research-error" class="message message-error" role="status" hidden></div>
-            <div id="research-reports"></div>
-          </section></section>
+<section id="panel-research" class="desk-panel" role="tabpanel" aria-labelledby="tab-research" hidden><div class="research-layout">
+            <nav class="research-index" aria-label="Research reports">
+              <div class="section-heading"><h2 id="research-title">Research <span class="read-only-label">Read only</span></h2></div>
+              <p id="research-sync" class="sync-status">Connecting…</p>
+              <div id="research-list"></div>
+            </nav>
+            <section class="research-inbox" aria-labelledby="research-title">
+              <div id="research-error" class="message message-error" role="status" hidden></div>
+              <div id="research-reports"></div>
+            </section>
+          </div></section>
 </div>
       <footer class="footer"><span><span class="status-dot"></span>Explicit approval, every time</span><span>No response means no action.</span></footer>
     </main>

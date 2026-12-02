@@ -1,0 +1,11 @@
+Connector warm-up only. This task does no research and claims no slot.
+
+Call get_research_policy from Trade Review Research with NO arguments at all. Omitting scheduledHour deliberately puts it in the manual namespace, so it cannot touch or consume the 09:00 scheduled slot. It reads no account data.
+
+If the tools are not available, that is the failure this task exists to clear: retry that same single call about every 3 minutes until 08:55 ET. An empty tool search is a failed handshake, not removal; call get_research_policy by exact name anyway, because a direct call reconnects it.
+
+Call nothing else. Do not search the web. Do not call start_research_run, create_research_draft, get_research_draft_status, get_market_data, get_trade_context, create_trade_proposal, get_trade_proposal_receipt or complete_research_run. Create no report, no run and no trade card. Never approve, submit, cancel or modify an order.
+
+When get_research_policy returns, reply with exactly one line: "warm at <serverTime>, <localDate>, attempt <n>". Then stop.
+
+If it has not returned by 08:55 ET, reply with exactly one line: "cold at 08:55 ET after <n> attempts; the 09:00 slot will likely fail." Then stop. Do not loop.

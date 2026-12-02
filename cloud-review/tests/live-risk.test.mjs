@@ -314,3 +314,35 @@ test('a stop inside the minimum distance is refused, however the quote looks',()
  for(const ok of ['98.00','95.00','90.00'])
   assert.doesNotThrow(()=>risk.validateLiveSnapshot(buy(ok)),`${ok} must be allowed`);
 });
+
+test('a recorded listing venue is tradable, an unrecorded one is refused, and no module keeps its own venue list',()=>{
+ // CFR moved its primary listing NYSE -> TXSE on 2026-11-12 while the shares
+ // were held. Status, tradability, asset class, policy membership, available
+ // quantity and even the dust-spread allowance all passed; the exit was
+ // refused ASSET_UNAVAILABLE on the venue alone, and this desk is the owner's
+ // only route to the account. A venue list goes stale without anything here
+ // changing, so it is policy data with one definition, not a literal.
+ assert.ok(Array.isArray(risk.LIVE_POLICY.listedExchanges)&&risk.LIVE_POLICY.listedExchanges.includes('TXSE'));
+ for(const exchange of risk.LIVE_POLICY.listedExchanges){
+  const f=fixture();f.snapshot.asset.exchange=exchange;
+  assert.doesNotThrow(()=>risk.validateLiveSnapshot(f),`${exchange} is recorded and must be tradable`);
+ }
+ // Fail closed everywhere else: an unknown venue is not licence to trade.
+ for(const exchange of ['OTC','PINK','OTCBB','','txse','NYSE ',null,undefined,0,['NYSE']]){
+  const f=fixture();f.snapshot.asset.exchange=exchange;
+  assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='ASSET_UNAVAILABLE',`${String(exchange)} must be refused`);
+ }
+ // The review gate and the holdings view must refuse the same venues. When only
+ // one of them knew the list, the desk rendered an enabled Sell button whose
+ // request could not succeed -- the same render/act split as the dead cancel.
+ for(const file of ['src/live-risk.mjs','src/position-valuation.mjs']){
+  const text=readFileSync(new URL('../'+file,import.meta.url),'utf8');
+  const copies=(text.match(/\[\s*'NYSE'/g)||[]).length;
+  assert.equal(copies,file==='src/live-risk.mjs'?1:0,
+   `${file} keeps ${copies} venue list literal(s); the only one allowed is LIVE_POLICY.listedExchanges.`);
+  assert.match(text,/listedExchanges/,`${file} must decide venue eligibility through the shared list.`);
+ }
+ assert.match(readFileSync(new URL('../src/live-risk.mjs',import.meta.url),'utf8'),
+  /listedExchanges:Object\.freeze\(\[\s*'NYSE'/,'the one venue literal must be the policy definition itself.');
+});
+import {readFileSync} from 'node:fs';

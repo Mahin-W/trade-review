@@ -39,7 +39,14 @@ const keySchema = z.string().max(80).refine(validResearchRunKey);
 const leaseFields = {runKey:keySchema,runToken:z.string().uuid()};
 const policySchema = z.strictObject({scheduledHour:z.number().int().min(9).max(15).optional()});
 const startSchema = z.strictObject({runKey:keySchema,scheduledHour:z.number().int().min(9).max(15).optional(),attemptKey:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/)});
-const coverageSchema = z.strictObject({windowStart:z.string().max(24),windowEnd:z.string().max(24),searches:z.number().int().min(0).max(6),sourceOpens:z.number().int().min(0).max(8),unavailableSources:z.number().int().min(0).max(8),sources:z.array(z.strictObject({url:z.string().max(2048),accessedAt:z.string().max(24)})).min(1).max(5)});
+// These bounds are the OUTER edge of a plausible run, not the budget. They sat
+// one over the budget (6 searches against 5) until 2026-12-01, when the 13:00
+// slot declared the truth, was refused here, and lost an hour of research that
+// had already been paid for. A boundary that rejects an honest number cannot
+// claw back the work that produced it -- it can only destroy the output and
+// reward a smaller lie. The budget lives in the prompts and an overrun is
+// recorded by src/research-runs.mjs; these numbers only keep nonsense out.
+const coverageSchema = z.strictObject({windowStart:z.string().max(24),windowEnd:z.string().max(24),searches:z.number().int().min(0).max(50),sourceOpens:z.number().int().min(0).max(50),unavailableSources:z.number().int().min(0).max(50),sources:z.array(z.strictObject({url:z.string().max(2048),accessedAt:z.string().max(24)})).min(1).max(RESEARCH_LIMITS.sources)});
 const draftSchema = z.strictObject({
   ...leaseFields,coverage:coverageSchema,
   title: z.string().min(1).max(RESEARCH_LIMITS.titleCharacters),

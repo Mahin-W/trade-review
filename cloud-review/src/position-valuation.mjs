@@ -21,6 +21,13 @@ export function ownerPositions(positions,{orders=[],account,checkedAt}={}){
   if(!(Number(qty)>0&&qtyAvailable!==null&&Number(qtyAvailable)>0))blockers.push('NO_AVAILABLE_SHARES');
   if(orders.some(order=>order?.symbol===position.symbol))blockers.push('OPEN_ORDER');
   if(!Object.hasOwn(LIVE_POLICY.allowedAssets,position.symbol)||(position.asset_class!==undefined&&position.asset_class!=='us_equity'))blockers.push('UNSUPPORTED_ASSET');
+  // The review gate refuses a venue this policy does not list, but this view
+  // did not, so a holding whose issuer had moved its listing rendered an
+  // enabled Sell button that could only ever come back ASSET_UNAVAILABLE. The
+  // owner hit that on CFR after it moved to TXSE. Absence is not a refusal:
+  // only an exchange that is present and unlisted blocks, so fixtures and
+  // payloads without the field behave as before.
+  if(position.exchange!==undefined&&position.exchange!==null&&!LIVE_POLICY.listedExchanges.includes(position.exchange))blockers.push('UNSUPPORTED_EXCHANGE');
   if(account?.status!=='ACTIVE'||account.trading_blocked!==false||account.account_blocked!==false)blockers.push('ACCOUNT_BLOCKED');
   const ratio=value(position.unrealized_plpc),dailyRatio=value(position.unrealized_intraday_plpc),priceRatio=value(position.change_today);
   return {symbol:position.symbol,qty,qtyAvailable,avgEntryPrice:value(position.avg_entry_price,{positive:true}),currentPrice:value(position.current_price,{positive:true}),
