@@ -4,7 +4,39 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — November 27, 2026, proposals visible again and the chronic MCP fault silenced at the source:** Worker `164d772a-e360-497c-8740-4ae3bbc6d406` is deployed after **960 unit tests, four isolated native runtime checks and the release gate**. The `requests/research-protocol` incident — generation 685, the most-repeated in the system — was this app classifying its own configured `maxSubscriptions: 0` refusal as a backend outage. It was captured live in a worker tail during the 12:00 run, reproduced exactly against the real SDK, and is now excluded by a mutation-tested guard. It never cost a run. Separately, the connector was found with `get_trade_context` and `create_trade_proposal` reset to "Needs approval" by the November 25–26 schema changes; after the owner restored them, the 12:00 run completed `report_created` with one card. See **Health alerts** and **Research and operational monitoring** below.
+**Current operational release — December 2, 2026, the live quote and the slot grid:** Worker `d6367f47-d528-4eb0-8785-489a1df21396` is deployed after **997 unit tests, four isolated native runtime checks and the release gate**. The two screens the previous release left out now have real data behind them.
+
+- **A pending card shows the quote it is being decided against.** New owner-only read route `GET /api/quotes?symbols=…` (`src/owner-quotes.mjs`): a fixed-origin IEX read for between one and eight symbols, each of which must be in the verified trading policy — an arbitrary ticker is refused rather than proxied. It reports bid, ask, spread and the observation time, and the card states plainly whether the limit could cross the **observed** book. A crossed, zero, undated or future-dated book is reported as *no price*, not a bad one. `canExecute` is false and the note says the approval-time check re-reads the quote and applies the spread, price and freshness rules; this display is not that check. One read per desk refresh, only while something is pending, so the free data plan's request budget is unaffected.
+- **Status & Alerts has the research-slot grid**: nine weekdays by the seven Eastern slot hours, drawn from the run receipts' own keys (`research-YYYYMMDDTHH`, or `manual-…` for an owner re-run). It shows where the failures actually sit — the first slots of the day — which a list of receipts never did. The browser has no trading calendar, so a day with no receipts at all is marked **unrecorded**, not a row of failures: a market holiday and a day the scheduler never ran look identical from here.
+- **Fixed, caught by a test:** repainting the cards after a quote refresh left Approve enabled on a card that must not be approvable, because freshly rendered buttons start enabled. The repaint now re-applies the control state in the same tick.
+- **Fixed — a stale book presented as the market.** The route accepts any observation at or before now, so after the close the provider's last quote is hours old and the card read "Quote right now … could fill on the observed book". Beyond a minute the heading becomes **Last observed quote**, the figures stay (they are a real observation) and no fill judgment is drawn.
+- **Fixed — one unlisted symbol blanked every card.** A quote request containing a since-delisted ticker was refused outright, so a single stale card removed the quote block from all the others. Out-of-policy symbols now come back as no price, are never sent to the provider, and a request with nothing priceable spends no provider call at all.
+
+**Previous release — December 1, 2026, every screen matches its approved layout:** Worker `b02435b6-b52d-4158-8098-96dbd2924ac1`, **986 unit tests**.
+
+Following the shell and Today/Holdings rebuild below, the remaining screens now match too:
+
+- **A position is its own screen**, reached from a table row and left with Back, not a row that expands in place. It carries the symbol header, price, Sell, the candle chart, and three panels — Your position, Protection, Against the chosen index. The rail keeps Holdings lit while you read one.
+- **Approve is two columns**: the order, its sizing line (`About $400.00, leaving $600.00 in cash`), a draining review-window bar, the stop/target shape with its reward:risk proportion, and the limit checks on the left; Claude's case, what would make it wrong, the sources, and what approving actually does on the right. Previously the reasoning sat above the buttons, so the owner scrolled past it to decide.
+- **The order ticket prices itself as you type** — cost, cash after, most you can lose, stop distance, share of the account — and shows nothing for a figure it cannot verify.
+- **Research has an index beside the reading pane**, listing each report's slot, source count and whether its coverage was thin.
+- **Status & Alerts shows component state on the screen**, one tile per component with its last success, instead of inside a disclosure.
+- **Fixed, caught by a new test:** the Back control rendered and named its destination but had no click handler at all.
+
+Both of these shipped in the release above.
+
+The screen is now the one the mockups described, rather than the tab strip that preceded them:
+
+- **A full-height left rail** replaces the horizontal tab strip and the "Your portfolio." masthead. It carries the holdings count, a pending-proposal badge and an attention dot for Status & Alerts, so the counts are visible without opening a tab. Below 900px it becomes a bottom tab bar with 52px targets.
+- **Today is two columns.** The portfolio hero — value, today's change, chart, range and chart-style pickers, period O/H/L/C — shares the wide column with the alert feed, and pending decisions keep their own column where nothing can push them below the fold. On a phone the value and chart lead, then the decisions.
+- **Holdings is one scrollable table**: Position, Last, Today, selected range, index gap, Value, Open P&L, Stop and the Sell action. A row expands in place into its existing detail panel and candle chart, so opening a position no longer loses the comparison.
+- **Back actually goes back.** The desk looked like pages but behaved like tabs, so following an alert into a card left no route to where you started. There is now a real back stack, and the control names the screen it returns to.
+- **One chart style for the whole desk.** The expanded stock chart kept its own setting, so choosing Candles on Today left the holding chart a line. Candles draw wherever verified OHLC bars exist; the account-equity series has one value per bucket and no high or low, so its Candles button is disabled and says why rather than inventing a bar.
+- Status that is not a control no longer looks like one: the market state and the last-read time are plain text, and figures do not wrap.
+
+**Preview harness:** `npm run preview` now answers Alpaca read paths in-process (`scripts/preview-broker.mjs`), so `broker-status`, `position-valuation`, `closing-valuation`, `holding-history`, `portfolio-history` and `holding-details` run their **real** parsers against invented prices. Any write, unknown path or unexpected origin is refused. Only the desk state — pending cards and reviewed stops — is stubbed (`scripts/preview-desk.mjs`), and that stub refuses every decision. It is loopback-only, holds no credentials and is never imported by the deployed Worker.
+
+**Previous release — November 27, 2026, proposals visible again and the chronic MCP fault silenced at the source:** Worker `164d772a-e360-497c-8740-4ae3bbc6d406` is deployed after **960 unit tests, four isolated native runtime checks and the release gate**. The `requests/research-protocol` incident — generation 685, the most-repeated in the system — was this app classifying its own configured `maxSubscriptions: 0` refusal as a backend outage. It was captured live in a worker tail during the 12:00 run, reproduced exactly against the real SDK, and is now excluded by a mutation-tested guard. It never cost a run. Separately, the connector was found with `get_trade_context` and `create_trade_proposal` reset to "Needs approval" by the November 25–26 schema changes; after the owner restored them, the 12:00 run completed `report_created` with one card. See **Health alerts** and **Research and operational monitoring** below.
 
 **Previous release — November 26, 2026, quiet health alerts:** Worker `f8f5e77b-8b4f-4d1f-8555-21c58ddc3d98` was deployed after **957 unit tests, four isolated native runtime checks and the release gate**, digest `68b441e9244b23439573fa4d1b405850778bbec2c4b910150051765cad225e2c`. Migration `0025_sustained_health_alerts.sql` is applied remotely and the three health triggers were verified in production.
 
@@ -130,7 +162,155 @@ Cancelling still does **not** mark the position covered: `unresolvedProtection` 
 
 #### A missed slot is retried, not abandoned
 
-On 2026-11-27 the 09:00, 10:00 and 11:00 slots were each lost by a run that gave up about two minutes in, while the endpoint was healthy and the lease would have accepted a start for another hour. All seven prompts now retry the direct `get_research_policy` call about every two minutes until **slot+45** before reporting incomplete; the lease still accepts a start to slot+75, which leaves the **Run now** recovery window intact.
+On 2026-11-27 the 09:00, 10:00 and 11:00 slots were each lost by a run that gave up about two minutes in, while the endpoint was healthy and the lease would have accepted a start for another hour. All seven prompts retry the direct `get_research_policy` call about every two minutes before reporting incomplete; the lease accepts a start to slot+75, which also leaves the **Run now** recovery window intact.
+
+The window is **slot+70 for the 09:00 brief** and **slot+45 for the six intraday slots**. That asymmetry is deliberate. Three of the four 09:00 slots that have ever reached the server connected *late* — at slot+16, +31 and +33 — so for the morning a late in-session connection is the normal recovery rather than an anomaly, and on 2026-12-01 that run stopped at slot+45 with thirty minutes of lease still unused. The intraday prompts keep the shorter window because a failed slot that retries to slot+70 is still alive when the next slot's session dispatches, and two concurrent research sessions cost usage for a report that the next slot is about to produce anyway. A late morning brief is published with its lateness stated; it is no longer suppressed.
+
+#### A holding row says whether it is protected, and a card says what is at stake
+
+Protective coverage existed only inside a collapsed disclosure on the Settings
+tab, so on the screen where the owner decides what to sell, an **unprotected
+position looked exactly like a covered one**. Each row now carries its own
+state — the stop it is covered by, `Part covered`, `No stop`, `Stop unknown` —
+plus a `Shares reserved` chip when an open order holds part of the quantity.
+Filter chips above the list isolate the exposed, the reserved and the losing
+ones, with live counts, and a chip that would match nothing is not offered.
+
+The review card stated a quantity, a limit and a stop, and left the
+multiplication to the owner at the one moment they are least inclined to do it.
+It now states the estimated cost or proceeds, the stop distance as a
+percentage of the limit, and **the money at stake in dollars** — a percentage
+is easy to wave through, a dollar figure is not. The figure says plainly that
+it assumes the stop fills exactly at its trigger, which a market sell may not.
+An exit pair already showed its reward:risk; it now also shows the gain at the
+target and the **win rate the pair needs just to break even**, because a 2:1
+pair still loses money below one win in three.
+
+#### Today: the desk opens on what is waiting, not on a list
+
+The desk's one time-critical object is a review card with a **one-hour life**,
+and it used to sit behind a tab while the app opened on a list of holdings. A
+`Today` tab now leads, and it is built entirely from state the desk already
+loads, so it can never be fresher or staler than the tab beside it and it
+fetches nothing of its own.
+
+It carries the portfolio value, and **Needs you**: every pending decision
+first, then the things that already happened and that the desk previously
+showed only if you went looking — an order refused before it was sent (with the
+server's own reason), a protective stop that sold without asking, positions
+with no complete stop, an account-wide block quoting the server's
+`blockReasons` rather than a generic line, and unresolved operational
+incidents. Each one carries the control that reaches the thing it is about.
+
+Two routing changes came with it. A `?trade=` deep link, which arrives from a
+push about one specific card, now opens the **Proposals** tab instead of
+falling through to the default and landing the owner on a list. And the history
+loaders, which were gated to `activeTab==='holdings'`, now also run on Today;
+the gate's purpose is to stay idle on Settings and Research, not to be
+holdings-only.
+
+The tab strip's column count was written in by hand as `repeat(4,…)`, so adding
+a fifth destination pushed Research onto a second row on desktop and wrapped
+"Status & Alerts" onto two lines on a phone. It is auto-column now, and a
+non-wrapping scroll row below 600px, so the next destination cannot break it.
+
+#### One palette, and small print you can actually read
+
+`style.css` carried **two `:root` blocks** — a light one at the top and a dark
+one 20 lines later that overrode it — so every colour had two answers and the
+file read as a light theme wearing a dark coat. The dark values are now the
+only values, declared once at the top, and nothing redeclares them.
+
+The font stack stays system-first deliberately. `-apple-system` resolves to SF
+Pro on the iPhone and Mac this desk is actually used on, which beats shipping a
+webfont that costs a round trip and fails offline in the installed app.
+
+The bigger problem was size. The desk put its disclaimers, timestamps, axis
+labels and per-holding value captions at **10px and 9px grey on near-black** —
+hard to read on a phone at arm's length, marginal for contrast, and it gave the
+caveats the same visual weight as the numbers they qualify. Nothing was
+removed; the small print is simply legible now, and the figures keep the size
+advantage. Numeric cells are tabular-aligned, and the mobile sell control went
+from 36px to the 44px touch minimum.
+
+One real mobile defect went with it: the order ticket stayed two-column down to
+360px, so on a 375px phone every label wrapped — "Protective stop for a buy
+(USD)" took three lines — and each input sat in half a screen. It is one column
+from 460px down, with a full-width action.
+
+#### A declared overrun must not cost the whole slot
+
+On 2026-12-01 the 13:00 slot ran **six web searches against a budget of five**,
+declared the true count, and the server refused the report with HTTP 400. The
+run ended `TOOL_LIMIT`: no report, no holdings review, no cards.
+
+The refusal protected nothing. Web search is a **built-in tool this server
+cannot gate** — the model spends the searches and only then declares the total,
+so the budget check fires long after the spend. All it could do was throw away
+the research those searches had already bought. And because a smaller number
+would have sailed through, the rule paid better for under-reporting than for the
+truth, inside a system whose entire premise is honest evidence.
+
+So the model-declared counters (`searches`, `sourceOpens`, `unavailableSources`)
+are no longer fatal. Shape and plausibility are still enforced, an overrun is
+recorded as `coverage.overBudget` and surfaced on the run receipt, and the
+budget stays where it can actually act: in the prompts. The **admitted** tool
+counts — `market`, `context`, `proposal` — are gated *before* the spend by
+`createResearchRunGuard`, and those stay hard.
+
+The overrun itself came from delegation: the run spawned sub-agents that each
+searched, so the count ran past the budget before the model could see it. Both
+prompt templates now forbid delegating search and require the true count to be
+declared rather than shrunk to fit.
+
+The same reasoning then applied to the boundary above it. `coverageSchema` in
+`src/research-mcp.mjs` bounded `searches` at 6 — one over the budget of five —
+so an overrun of two was still refused there, before any server rule ran. Those
+bounds now sit at the outer edge of a plausible run (50) rather than one past
+the budget, and `coverage.sources` is bounded by `RESEARCH_LIMITS.sources`, the
+limit storage and the browser's own report check already accept. A source
+count over the per-run budget is recorded like a search overrun; the
+consistency rule stays hard, because you cannot have accessed more sources than
+you opened.
+
+That change edits a tool's input schema, **which resets that tool's connector
+permission to "Needs approval" and breaks every unattended run until the owner
+re-grants it**. It was therefore deployed deliberately between two slots, not
+quietly mid-session, and `create_research_draft` and `complete_research_run`
+both had to be set back to Always allow before the next run.
+
+#### An approved card must repaint when the broker answers, not when the refresh does
+
+`perform()` wrapped every owner action, and its `finally` block ran `await load()`
+*before* anything repainted. `load()` is a serial `/api/auth/status` round trip
+followed by the slowest of five parallel reads — and one of those,
+`/api/broker`, calls Alpaca. So after an approval the order had already been
+sent while the card still read **"Awaiting your approval"** beside a greyed-out
+button that still said **"Approve & send to Alpaca"**, for a second or more. The
+decision response is server-verified and is written into `state` by the action
+itself, so none of that wait was needed to show it.
+
+The repaint now happens on the response and the refresh runs after it. `load()`
+sets `state.loading` synchronously, so controls stay disabled across the gap and
+nothing becomes clickable early. A failure message is still raised *after*
+`load()`, because `load()` clears the error banner when its own reads succeed.
+
+The one wait that cannot be removed is the decision POST itself, which submits a
+live order. That one now says so: the button reads **"Sending to Alpaca…"** while
+it is in flight, and clears the moment the broker answers.
+`tests/ui-auth.test.mjs` holds `/api/auth/status` open after the decision
+resolves and asserts the card has already changed, so a revert to
+refresh-then-paint fails the suite.
+
+#### The connector is lost on the first sessions of the day, not at random
+
+This is the live known failure and it is **not in this repository**. The scheduled session starts with the Trade Review Research connector attached but its tools never registered, so every `get_research_policy` call answers *"No matching tools found"* — the request never reaches the Worker, which is why server health stays green throughout. The 09:00 run on 2026-12-01 reported the shape exactly: *"The only connected tools were Gmail, Drive, Calendar, Docs, memory and scheduling."* Every other connector loaded; this one did not.
+
+It clusters at the open. Since 2026-11-17, slot 09:00 reached the server on 4 of 11 weekdays and slot 10:00 on 8 of 11, while slots 11:00–15:00 reached it on **44 of 46**. On 2026-12-01 the 09:00 and 10:00 sessions each exhausted their retry window — eleven attempts from 10:11 to 10:53 for the 10:00 slot — and the 11:00 session then connected on its first call.
+
+Nothing on this side reproduces it. A direct probe of the hosted endpoint serves all nine tools over both protocol eras, the bearer check and `get_research_policy` both succeed, and the per-minute limiter is nowhere near its 120. Note that the limiter's 429 and the origin guard's 403 are both below the 500 threshold that `observeFailure` records, so a client-side refusal would be invisible in `health_observations` — they were ruled out by direct probe, not by the absence of an alert.
+
+**Mitigation, not a fix:** a weekday **08:30 connector warm-up task** (Haiku 5.5) makes one `get_research_policy` call with *no* `scheduledHour`. Omitting it puts the call in the manual namespace, so the task cannot claim or consume the 09:00 slot, reads no account data, and creates no report, run or card. Whether warming the connector actually makes the following scheduled session register it is **the hypothesis under test, not an established fact** — judge it on whether slot 09:00's hit rate moves off 4-in-11.
 
 #### The chronic `requests/research-protocol` fault was a false alarm
 
@@ -161,6 +341,24 @@ The scheduled prompts state all of this explicitly, because the models running t
 ### Stranded tiny positions
 
 The dust allowance that lets a sub-$60 full exit cross a wider spread is now bounded twice and must satisfy both bounds: a percentage ceiling (25%) that still refuses a broken book, and an absolute ceiling on what crossing costs against the midpoint ($4). The percentage alone was the wrong instrument — an ILMN stub of 0.1747 shares quoted 191.79/212.76 on November 25, a 10.4% spread the old 8% cap refused, although crossing it costs $1.83 on a $33 position.
+
+### Positions stranded by a listing move
+
+An issuer can move its primary listing while the shares are held, and then the broker reports an exchange the policy has never heard of for a name that was eligible when it was bought. **CFR** did exactly that — NYSE through November 11, 2026, TXSE from November 12 — and the held 0.3033 shares became unsellable here on November 30 with every other check passing: active, tradable, `us_equity`, in the verified policy, shares fully available, and even the 5.02% spread covered by the dust allowance above. The review gate refused it `ASSET_UNAVAILABLE` on the venue alone. That matters more than it sounds, because the owner holds the API key but not the Alpaca login, so this desk is the only route to the account.
+
+The venue list now lives once, as `LIVE_POLICY.listedExchanges`, and records TXSE — an SEC-registered national securities exchange. It records a venue that now exists; it relaxes no limit, and an unrecorded venue is still refused.
+
+**The holdings view checks it too.** It previously tested policy membership and asset class but never the venue, so a moved listing rendered an **enabled Sell button whose request could only ever fail** — the same render-gate/act-gate split as the dead cancel button, in a new place. A blocked holding now reports `UNSUPPORTED_EXCHANGE` as its own reason, distinct from `UNSUPPORTED_ASSET`, so the desk can say which thing is wrong. `tests/live-risk.test.mjs` fails if either module keeps its own copy of the list, and `tests/position-valuation.test.mjs` fails if the two gates ever disagree about a venue. Both were mutation-checked.
+
+### A correct refusal must not lock the account
+
+A refusal raised before the one permitted broker POST cannot have left an order behind, so it is recorded as `not_submitted` rather than as a missing order. Which refusals count is decided from the **reason**, deliberately: a null dispatch timestamp is not proof on its own, because legacy rows predate that column and a generic `BROKER_REJECTED` means the POST did happen. That makes the list's completeness load-bearing — and it was incomplete.
+
+It held five quote codes, and the browser's copy only three, against the thirty-five `src/live-risk.mjs` can raise. So CFR's exit, correctly refused `ASSET_UNAVAILABLE` on November 30, was read as a genuine `ORDER_NOT_FOUND` and recorded as a discrepancy. **One such row blocks every new proposal on the account**, and the acknowledge control is gated on the same list, so there was no owner exit from it either. A correct refusal produced a deadlock.
+
+`PREFLIGHT_REJECTIONS` now lives once in `public/review-contract.js` and carries every code that validator raises. `tests/shared-contract.test.mjs` **reads `src/live-risk.mjs` and fails if it can raise a code the list has not got**, so the list cannot fall behind a new check again. The reason requirement is unchanged, and the tests that pin `BROKER_REJECTED` and every trace of a dispatch or fill as unresolved still pass untouched.
+
+**The button said none of this.** `createTrade` opened with a bare `return` when trading was blocked, so "Review trade" did nothing at all — no request, no message, on every symbol — while the reason sat on another tab. It now names the server's own `blockReasons` and confirms the ticket was kept. That is the third control found refusing in silence, after the cancel button and the dead stop; anything rendered must either act or say why it cannot.
 
 ### Exit pairs (take-profit)
 

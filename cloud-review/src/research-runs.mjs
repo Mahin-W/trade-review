@@ -1,5 +1,5 @@
 import {ReviewError} from './errors.mjs';
-import {researchRunKey,getResearchStatus} from './research-store.mjs';
+import {researchRunKey,getResearchStatus,RESEARCH_LIMITS} from './research-store.mjs';
 import {assertPortfolioReviewSource} from './portfolio-review.mjs';
 const DAY=86400000,MINUTE=60000,LEASE=30*MINUTE;
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -35,17 +35,36 @@ function leased(row,input,at){
 }
 function present(row){return row?{runKey:row.run_key,status:row.status,outcome:row.outcome,reportId:row.report_id,startedAt:iso(row.started_at),finishedAt:iso(row.finished_at),failureReason:row.failure_reason??null,coverage:row.coverage?publicCoverage(JSON.parse(row.coverage)):null}:null;}
 function attemptReceipt(row){return {...present(row),attemptKey:row.attempt_key};}
-function publicCoverage(c){return {windowStart:c.windowStart,windowEnd:c.windowEnd,sourceCount:c.sources.length,searches:c.searches,sourceOpens:c.sourceOpens,unavailableSources:c.unavailableSources,sourceVerification:'model_reported_unverified'};}
+function publicCoverage(c){return {windowStart:c.windowStart,windowEnd:c.windowEnd,sourceCount:c.sources.length,searches:c.searches,sourceOpens:c.sourceOpens,unavailableSources:c.unavailableSources,overBudget:c.overBudget??null,sourceVerification:'model_reported_unverified'};}
 function coverage(value,row,at){
  if(!value)fail(409,'Record current research coverage before completing this run.');
  shape(value,['windowStart','windowEnd','searches','sourceOpens','sources','unavailableSources']);const cap=limits(row);
  const span=row.kind==='scheduled'&&row.scheduled_hour===9?3*DAY:row.kind==='scheduled'?3600000:DAY;
  if(!stamp(value.windowStart)||!stamp(value.windowEnd)||Date.parse(value.windowStart)>Date.parse(value.windowEnd)||Date.parse(value.windowStart)<row.slot_at-span||Date.parse(value.windowStart)>row.slot_at||Date.parse(value.windowEnd)<row.started_at-2000||Date.parse(value.windowEnd)>at+2000)fail(409,'Research coverage must use the intended window and current observations.');
- for(const [key,max] of [['searches',cap.webSearches],['sourceOpens',cap.sourceOpens],['unavailableSources',cap.sourceOpens]])if(!Number.isInteger(value[key])||value[key]<0||value[key]>max)fail(400,'Declared research coverage exceeds its bounded budget.');
- if(!Array.isArray(value.sources)||value.sources.length<1||value.sources.length>cap.sources||value.sourceOpens<value.sources.length+value.unavailableSources||value.searches<1)fail(409,'Record actual source observations before claiming research completion.');
+ // searches and sourceOpens count a BUILT-IN tool this server cannot gate: the
+ // model spends them and then declares the total. Refusing the report over that
+ // number prevents nothing -- the searches are already gone -- and throws away
+ // the research they bought. The 13:00 slot on 2026-12-01 died exactly that
+ // way: 6 searches against a budget of 5, declared honestly, and the whole run
+ // failed TOOL_LIMIT with no report, no holdings review and no cards. Worse, a
+ // smaller number would have been accepted, so the rule paid better for
+ // under-reporting than for the truth, in a system whose entire premise is
+ // honest evidence. The budget stays an instruction in the prompts; here an
+ // overrun is RECORDED, never punished. The admitted tool counts
+ // (market/context/proposal) are gated before the spend and stay hard.
+ for(const key of ['searches','sourceOpens','unavailableSources'])if(!Number.isInteger(value[key])||value[key]<0||value[key]>1000)fail(400,'Declared research coverage must be whole, non-negative and plausible counts.');
+ const overBudget=Object.fromEntries([['searches',cap.webSearches],['sourceOpens',cap.sourceOpens],['sources',cap.sources]]
+  .filter(([key,max])=>(key==='sources'?value.sources?.length??0:value[key])>max)
+  .map(([key,max])=>[key,(key==='sources'?value.sources.length:value[key])-max]));
+ // The per-run source budget is the same kind of instruction as the search
+ // count, so listing one source too many records an overrun rather than binning
+ // the hour. RESEARCH_LIMITS.sources is the real bound: it is what storage and
+ // the browser's own report check already accept. The consistency rule stays
+ // hard -- you cannot have accessed more sources than you opened.
+ if(!Array.isArray(value.sources)||value.sources.length<1||value.sources.length>RESEARCH_LIMITS.sources||value.sourceOpens<value.sources.length+value.unavailableSources||value.searches<1)fail(409,'Record actual source observations before claiming research completion.');
  const seen=new Set();for(const source of value.sources){shape(source,['url','accessedAt']);let u;try{u=new URL(source.url);}catch{fail(400,'Invalid coverage source.');}
   if(u.protocol!=='https:'||u.username||u.password||u.port||!u.hostname.includes('.')||seen.has(source.url)||source.url.length>2048||!stamp(source.accessedAt)||Date.parse(source.accessedAt)<row.started_at-2000||Date.parse(source.accessedAt)>at+2000)fail(409,'Coverage source access times must belong to this run.');seen.add(source.url);}
- return structuredClone(value);
+ return {...structuredClone(value),...(Object.keys(overBudget).length?{overBudget}:{})};
 }
 async function officialCalendar(date,calendarForDate,at){
  if(typeof calendarForDate!=='function')fail(503,'The official research calendar is unavailable.');let rows;try{rows=await calendarForDate(date);}catch{fail(503,'The official research calendar is unavailable.');}

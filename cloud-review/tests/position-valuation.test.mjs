@@ -89,3 +89,31 @@ test('unavailable account fields and invalid initial capital stay unknown withou
  assert.equal(api.ownerAccountSummary(normal).initialCapital,null);
  assert.equal(api.ownerAccountSummary(undefined,{initialCapital:'3000'}).availableCash,null);
 });
+
+test('the holdings view refuses the same venues as the review gate, never offering a Sell that must fail',async()=>{
+ // The owner tapped Sell on CFR after it moved to TXSE and the review came back
+ // ASSET_UNAVAILABLE. The button was enabled because this view checked policy
+ // membership and asset class but never the venue, so the two gates disagreed.
+ const {LIVE_POLICY}=await import('../src/live-risk.mjs');
+ const base={...position,qty:'2',qty_available:'2'};
+ const account={status:'ACTIVE',trading_blocked:false,account_blocked:false};
+ const rowFor=exchange=>api.ownerPositions([exchange===undefined?base:{...base,exchange}],{checkedAt:AT,account})[0];
+ // Anything this view clears, the review gate must accept.
+ for(const exchange of LIVE_POLICY.listedExchanges){
+  const row=rowFor(exchange);
+  assert.deepEqual(row.sellBlockers,[],`${exchange} must clear the holdings view`);
+  assert.equal(row.canPrepareSell,true);
+ }
+ for(const exchange of ['OTC','PINK','','txse','NYSE ']){
+  const row=rowFor(exchange);
+  assert.ok(row.sellBlockers.includes('UNSUPPORTED_EXCHANGE'),`${exchange} must be blocked`);
+  assert.equal(row.canPrepareSell,false);
+ }
+ // Absence is not a refusal: payloads without the field behave as before.
+ for(const exchange of [undefined,null]){
+  assert.equal(rowFor(exchange).sellBlockers.includes('UNSUPPORTED_EXCHANGE'),false);
+ }
+ // The venue blocker is its own reason, not folded into the asset one, so the
+ // desk can say which thing is wrong.
+ assert.equal(rowFor('OTC').sellBlockers.includes('UNSUPPORTED_ASSET'),false);
+});

@@ -70,6 +70,18 @@ export const LIVE_POLICY=Object.freeze({version:'phone-live-v6-20261126',grossPe
  // twice and must satisfy both: a percentage ceiling that still refuses a
  // broken book, and an absolute cost ceiling measured against the midpoint.
  dustExitMaxValue:60,dustExitSpreadPercent:25,dustExitMaxSpreadCost:4,
+ // Primary listing venues. A venue list goes stale on its own, without anything
+ // in this repo changing: an issuer can move its listing while the position is
+ // held, and then an exchange the list has never heard of is reported for a
+ // name that was eligible when it was bought. CFR did exactly that -- NYSE
+ // through 2026-11-11, TXSE from 2026-11-12 -- and the held 0.3033 shares
+ // became unsellable here with every other check passing, which matters because
+ // this desk is the only route to the account. TXSE is an SEC-registered
+ // national securities exchange; this records a venue that now exists, and is
+ // not a relaxation of any limit. Keep this the single definition: the review
+ // gate and the holdings view must refuse the same venues, or the desk offers a
+ // Sell button that is guaranteed to fail.
+ listedExchanges:Object.freeze(['NYSE','NASDAQ','ARCA','AMEX','BATS','TXSE']),
  allowedAssets:Object.freeze(assets)});
 const fail=(code,message)=>{const error=new ReviewError(409,message);error.code=code;throw error;};
 const check=(v,code,message)=>{if(!v)fail(code,message);};
@@ -207,7 +219,7 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
   check(until-Date.parse(intent.approval.approvedAt)<=policy.restingMaxDays*86400000,'RESTING_EXPIRY_UNVERIFIED',`A resting expiry cannot exceed ${policy.restingMaxDays} days after approval.`);
  }else check(intent.resting!==true&&intent.restUntil==null,'RESTING_EXPIRY_UNVERIFIED','A same-session order cannot carry a resting expiry.');
  const meta=policy.allowedAssets[o.symbol];check(meta,'ASSET_UNVERIFIED','Asset classification is not in the verified trading policy.');
- check(s.asset?.symbol===o.symbol&&s.asset.status==='active'&&s.asset.tradable===true&&(s.asset.class??s.asset.asset_class)==='us_equity'&&['NYSE','NASDAQ','ARCA','AMEX','BATS'].includes(s.asset.exchange),'ASSET_UNAVAILABLE','Asset is not an eligible listed US equity.');
+ check(s.asset?.symbol===o.symbol&&s.asset.status==='active'&&s.asset.tradable===true&&(s.asset.class??s.asset.asset_class)==='us_equity'&&policy.listedExchanges.includes(s.asset.exchange),'ASSET_UNAVAILABLE','Asset is not an eligible listed US equity.');
  check(!Object.hasOwn(s.configuration,'fractional_trading')||typeof s.configuration.fractional_trading==='boolean','INVALID_DATA','Account fractional trading permission is invalid.');
  // This optional account flag can prohibit an otherwise fractionable asset.
  // Absence preserves compatibility; an explicit prohibition is never enabled.

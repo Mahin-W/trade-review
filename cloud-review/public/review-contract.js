@@ -80,3 +80,43 @@ export const WORKING_PROTECTION_STATES = Object.freeze(['ACKNOWLEDGED', 'PARTIAL
 export const cancellableProtection = child =>
   WORKING_PROTECTION_STATES.includes(child?.state)
   || (child?.state === 'UNKNOWN' && child?.reason === PROTECTION_MISMATCH_REASON);
+
+// Every refusal code the local validator can raise strictly BEFORE the one
+// permitted broker POST. A null dispatch timestamp is deliberately NOT proof on
+// its own: legacy rows predate that column, and a generic BROKER_REJECTED means
+// the POST did happen, so those must stay unresolved. The reason is what proves
+// the refusal came first -- which makes the list's completeness load-bearing.
+//
+// It was incomplete. It held five quote codes (the browser copy only three), so
+// a CFR exit correctly refused ASSET_UNAVAILABLE on 2026-11-30 was read as a
+// genuine ORDER_NOT_FOUND and recorded as a discrepancy. One such row blocks
+// EVERY new proposal on the account, and the acknowledge control is gated on
+// the same list, so there was no owner exit either: a correct refusal produced
+// a deadlock behind a "Review trade" button that silently did nothing.
+//
+// These are the codes live-risk.mjs raises, plus the two pre-POST stages.
+// tests/shared-contract.test.mjs reads that module and fails if it can raise
+// one this list has not got, so the list cannot fall behind again.
+export const PREFLIGHT_REJECTIONS = Object.freeze([
+  'SNAPSHOT_UNAVAILABLE','VALIDATION_FAILED',
+  'ACCOUNT_BLOCKED','ASSET_UNAVAILABLE','ASSET_UNVERIFIED','CASH_ONLY_SETUP','CLOSING_ONLY','EXTERNAL_ORDER',
+  'FRACTIONAL_UNAVAILABLE','GROSS_LIMIT','INCOHERENT_SNAPSHOT','INSUFFICIENT_SHARES','INVALID_DATA','MARKET_CLOSED',
+  'MINIMUM_BUY','NAME_LIMIT','PACING_UNAVAILABLE','PACING_WAIT','PACING_WINDOW','POLICY_CHANGED','PRICE_MOVED',
+  'PROTECTED_POSITION','PROTECTION_PRICE','PROTECTION_REQUIRED','PROTECTION_UNRESOLVED','RESTING_EXPIRED',
+  'RESTING_EXPIRY_UNVERIFIED','RESTING_MARKETABLE','RESTING_TURNOVER_LIMIT','SECTOR_LIMIT','SLICE_LIMIT','STALE_DATA',
+  'TRADING_SUSPENDED','TRANSITION_ORIGINAL_BUY','TURNOVER_LIMIT','WIDE_QUOTE','WRONG_ACCOUNT']);
+// A refusal that provably never reached the broker: a pre-POST reason AND no
+// trace of a dispatch or a fill. Both halves are required. The browser kept a
+// looser copy of the structural half as well; this is the one definition.
+// The browser's intent shape carries no fill detail, so an absent field is not
+// evidence of a fill; a field that IS present must be empty. The worker always
+// supplies all four, so this stays exactly as strict there, and the browser's
+// decision only chooses which control to show -- the worker re-checks before
+// anything happens.
+const noTrace = value => value === undefined || value === null || value === 0 || value === '0';
+export const localPreflightRejection = intent =>
+  intent?.state === 'REJECTED' && PREFLIGHT_REJECTIONS.includes(intent.reason)
+  && intent.dispatchStartedAt === null && intent.brokerOrderId === null && intent.brokerStatus === null
+  && intent.filledQty === 0
+  && noTrace(intent.reservedCash) && noTrace(intent.remainingQty)
+  && noTrace(intent.filledAveragePrice) && noTrace(intent.filledNotionalCents);

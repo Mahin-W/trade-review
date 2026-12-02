@@ -43,3 +43,50 @@ test('run identities, outcomes and timestamp injection reject before creating ro
   assert.equal(scheduledResearchSlot(NOW,9).slotAt,'2026-11-16T14:00:00.000Z');
  }finally{db.close();}
 });
+
+// On 2026-12-01 the 13:00 slot ran 6 web searches against a budget of 5,
+// declared the true count, and the server refused the report with HTTP 400. The
+// run ended TOOL_LIMIT: no report, no holdings review, no cards -- while the
+// searches had already been spent, so refusing saved nothing. A smaller number
+// would have been accepted, which paid better for under-reporting than for the
+// truth. Web search is a built-in tool this server cannot gate; the budget is
+// an instruction, and an overrun is evidence to record, not a reason to bin an
+// hour of research.
+async function completedWithSearches(searches){
+ const db=database();let at=NOW;const runs=createResearchRuns(db,{now:()=>at,calendarForDate});
+ try{
+  // Same pre-upgrade public-only row the first test uses, so the completion
+  // under test is the coverage rule and not the private-portfolio stage.
+  await db.prepare("INSERT INTO research_runs(owner,run_key,status,started_at,kind,scheduled_hour,slot_at) VALUES('owner',?,'STARTED',?,'scheduled',10,?)").bind(key,NOW,Date.parse(scheduledResearchSlot(NOW,10).slotAt)).run();
+  const lease=await runs.start(start);at+=60000;
+  const input=draft(lease,at),benchmark={symbol:'SPY',quote:{isFresh:true},history:{status:'complete'}};
+  await runs.recordMarket(input,{retrievedAt:new Date(at).toISOString(),calendar:{status:'available'},symbols:[benchmark],benchmark});
+  return await runs.complete({runKey:key,runToken:lease.runToken,outcome:'no_material_change',coverage:{...input.coverage,searches}});
+ } finally { db.close(); }
+}
+
+test('an honest search overrun is recorded, not punished with the whole slot',async()=>{
+ const completed=await completedWithSearches(6);
+ assert.equal(completed.status,'COMPLETED','one search over budget must not destroy an hour of research');
+ assert.equal(completed.coverage.searches,6,'the honest count is stored, never clamped to look compliant');
+ assert.deepEqual(completed.coverage.overBudget,{searches:1},'the overrun is recorded so it stays visible');
+});
+
+test('a within-budget report records no overrun, and an implausible count is still refused',async()=>{
+ const completed=await completedWithSearches(5);
+ assert.equal(completed.coverage.searches,5);
+ assert.equal(completed.coverage.overBudget,null,'nothing to record when the run stayed inside its budget');
+ // Shape and plausibility are still enforced; only the budget stopped being fatal.
+ await assert.rejects(completedWithSearches(5000),error=>error.status===400);
+ await assert.rejects(completedWithSearches(-1),error=>error.status===400);
+ await assert.rejects(completedWithSearches(2.5),error=>error.status===400);
+});
+
+test('a two-search overrun survives too, and sources over budget are recorded not refused',async()=>{
+ // Raising only the server rule left the MCP input schema rejecting 7 searches,
+ // so an overrun of two still cost the slot. The boundary now sits at the edge
+ // of plausibility, not one past the budget.
+ const completed=await completedWithSearches(7);
+ assert.equal(completed.status,'COMPLETED');
+ assert.deepEqual(completed.coverage.overBudget,{searches:2});
+});

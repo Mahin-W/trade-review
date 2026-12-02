@@ -455,3 +455,19 @@ test('the configured subscription refusal is not recorded as an operational fail
  await decode(await broken(request(call('start_research_run',{runKey:draft().runKey,scheduledHour:10,attemptKey:'still-observed'})),brokenEnv));
  assert.ok(observed.some(x=>!x.ok&&x.code==='REQUEST_FAILED'),'A real failure must still be observed.');
 });
+
+test('an honest overrun passes the tool boundary that used to reject it',async t=>{
+  // The MCP input schema bounded searches at 6 -- exactly one over the budget
+  // of 5 -- so the 13:00 slot on 2026-12-01, which searched 6 times and said
+  // so, was refused here before any server rule ran and lost an hour of
+  // research that had already been paid for. A boundary that rejects an honest
+  // number cannot claw back the work behind it; it only destroys the output and
+  // pays better for a smaller lie. It now sits at the edge of plausibility.
+  const {handle,env}=fixture(t);
+  const input=await leasedDraft(handle,env);
+  const absurd=(await decode(await handle(request(call('create_research_draft',{...input,coverage:{...input.coverage,searches:51}})),env))).result;
+  assert.equal(absurd.isError,true,'an implausible count is still refused at the boundary');
+  const over=(await decode(await handle(request(call('create_research_draft',{...input,coverage:{...input.coverage,searches:7}})),env))).result;
+  assert.equal(over.isError,false,JSON.stringify(over));
+  assert.equal(over.structuredContent.receipt.runKey,input.runKey);
+});

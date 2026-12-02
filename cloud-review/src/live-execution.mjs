@@ -1,21 +1,21 @@
 import { hashTradeIntent, tradeClientOrderIdFor, tradeOrderAmounts, filledNotionalCents, validateProtectivePlan, isRestingOrder } from './trade-intents.mjs';
 import { validateContextEvidence, supportedLiveReviewDuration } from './context-proof.mjs';
+import { localPreflightRejection } from '../public/review-contract.js';
 
 const ACTIVE = new Set(['SUBMITTING', 'UNKNOWN', 'ACKNOWLEDGED', 'PARTIALLY_FILLED']);
 const BROKER_ACTIVE = new Set(['new', 'accepted', 'pending_new', 'partially_filled', 'pending_cancel',
   'pending_replace', 'accepted_for_bidding', 'stopped', 'suspended', 'calculated']);
 const BROKER_TERMINAL = new Set(['filled', 'canceled', 'expired', 'rejected']);
-// These quote checks can reject only before the broker POST. A missing legacy
-// dispatch timestamp alone is not proof: unknown/generic broker rejections and
-// every hint of an attempted dispatch or observed fill stay unresolved.
-// RESTING_MARKETABLE and RESTING_EXPIRED are the resting analogues: both are
-// raised by the same local preflight, strictly before the one permitted POST.
-const LOCAL_QUOTE_REJECTIONS = new Set(['WIDE_QUOTE', 'PRICE_MOVED', 'STALE_DATA', 'RESTING_MARKETABLE', 'RESTING_EXPIRED']);
+// A refusal before the one permitted broker POST leaves nothing to find. This
+// was decided from a list of rejection reasons, which silently made the rule
+// "some refusals cannot have an order" instead of "a refusal that never
+// dispatched cannot have an order". ASSET_UNAVAILABLE was off the list, so a
+// correct refusal was recorded as a missing broker order and blocked every new
+// proposal on the account with no way for the owner to clear it. A missing
+// legacy dispatch timestamp alone is still not proof: every hint of an
+// attempted dispatch or observed fill keeps the intent unresolved.
 function localPreDispatchRejection(intent){
-  return intent.state==='REJECTED'&&LOCAL_QUOTE_REJECTIONS.has(intent.reason)&&
-    intent.dispatchStartedAt===null&&intent.brokerOrderId===null&&intent.brokerStatus===null&&
-    intent.filledQty===0&&intent.reservedCash===0&&intent.remainingQty===0&&
-    intent.filledAveragePrice===null&&(intent.filledNotionalCents===null||intent.filledNotionalCents==='0');
+  return localPreflightRejection(intent);
 }
 
 export class LiveExecutionError extends Error {
