@@ -4,14 +4,14 @@ import {historyWindow} from '../src/history-window.mjs';
 import {displayCalendarQuery,resolveDisplaySession} from '../src/display-session.mjs';
 const api=await import('../src/portfolio-history.mjs').catch(e=>{if(e.code==='ERR_MODULE_NOT_FOUND')return{};throw e;});
 const NOW=Date.parse('2026-11-17T20:27:30Z'),MINUTE=60000,DAY=86400000;
-const env={ALPACA_READ_MODE:'live',ALPACA_READ_KEY:'private-test-key',ALPACA_READ_SECRET:'private-test-secret',ALPACA_EXPECTED_ACCOUNT_ID:'private-test-account'};
+const env={ALPACA_READ_MODE:'live',ALPACA_READ_KEY:'private-key',ALPACA_READ_SECRET:'private-sec',ALPACA_EXPECTED_ACCOUNT_ID:'private-test-account'};
 const json=(v,status=200,headers={})=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json',...headers}});
 const seconds=ms=>Math.floor(ms/1000),iso=ms=>new Date(ms).toISOString();
 function history(points,timeframe='5Min',cashflow={}){return {timeframe,timestamp:points.map(p=>seconds(p[0])),equity:points.map(p=>p[1]),profit_loss:points.map(()=>99999),profit_loss_pct:points.map(()=>9),cashflow};}
 function fixture({range='1D',now=NOW}={}){
  const query=displayCalendarQuery(now),calendar=[];for(let day=Date.parse(query.start+'T12:00:00Z');day<=Date.parse(query.end+'T12:00:00Z');day+=DAY)if(![0,6].includes(new Date(day).getUTCDay()))calendar.push({date:iso(day).slice(0,10),open:'09:30',close:'16:00'});
  const session=resolveDisplaySession(calendar,now),cutoff=session.cutoffMs;
- const window=historyWindow(range,cutoff,session.sessionOpenMs),start=Date.parse(window.start),tf={'1H':'1Min','1D':'5Min','1W':'1H','1M':'1D','3M':'1D','1Y':'1D','5Y':'1D'}[range];
+ const window=historyWindow(range,cutoff,range==='1D'?((session.isOpen?session.lastCloseMs:session.previousCloseMs)??session.sessionOpenMs):session.sessionOpenMs),start=Date.parse(window.start),tf={'1H':'1Min','1D':'5Min','1W':'1H','1M':'1D','3M':'1D','1Y':'1D','5Y':'1D'}[range];
  const state={account:{id:'private-test-account',currency:'USD',equity:'990.15',created_at:'2020-01-01T00:00:00Z'},
   baseline:history([[Math.floor(start/MINUTE)*MINUTE-MINUTE,1000.25]],'1Min'),
   main:history([[Math.ceil(start/MINUTE)*MINUTE,1001],[Math.floor((cutoff-2*3600000)/MINUTE)*MINUTE,995]],tf),calendar,close:history([[cutoff-MINUTE,990.15]],'1Min'),activities:[],override:null},calls=[];
@@ -30,16 +30,23 @@ function fixture({range='1D',now=NOW}={}){
 }
 test('period performance uses real whole-account equity and ignores provider P&L formula ambiguity',async()=>{
  const f=fixture(),out=await f.read();assert.equal(out.status,'available');assert.equal(out.range,'1D');assert.equal(out.canExecute,false);
- assert.deepEqual(out.window,{start:f.window.start,end:f.window.end,timeZone:'America/New_York',label:'This session'});
- // A one-day view runs from this session's own opening observation, not from a
- // premarket point an hour-based window would have picked up.
- assert.equal(out.window.start,iso(Date.parse('2026-11-17T14:30:00Z')));
- assert.equal(out.performance.startEquity,'1001');assert.equal(out.performance.endEquity,'990.15');assert.equal(out.performance.pnl,'-10.85');assert.equal(out.performance.equityChange,'-10.85');assert.equal(out.performance.netExternalFlow,'0');
- assert.equal(out.performance.returnPercent,Number((-10.85/1001*100).toFixed(8)));assert.equal(out.performance.flowsVerified,true);assert.equal(out.performance.returnMethod,'simple_no_external_flows');
- assert.equal(out.observed.baselineSource,'session_open');assert.equal(out.coverage.baseline,'session_open');assert.equal(out.points[0].equity,1001);assert.deepEqual(out.points.at(-1),{timestamp:iso(NOW),equity:990.15,source:'account_snapshot'});
- // No pre-window minute probe is issued for a session window.
- assert.equal(f.calls.some(c=>c.u.searchParams.get('timeframe')==='1Min'),false);
- assert.doesNotMatch(JSON.stringify(out),/private-test|99999|profit_loss|account_id|key|secret/);assert.equal(f.calls.length,4);
+ assert.deepEqual(out.window,{start:f.window.start,end:f.window.end,timeZone:'America/New_York',label:'Since the previous close'});
+ // A one-day view runs from the PREVIOUS regular close, which is the basis
+ // every holding figure beside it already uses: Alpaca measures change_today
+ // and unrealized_intraday_pl from lastday_price. 2026-11-17 is a Tuesday with
+ // the market open, so the close to measure from is MONDAY the 16th: while a
+ // session is open the baseline is the last completed close, and only once it
+ // has ended does the cutoff become that close and the baseline the one before.
+ // The overnight gap is part of the day's result, not something to skip.
+ assert.equal(out.window.start,iso(Date.parse('2026-11-16T21:00:00Z')));
+ assert.equal(out.performance.startEquity,'1000.25');assert.equal(out.performance.endEquity,'990.15');assert.equal(out.performance.pnl,'-10.1');assert.equal(out.performance.equityChange,'-10.1');assert.equal(out.performance.netExternalFlow,'0');
+ assert.equal(out.performance.returnPercent,Number((-10.1/1000.25*100).toFixed(8)));assert.equal(out.performance.flowsVerified,true);assert.equal(out.performance.returnMethod,'simple_no_external_flows');
+ // The baseline is now the exact minute observation at that close, found by
+ // the same boundary read every other range uses, instead of a session-open
+ // special case.
+ assert.equal(out.observed.baselineSource,'minute_history');assert.equal(out.coverage.baseline,'minute');
+ assert.deepEqual(out.points.at(-1),{timestamp:iso(NOW),equity:990.15,source:'account_snapshot'});
+ assert.doesNotMatch(JSON.stringify(out),/private-test|99999|profit_loss|account_id|key|secret/);
  for(const {u} of f.calls.filter(c=>c.u.pathname.endsWith('/history'))){assert.equal(u.searchParams.get('period'),null);assert.equal(u.searchParams.get('pnl_reset'),'no_reset');assert.equal(u.searchParams.get('intraday_reporting'),'market_hours');assert.equal(u.searchParams.get('cashflow_types'),'ALL');}
 });
 test('a trailing range still takes the exact minute baseline recorded before its start',async()=>{
@@ -65,22 +72,26 @@ test('exact signed external money is removed from dollar performance and a flow-
  const out=await f.read();assert.equal(out.performance.netExternalFlow,'400');assert.equal(out.performance.equityChange,'389.9');assert.equal(out.performance.pnl,'-10.1');assert.equal(out.performance.externalFlowCount,2);assert.equal(out.performance.returnPercent,null);assert.equal(out.reason,'EXTERNAL_FLOWS');assert.equal(out.performance.flowsVerified,true);
 });
 test('precise transfer timestamps respect open-left and closed-right period boundaries',async()=>{
- const f=fixture();const baseline=f.start+5*MINUTE;
+ // The observed baseline is the previous close itself: a completed minute bar
+ // is labelled at its interval end, so the 15:59 observation reads as 16:00.
+ // The period is open at that left edge, so a flow AT it is outside.
+ const f=fixture();const baseline=f.start;
  f.state.activities=[{id:'old',activity_type:'CSD',transaction_time:iso(baseline),net_amount:'100'},{id:'in',activity_type:'CSD',transaction_time:iso(baseline+1),net_amount:'20'},{id:'future',activity_type:'CSW',transaction_time:iso(NOW+1),net_amount:'-40'}];
- const out=await f.read();assert.equal(out.performance.netExternalFlow,'20');assert.equal(out.performance.pnl,'-30.85');assert.equal(out.performance.externalFlowCount,1);
+ const out=await f.read();assert.equal(out.performance.netExternalFlow,'20');assert.equal(out.performance.pnl,'-30.1');assert.equal(out.performance.externalFlowCount,1);
 });
 test('date-only boundary flows, noncash transfers and uncertain journals leave performance unverified',async()=>{
  for(const activity of [{activity_type:'CSD',date:'2026-11-17',net_amount:'25'},
   {activity_type:'JNLC',transaction_time:'2026-11-17T16:00:00Z',net_amount:'25'},{activity_type:'JNLS',date:'2026-11-17',qty:'2'},{activity_type:'ACATS',date:'2026-11-17',qty:'2'}]){
   const f=fixture();f.state.activities=[{id:'x',...activity}];const out=await f.read();assert.equal(out.performance.pnl,null);assert.equal(out.performance.returnPercent,null);assert.equal(out.performance.flowsVerified,false);assert.ok(out.points.length>=2);
  }
- // A date-only flow dated before this session cannot be inside it, so the
- // session view stays verified instead of being poisoned by yesterday.
- const prior=fixture();prior.state.activities=[{id:'x',activity_type:'CSD',date:'2026-11-16',net_amount:'25'}];
- const out=await prior.read();assert.equal(out.performance.flowsVerified,true);assert.equal(out.performance.pnl,'-10.85');
+ // A date-only flow dated before the period cannot be inside it, so the view
+ // stays verified instead of being poisoned by an earlier day. The period now
+ // starts at the previous close, so that date has to precede it.
+ const prior=fixture();prior.state.activities=[{id:'x',activity_type:'CSD',date:'2026-11-12',net_amount:'25'}];
+ const out=await prior.read();assert.equal(out.performance.flowsVerified,true);assert.equal(out.performance.pnl,'-10.1');
 });
 test('dividends, interest, fees and merger cash remain investment outcomes, but unknown cashflow codes are not silently ignored',async()=>{
- const f=fixture();f.state.main.cashflow={DIV:[0,2],FEE:[0,-0.05],INT:[0,0.01],MA:[0,4]};let out=await f.read();assert.equal(out.performance.pnl,'-10.85');
+ const f=fixture();f.state.main.cashflow={DIV:[0,2],FEE:[0,-0.05],INT:[0,0.01],MA:[0,4]};let out=await f.read();assert.equal(out.performance.pnl,'-10.1');
  f.state.main.cashflow.UNKNOWN_TRANSFER=[0,10];out=await f.read();assert.equal(out.performance.pnl,null);assert.equal(out.reason,'UNCLASSIFIED_CASHFLOW');
 });
 test('null unknown cashflow observations cannot establish verified zero external funding',async()=>{
@@ -90,7 +101,7 @@ test('null unknown cashflow observations cannot establish verified zero external
 test('cashflow amounts must reconcile with the ledger instead of matching only the activity type',async()=>{
  const f=fixture();f.state.main.cashflow.CSD=[0,500];f.state.activities=[{id:'deposit',activity_type:'CSD',transaction_time:iso(NOW-3600000),net_amount:'1'}];
  let out=await f.read();assert.equal(out.performance.flowsVerified,false);assert.equal(out.performance.pnl,null);assert.equal(out.reason,'UNRECONCILED_EXTERNAL_FLOWS');
- f.state.activities[0].net_amount='500';out=await f.read();assert.equal(out.performance.flowsVerified,true);assert.equal(out.performance.netExternalFlow,'500');assert.equal(out.performance.pnl,'-510.85');
+ f.state.activities[0].net_amount='500';out=await f.read();assert.equal(out.performance.flowsVerified,true);assert.equal(out.performance.netExternalFlow,'500');assert.equal(out.performance.pnl,'-510.1');
 });
 test('unfinished equity buckets cannot hide unknown or external funding from the current snapshot',async()=>{
  for(const kind of ['UNKNOWN_TRANSFER','CSD'])for(const amount of [null,100]){
@@ -224,3 +235,24 @@ test('intraday chart points respect official sessions, drop terminal buckets and
  assert.equal(out.points.find(p=>p.equity===1002).timestamp,'2026-11-27T18:00:00.000Z');
  assert.equal(out.points.find(p=>p.equity===1003).timestamp,'2026-11-30T19:30:00.000Z');
 });
+
+test('the day period is the previous close to now, so the overnight gap counts as the day',async()=>{
+ // Alpaca measures change_today and unrealized_intraday_pl from lastday_price.
+ // The account curve used to start at this session's open, so the desk showed
+ // two different day changes and agreed with neither convention: a gap down
+ // overnight simply vanished from the account figure.
+ const f=fixture();
+ const out=await f.read();
+ assert.equal(out.window.start,iso(Date.parse('2026-11-16T21:00:00Z')),'an open Tuesday reads back to the Monday close');
+ assert.match(out.window.label,/previous close/);
+ assert.equal(out.observed.baselineSource,'minute_history','the exact close observation, not a session-open special case');
+ assert.equal(out.performance.startEquity,'1000.25');
+ // The overnight move is inside the period: the session-open observation was
+ // 1001, so an open-based window would have reported 0.75 less movement.
+ assert.equal(out.performance.equityChange,'-10.1');
+ assert.notEqual(out.performance.equityChange,'-10.85');
+ // The chart still breaks across the closure rather than drawing through it.
+ assert.ok(out.points.length>=2);
+ assert.equal(out.points[0].timestamp,iso(Date.parse('2026-11-16T21:00:00Z')));
+});
+

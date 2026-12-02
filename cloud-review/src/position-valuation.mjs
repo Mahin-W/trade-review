@@ -1,5 +1,5 @@
 import {ReviewError} from './errors.mjs';
-import {LIVE_POLICY} from './live-risk.mjs';
+import {LIVE_POLICY,nativeProtectiveStop} from './live-risk.mjs';
 import {observeLiveOrder} from './live-execution.mjs';
 
 // Alpaca position cost/P&L describes the combined open holding, not the lot
@@ -19,7 +19,12 @@ export function ownerPositions(positions,{orders=[],account,checkedAt}={}){
   let qtyAvailable=value(position.qty_available,{nonnegative:true});if(qtyAvailable!==null&&Number(qtyAvailable)>Number(qty))qtyAvailable=null;
   const blockers=[];
   if(!(Number(qty)>0&&qtyAvailable!==null&&Number(qtyAvailable)>0))blockers.push('NO_AVAILABLE_SHARES');
-  if(orders.some(order=>order?.symbol===position.symbol))blockers.push('OPEN_ORDER');
+  // A native protective stop reserves only its own shares, and the review gate
+  // now admits a sell of the free remainder beside one, bounded by
+  // qty_available. The view has to agree: refusing here would hide a Sell
+  // button for an order the gate would accept, which is the same drift as
+  // offering one it would refuse. A resting order or exit pair still blocks.
+  if(orders.some(order=>order?.symbol===position.symbol&&!nativeProtectiveStop(order)))blockers.push('OPEN_ORDER');
   if(!Object.hasOwn(LIVE_POLICY.allowedAssets,position.symbol)||(position.asset_class!==undefined&&position.asset_class!=='us_equity'))blockers.push('UNSUPPORTED_ASSET');
   // The review gate refuses a venue this policy does not list, but this view
   // did not, so a holding whose issuer had moved its listing rendered an

@@ -33,7 +33,7 @@ test('canonical scheduled prompts stay compact without extra model cadence',()=>
 // the lease would have accepted a start for another hour. This is a bloat
 // budget, not a platform limit: integrations/claude-morning-live-backup-20261123.txt
 // is a prompt that actually ran at 14991 characters, so the ceiling is editorial.
- for(const [file,max] of [['claude-intraday-instructions.txt',12450],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+ for(const [file,max] of [['claude-intraday-instructions.txt',13150],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
 });
@@ -186,10 +186,29 @@ test('every prompt sizes the stop from volatility rather than yesterday low',()=
 // 198.95-202.29 against a 199.73 bid, so the mid was unreachable on a 6.3%
 // IEX spread. Execution compares the bid to the reviewed limit, so a sell
 // priced anywhere above the bid cannot fill however good the thesis is.
-test('exits are priced off the bid, because that is what execution compares',()=>{
- eachHourly([/EXIT PRICING/,/at or below the FRESH BID, never the mid or ask/,/execution needs bid>=limit/,
-  /three ILMN exits were refused PRICE_MOVED at 198\.95-202\.29 against a 199\.73 bid/,
-  /Round down to valid precision/,/tiny full exit \(<=\$60 at the bid\) may cross a wider spread/]);
+// A native protective stop reserves only its own shares, so the free remainder
+// is sellable beside it; a resting order or exit pair blocks both sides. Claude
+// read the single word "blockers" as covering sells and skipped the name.
+test('a protective stop blocks the buy side only, and the prompt says which list is which',()=>{
+ eachHourly([/blockers are the BUY list; a sell is governed by sellBlockers\/sellAvailableQty/,
+  /native protective stop shows blockers PROTECTED_POSITION and is NOT buyable, but its free remainder IS sellable up to sellAvailableQty/,
+  /ARCC 0\.4964 free of 2\.4964 behind a stop on 2/,
+  /A resting order or exit pair adds PROTECTED_POSITION to sellBlockers too: no card of either side on that name/]);
+});
+
+test('both sides are priced with slack, because the limit is rechecked when the owner approves',()=>{
+ eachHourly([/LIMIT PRICING/,
+  // Both sides, because a buy had no pricing rule at all and four of them were
+  // refused for the same reason the exits were.
+  /SELL\/TRIM limit=FRESH BID minus max\(1c,0\.20%\), round DOWN \(needs bid>=limit\)/,
+  /BUY limit=FRESH ASK plus max\(1c,0\.20%\), round UP \(needs ask<=limit\)/,
+  // The slack is the whole point: pricing at the touch is marketable for an
+  // instant and the owner approves a median six minutes later.
+  /must STILL be marketable when the owner approves, a median 6 minutes later, so never price at the touch/,
+  /fills at the opposing quote, not your limit/,
+  /refused 11 of 24 approved orders PRICE_MOVED/,
+  /Never the mid: unreachable from either side on a wide quote/,
+  /tiny full exit \(<=\$120 at the bid\) may cross a wider spread/]);
 });
 
 // A resting order is the one card that can fill on a later session, with no

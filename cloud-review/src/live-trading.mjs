@@ -2,7 +2,7 @@ import { createAlpacaClient } from './alpaca.mjs';
 import { ReviewError } from './errors.mjs';
 import { createTradeIntentStore, tradeOrderAmounts, normalizeTradePayload, validateProtectivePlan, isRestingOrder, RESTING_POOL_LIMIT } from './trade-intents.mjs';
 import { createLiveExecutionEngine } from './live-execution.mjs';
-import { LIVE_POLICY, CASH_ONLY_ACTIVATION_VERSION, cashOnlyConfiguration, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveQuote, validateLiveOrderQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
+import { LIVE_POLICY, nativeProtectiveStop, CASH_ONLY_ACTIVATION_VERSION, cashOnlyConfiguration, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveQuote, validateLiveOrderQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
 import { activationFailure } from './activation-diagnostics.mjs';
 import { createContextProofStore } from './context-proof.mjs';
 import {createProtectionStore} from './protection-store.mjs';
@@ -498,7 +498,17 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
      try{validateLiveQuote(quotes[symbol],at,{sellQty:position?.qty_available});sellQuoteBlocked=false;}
      catch(error){if(error.code!=='WIDE_QUOTE')throw error;}
     }
-    if(orders.some(o=>o.symbol===symbol))reasons.push('PROTECTED_POSITION');if(configuration.closing_transactions_only===true)reasons.push('CLOSING_ONLY');
+    // A buy never joins an open order on the name. A sell may, but only beside a
+    // native protective stop: that reserves its own shares and leaves the rest
+    // as qty_available, which is what sellAvailableQty reports and what the
+    // review gate bounds the order by. A resting order or an exit pair can fill
+    // on a later session with no fresh check, so those still block the sell too.
+    const openOnSymbol=orders.filter(o=>o.symbol===symbol);
+    if(openOnSymbol.length){
+     reasons.push('PROTECTED_POSITION');
+     if(openOnSymbol.some(o=>!nativeProtectiveStop(o)))sellBlockers.push('PROTECTED_POSITION');
+    }
+    if(configuration.closing_transactions_only===true)reasons.push('CLOSING_ONLY');
     if(selected.transition){const initial=selected.transition.inventory.find(row=>row.symbol===symbol);if(initial)reasons.push('TRANSITION_ORIGINAL_BUY');if(!transitionInventoryAllows(selected,symbol,position?.qty))sellBlockers.push('TRANSITION_INVENTORY');}
     const exposure=Math.min(cash,equity*selected.grossPercent/100-gross,equity*selected.namePercent/100-Number(position?.market_value??0),equity*selected.sectorPercent/100-(sectors.get(meta.sector)||0)-unknown);
     const headroom=Math.max(0,Math.min(exposure,remaining,sliceMaximum));

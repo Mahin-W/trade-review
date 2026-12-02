@@ -1116,3 +1116,47 @@ test('a stop the broker moved away from its approval can be cancelled by the own
   assert.equal((await h.service().status()).protectionReady,true,'a flat position retires the range and unblocks buys');
  }finally{h.close();}
 });
+
+test('the free remainder beside a native protective stop is sellable, and still bounded by available shares',async()=>{
+ // ARCC held 2.4964 with 2 reserved under a trailing stop. The desk refused the
+ // free 0.4964 four times, because the check was per symbol. Overselling is
+ // blocked twice over without it: INSUFFICIENT_SHARES bounds the order by
+ // Alpaca's own qty_available, and the account configuration refuses shorts.
+ const h=harness({positions:[{symbol:'AAPL',qty:'2.4964',qty_available:'0.4964',market_value:'48'}],
+  orders:[{id:'native-stop',client_order_id:'native-stop-client',symbol:'AAPL',side:'sell',type:'trailing_stop',status:'new',qty:'2',filled_qty:'0',time_in_force:'gtc'}]});
+ try{
+  await h.service().activate();
+  const context=await h.service().context(['AAPL']);
+  const row=context.drafting.symbols[0];
+  // The buy side stays blocked; the sell side is now open on the free part.
+  assert.ok(row.blockers.includes('PROTECTED_POSITION'),'a buy never joins an open order');
+  assert.equal(row.buyMaximumNotional,'0.00');
+  assert.equal(row.sellBlockers.includes('PROTECTED_POSITION'),false,'the sell is not blocked by a protective stop');
+  assert.equal(row.sellAvailableQty,'0.4964','and it is offered exactly the free remainder');
+  // And the review gate agrees: the same sell is admitted.
+  const sell={...payload(),order:{symbol:'AAPL',side:'sell',qty:'0.4964',limitPrice:'19.00',timeInForce:'day'}};
+  delete sell.protection;
+  const created=await h.service().create(sell);
+  assert.equal(created.intent.state,'PENDING','the card can now be drafted at all');
+  const sent=await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash});
+  assert.equal(sent.intent.state,'ACKNOWLEDGED','and approval reaches the broker instead of PROTECTED_POSITION');
+ } finally { h.close?.(); }
+});
+
+test('a sell beyond the free remainder is still refused, and a resting order still blocks both sides',async()=>{
+ const stop={id:'native-stop',client_order_id:'native-stop-client',symbol:'AAPL',side:'sell',type:'trailing_stop',status:'new',qty:'2',filled_qty:'0',time_in_force:'gtc'};
+ const over=harness({positions:[{symbol:'AAPL',qty:'2.4964',qty_available:'0.4964',market_value:'48'}],orders:[stop]});
+ try{
+  await over.service().activate();
+  const sell={...payload(),order:{symbol:'AAPL',side:'sell',qty:'1.5',limitPrice:'19.00',timeInForce:'day'}};
+  delete sell.protection;
+  // Drafting a card is not the gate; the snapshot check runs at approval, which
+  // is where the shares the stop holds are proven still not for sale.
+  const drafted=await over.service().create(sell);
+  const refused=await over.service().decide(drafted.intent.id,{decision:'approve',payloadHash:drafted.intent.payloadHash});
+  assert.equal(refused.intent.state,'REJECTED');
+  assert.equal(refused.intent.reason,'INSUFFICIENT_SHARES','qty_available still bounds every sell');
+  assert.equal(over.calls.some(call=>call.method==='POST'&&String(call.path).includes('/v2/orders')),false,
+   'and nothing reached the broker');
+ } finally { over.close?.(); }
+});

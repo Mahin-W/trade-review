@@ -2955,3 +2955,89 @@ test('an old book is labelled as one and draws no fill judgment',async()=>{
  // The figures themselves are still shown: they are a real observation.
  assert.match(text,/Bid \$99\.90/);
 });
+
+test('the hero change is the account figure Holdings reports, and the holdings-only one is named as such',async()=>{
+ // Two screens disagreed about "today": the hero showed holdings-only intraday
+ // P&L against holdings value, Holdings showed account equity change against
+ // starting equity, and nothing said why they differed.
+ const broker={...positionSnapshot(),portfolioTotals:totalsFixture(),accountSummary:accountSummaryFixture()};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});
+ const hero=descendants(h.elements.get('today-hero')).map(node=>node.textContent).join(' ');
+ // The account's own session change, matching Period P&L on Holdings.
+ assert.match(portfolioText(h),/Period P&L.*50\.00/);
+ assert.match(hero,/\$50\.00 · \+2\.50% this session/,'the hero quotes the account figure, on the account basis');
+ // The holdings-only figure is still there, but labelled so it cannot be read
+ // as the same measurement.
+ assert.match(hero,/Holdings today/);
+ const figures=descendants(h.elements.get('today-hero')).filter(node=>node.className?.startsWith('hero-sub-figure'));
+ assert.ok(figures.length>=2,'the sub-line figures are their own elements');
+ // This fixture's lifetime change is a loss, so it must read as one rather
+ // than as the muted provenance text around it.
+ // changeClass() emits is-positive/is-negative; rules written against .up and
+ // .down matched nothing, so these figures were never coloured at all.
+ assert.ok(figures.some(node=>node.className.includes('is-negative')),'a loss is coloured as one');
+ assert.ok(figures.some(node=>node.className.includes('is-positive')),'and a gain as one');
+});
+
+test('the account chart offers only the styles it can actually draw, and area is one of them',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ const buttons=()=>descendants(h.elements.get('today-hero')).filter(node=>node.tagName==='BUTTON'&&node.getAttribute('aria-label'));
+ const labels=buttons().map(node=>node.getAttribute('aria-label'));
+ // Account equity has one value per bucket, so there is no candle to draw and
+ // no button for one: a control that cannot act does not belong on the screen.
+ assert.deepEqual(labels,['Line','Area']);
+ const areaShapes=()=>descendants(h.elements.get('today-hero')).filter(node=>node.tagName==='POLYGON');
+ assert.equal(areaShapes().length,0,'line style draws no fill');
+ buttons().find(node=>node.getAttribute('aria-label')==='Area').events.get('click')();await h.settle();
+ // Area used to be selectable and then ignored by the renderer.
+ assert.ok(areaShapes().length>0,'choosing area actually fills the chart');
+ assert.equal(h.requests.some(request=>request.method==='POST'),false);
+});
+
+test('a range or index change repaints every screen that draws history, not just the one that asked',async()=>{
+ // The position screen was never repainted on a range change: its own buttons
+ // kept the old selection and its chart the old data until the next 30-second
+ // auto-refresh, which read as lag. The click itself costs single-digit ms.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ await h.click('tab-holdings');
+ holdingToggle(h).events.get('click')();await h.settle();
+ const rangeButton=label=>positionNodes(h).find(node=>node.tagName==='BUTTON'&&node.textContent===label);
+ assert.equal(rangeButton('1D').getAttribute('aria-pressed'),'true');
+ rangeButton('1M').events.get('click')();
+ // Synchronously, before any fetch resolves.
+ assert.equal(rangeButton('1M').getAttribute('aria-pressed'),'true','the clicked range presses at once');
+ assert.equal(rangeButton('1D').getAttribute('aria-pressed'),'false');
+ await h.settle();
+ assert.match(positionText(h),/1M price/,'and the position chart follows the data');
+ assert.match(holdingsHeader(h),/1M/,'while the table it came from agrees');
+
+ // Switching the comparison index must reach the position panel too: it used
+ // to leave "Against SPY" beside a table already comparing with IWM.
+ const iwm=portfolioNodes(h).find(node=>node.tagName==='BUTTON'&&node.textContent==='IWM');
+ iwm.events.get('click')();await h.settle();
+ assert.match(positionText(h),/Against IWM/);
+ assert.doesNotMatch(positionText(h),/Against SPY/);
+ assert.equal(h.requests.some(request=>request.method==='POST'),false);
+});
+
+test('a routine refresh does not tear down the chart the owner is reading',async()=>{
+ // The chart host was a fresh element on every repaint, so syncExpandedChart
+ // saw a new host and rebuilt the chart -- including on the 30-second refresh,
+ // which threw away the owner's zoom and pan twice a minute.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ await h.click('tab-holdings');
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.equal(h.run("Boolean(state.holdingViews.AAPL?.chartHost)"),true,'the position screen owns a chart host');
+ h.run("state.holdingViews.AAPL.chartHost.sentinel='kept'");
+ await h.click('refresh');
+ assert.equal(h.run("state.holdingViews.AAPL?.chartHost?.sentinel??'rebuilt'"),'kept','the same host survives a refresh');
+ // A range change is a different series, so it must rebuild.
+ positionNodes(h).find(node=>node.tagName==='BUTTON'&&node.textContent==='1M').events.get('click')();await h.settle();
+ assert.equal(h.run("state.holdingViews.AAPL?.chartHost?.sentinel??'rebuilt'"),'rebuilt','a new range gets a new host');
+ // Leaving the screen must drop it, so returning mounts cleanly.
+ h.run("state.holdingViews.AAPL.chartHost.sentinel='kept'");
+ await h.click('tab-today');
+ await h.click('tab-holdings');
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.equal(h.run("state.holdingViews.AAPL?.chartHost?.sentinel??'rebuilt'"),'rebuilt','and coming back builds a fresh one');
+});

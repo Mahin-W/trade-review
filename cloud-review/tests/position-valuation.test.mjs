@@ -117,3 +117,28 @@ test('the holdings view refuses the same venues as the review gate, never offeri
  // desk can say which thing is wrong.
  assert.equal(rowFor('OTC').sellBlockers.includes('UNSUPPORTED_ASSET'),false);
 });
+
+test('the Sell button follows the review gate: live beside a protective stop, dead beside anything else',()=>{
+ // The view and the gate must refuse the same things. Hiding Sell for an order
+ // the gate would now accept is the same drift as offering one it refuses --
+ // this is the screen the owner decides on, and a desk that hides the only
+ // route out of a stranded stub is as broken as one that promises a failure.
+ const held={symbol:'HPE',qty:'2.4964',qty_available:'0.4964',avg_entry_price:'41',current_price:'46.00',
+  market_value:'114.83',cost_basis:'102.35',unrealized_pl:'12.48',unrealized_plpc:'0.12'};
+ const stop={id:'native-stop',client_order_id:'native-stop-client',symbol:'HPE',side:'sell',
+  type:'trailing_stop',status:'new',qty:'2',filled_qty:'0',time_in_force:'gtc'};
+ const account={status:'ACTIVE',trading_blocked:false,account_blocked:false};
+ const row=orders=>api.ownerPositions([held],{orders,account,checkedAt:AT})[0];
+
+ const beside=row([stop]);
+ assert.equal(beside.sellBlockers.includes('OPEN_ORDER'),false,'a protective stop reserves only its own shares');
+ assert.equal(beside.canPrepareSell,true,'so the free remainder can be sold from the screen');
+ assert.equal(beside.qtyAvailable,'0.4964','and the quantity offered is the broker-reported free part');
+
+ // A resting limit or any other open order still takes the button away.
+ for(const other of [{...stop,type:'limit',limit_price:'50.00'},{...stop,side:'buy',type:'stop'},{...stop,status:'filled'}]){
+  const blocked=row([other]);
+  assert.equal(blocked.sellBlockers.includes('OPEN_ORDER'),true,JSON.stringify(other));
+  assert.equal(blocked.canPrepareSell,false);
+ }
+});

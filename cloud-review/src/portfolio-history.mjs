@@ -167,12 +167,14 @@ export async function readPortfolioHistory(env,input,{now=Date.now,fetchImpl=glo
  if(env?.ALPACA_READ_MODE!=='live'||!text(env.ALPACA_READ_KEY,512)||!text(env.ALPACA_READ_SECRET,512)||!text(env.ALPACA_EXPECTED_ACCOUNT_ID)||typeof now!=='function'||typeof fetchImpl!=='function'||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>4000)fail(503,'Portfolio history is unavailable.');
  const request=transport(env,fetchImpl,timeoutMs,performance.now()+12000);let account,endEquity;
  try{account=await request('/v2/account');endEquity=cents(account?.equity);check(object(account)&&account.id===env.ALPACA_EXPECTED_ACCOUNT_ID&&account.currency==='USD'&&endEquity!==null&&endEquity>=0n);}catch{fail(503,'The brokerage account could not be verified.');}
- const checkedAt=now();let session,requested,sessions;try{const calendar=await request('/v2/calendar',displayCalendarQuery(checkedAt));session=resolveDisplaySession(calendar,checkedAt);sessions=new Map(displayCalendarSessions(calendar,checkedAt).map(row=>[row.date,row]));requested=historyWindow(input.range,session.cutoffMs,session.sessionOpenMs);}catch{fail(503,'The regular-session calendar could not be verified.');}
+ const checkedAt=now();let session,requested,sessions,sessionStart,priorClose;try{const calendar=await request('/v2/calendar',displayCalendarQuery(checkedAt));session=resolveDisplaySession(calendar,checkedAt);sessions=new Map(displayCalendarSessions(calendar,checkedAt).map(row=>[row.date,row]));priorClose=session.isOpen?session.lastCloseMs:session.previousCloseMs;sessionStart=input.range==='1D'?(priorClose??session.sessionOpenMs):session.sessionOpenMs;requested=historyWindow(input.range,session.cutoffMs,sessionStart);}catch{fail(503,'The regular-session calendar could not be verified.');}
  const cutoff=session.cutoffMs;
  const {range,...window}=requested,start=Date.parse(window.start),timeframe=FRAMES[range];
+ const noPriorClose=range==='1D'&&priorClose===null;
+ if(noPriorClose)window.label='This session';
  const mainQuery={start:iso(timeframe==='1D'?start-BASELINE_DAILY_LOOKBACK_MS:start),end:window.end,timeframe};
  const baselineQuery={start:iso(Math.floor(start/MINUTE)*MINUTE-BASELINE_MINUTE_TOLERANCE_MS),end:window.start,timeframe:'1Min'};
- const [main,boundary,ledger,closing]=await Promise.all([history(request,mainQuery,sessions),timeframe==='1D'||range==='1D'?Promise.resolve({rows:[],flowSignals:[],missing:false,error:null}):history(request,baselineQuery,sessions),transfers(request),session.isOpen?Promise.resolve(null):history(request,{start:iso(cutoff-5*MINUTE),end:iso(cutoff),timeframe:'1Min'},sessions)]);
+ const [main,boundary,ledger,closing]=await Promise.all([history(request,mainQuery,sessions),timeframe==='1D'?Promise.resolve({rows:[],flowSignals:[],missing:false,error:null}):history(request,baselineQuery,sessions),transfers(request),session.isOpen?Promise.resolve(null):history(request,{start:iso(cutoff-5*MINUTE),end:iso(cutoff),timeframe:'1Min'},sessions)]);
  const createdAt=stamp(account.created_at)?Date.parse(account.created_at):0;
  if(!session.isOpen)endEquity=cutoff<createdAt?null:closing.rows.find(row=>row.at===cutoff)?.equity??null;
  const endError=endEquity===null?'CLOSE_UNAVAILABLE':null;
@@ -189,6 +191,7 @@ export async function readPortfolioHistory(env,input,{now=Date.now,fetchImpl=glo
  const notes=['Account value includes cash and sold positions. Dollar P&L is ending equity minus observed starting equity minus verified external funding; dividends, interest and fees remain investment outcomes.',
   'Historical minute/hour labels are moved to completed interval ends, capped at the official session close; premarket and terminal close buckets are excluded. Daily points retain Alpaca’s reported timestamp.',
   session.isOpen?'The last point is actual account equity observed during the regular session.':'The displayed period is pinned to the last official regular-session close. Its ending equity is that exact completed minute observation, never the changing premarket or after-hours account value.'];
+ if(noPriorClose)notes.push('No earlier regular close is available yet, so this period starts at this session\u2019s first observation instead of the previous close.');
  if(endError)notes.push('The exact regular-session closing equity is unavailable; no current account value was substituted.');
  if(baseline?.source==='available_history')notes.push('Coverage is partial. Performance starts at the displayed daily or available observation, which may precede the requested start by up to seven days or follow initial funding; no equity is invented.');
  else if(baseline?.source==='session_open')notes.push('Performance runs from the first completed observation of this regular session to its latest observation, or to the regular close once the session has ended.');

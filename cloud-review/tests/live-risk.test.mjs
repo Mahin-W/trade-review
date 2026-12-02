@@ -346,3 +346,72 @@ test('a recorded listing venue is tradable, an unrecorded one is refused, and no
   /listedExchanges:Object\.freeze\(\[\s*'NYSE'/,'the one venue literal must be the policy definition itself.');
 });
 import {readFileSync} from 'node:fs';
+
+test('a stub the account actually holds can be exited, with the dollars given up still capped',()=>{
+ // A 0.499-share GH holding worth $82.54 was refused WIDE_QUOTE with no other
+ // way out of it: the value ceiling was $60, so the stub was permanently
+ // unsellable here, and this desk is the only route to the account.
+ assert.equal(82.54<=risk.LIVE_POLICY.dustExitMaxValue,true,'the stranded GH stub is now inside the dust allowance');
+ // What bounds the damage is the absolute cost, not the position size. At the
+ // ceiling it is still four dollars.
+ assert.equal(risk.LIVE_POLICY.dustExitMaxSpreadCost,4,'the dollars given up are unchanged');
+ // So the widest spread a ceiling-sized stub may cross is bounded by cost, not
+ // by the 25% percentage allowance: $4 of midpoint on $120 is about 6.7%.
+ const midpointCost=risk.LIVE_POLICY.dustExitMaxSpreadCost/risk.LIVE_POLICY.dustExitMaxValue*100*2;
+ assert.ok(midpointCost<risk.LIVE_POLICY.dustExitSpreadPercent,
+  'at the value ceiling the cost ceiling binds first, so raising the value cap cannot widen the worst loss');
+ // And an ordinary-sized sell is untouched by any of this.
+ assert.equal(risk.LIVE_POLICY.maxQuoteSpreadPercent,1);
+});
+
+// The relaxation that lets ARCC's free remainder out from behind its stop has
+// three boundaries, and each is the reason the rule was conservative before.
+const stopOrder=(changes={})=>({id:'native-stop',client_order_id:'native-stop-client',symbol:'AAPL',
+ side:'sell',type:'trailing_stop',status:'new',qty:'2',filled_qty:'0',time_in_force:'gtc',...changes});
+function sellFixture(orders,qty='0.4964'){
+ const f=fixture();
+ f.intent.payload={order:{symbol:'AAPL',side:'sell',qty,limitPrice:'19.00',timeInForce:'day'}};
+ f.snapshot.quote={bp:19.05,ap:19.06,t:iso(now)};
+ f.snapshot.positions=[{symbol:'AAPL',qty:'2.4964',qty_available:'0.4964',market_value:'48'}];
+ f.snapshot.orders=orders;
+ return f;
+}
+
+test('a sell of the free remainder is admitted beside a native protective stop',()=>{
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(sellFixture([stopOrder()])));
+ // The shares the stop holds are still not for sale.
+ assert.throws(()=>risk.validateLiveSnapshot(sellFixture([stopOrder()],'1.5')),
+  error=>error.code==='INSUFFICIENT_SHARES');
+});
+
+test('the relaxation does not reach buys, which never join an open order',()=>{
+ const f=sellFixture([stopOrder()]);
+ f.intent.payload={order:{symbol:'AAPL',side:'buy',qty:'1',limitPrice:'19.10',timeInForce:'day'},
+  protection:{type:'stop',stopPrice:'18.00',timeInForce:'gtc',extendedHours:false}};
+ f.snapshot.quote={bp:19.05,ap:19.06,t:iso(now)};
+ assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTED_POSITION');
+});
+
+test('the relaxation does not reach resting orders or exit pairs, which fill with no fresh check',()=>{
+ // A reviewed resting limit can fill on a later session against no quote or
+ // risk recheck, so its reservation is not something a second card may trade
+ // against -- unlike a stop, which reserves only its own shares right now.
+ const resting=sellFixture([{id:'rest',client_order_id:'rest-client',symbol:'AAPL',side:'buy',
+  type:'limit',status:'new',qty:'1',filled_qty:'0',time_in_force:'gtc',limit_price:'18.00'}]);
+ resting.snapshot.restingClientOrderIds=['rest-client'];
+ assert.throws(()=>risk.validateLiveSnapshot(resting),error=>error.code==='PROTECTED_POSITION');
+
+ const pair=sellFixture([{id:'oco',client_order_id:'oco-client',symbol:'AAPL',side:'sell',
+  type:'limit',order_class:'oco',status:'held',qty:'2',filled_qty:'0',time_in_force:'gtc',limit_price:'25.00'}]);
+ pair.snapshot.protectiveExitClientOrderIds=['oco-client'];
+ assert.throws(()=>risk.validateLiveSnapshot(pair),error=>error.code==='PROTECTED_POSITION');
+});
+
+test('a stop that is not working no longer reserves anything, and an unknown order still blocks',()=>{
+ // A filled or cancelled stop holds no shares, so it is not a protective stop
+ // for this purpose; it is an unexplained order and EXTERNAL_ORDER catches it.
+ assert.throws(()=>risk.validateLiveSnapshot(sellFixture([stopOrder({status:'filled'})])),
+  error=>error.code==='EXTERNAL_ORDER');
+ assert.throws(()=>risk.validateLiveSnapshot(sellFixture([stopOrder({side:'buy',type:'stop'})])),
+  error=>error.code==='EXTERNAL_ORDER');
+});

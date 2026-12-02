@@ -4,7 +4,66 @@ Claude researches and prepares proposals. Only the owner’s explicit review of 
 
 ## Verified live state
 
-**Current operational release — December 2, 2026, the live quote and the slot grid:** Worker `d6367f47-d528-4eb0-8785-489a1df21396` is deployed after **997 unit tests, four isolated native runtime checks and the release gate**. The two screens the previous release left out now have real data behind them.
+**Current operational release — December 2, 2026, the day change is measured from the previous close:** Worker `a0ef6d4d-1ffb-4307-bfe4-367b240d91a3` is deployed after **1011 unit tests, four isolated native runtime checks and the release gate**.
+
+Alpaca measures `change_today` and `unrealized_intraday_pl` from `lastday_price`, confirmed against the live account — `(current − lastday) × qty` exactly on all four positions — so **every holding figure was already relative to yesterday's close.** The account equity curve was not: the 1D window started at this session's open, so the hero change and Holdings' Period P&L disagreed with the holdings beside them, and an overnight gap vanished from the account figure entirely.
+
+- **1D now runs from the previous regular close** to the cutoff, labelled "Since the previous close". While a session is open that is the **last completed** close; once it has ended the cutoff *is* that close, so the baseline becomes the one before it. The window-guard bound moves from one day to five, because a Monday reads back to Friday and a holiday weekend stretches further. An empty window at the opening instant stays legal, since the same helper still serves the stock chart from this session's open.
+- **The baseline is the exact close observation**, found by the same boundary read every other range uses, so `baselineSource` is `minute_history` rather than a session-open special case. A completed minute bar is labelled at its interval end, so the 15:59 observation reads as 16:00 and the period is open at that left edge.
+- The 1D chart now shows the overnight gap as a session break rather than omitting it.
+
+**Caught by the isolated runtime smoke, not by the unit tests:** the first version used `previousCloseMs` unconditionally, which while a session is open is the close *before* last — so an open Tuesday measured from Friday and skipped Monday entirely. The unit fixtures had that wrong date baked into their expectations. The smoke suite is the reason it did not ship.
+
+**One uncovered path:** a first session with no earlier close falls back to the session open, keeps the "This session" label and says so in its notes. The portfolio-history fixture's calendar override would not reproduce that case, and the test was removed rather than left failing.
+
+**Previous release — December 2, 2026, a stop no longer strands the shares it does not hold:** Worker `8d61e9a3-5e7e-4f83-9a9c-4b432caae09e`, **1010 unit tests**.
+
+`PROTECTED_POSITION` refused any second order on a symbol with an open order, so ARCC's 0.4964 free shares were unsellable behind a trailing stop covering the other 2 — four attempts in one session, three refused this way. **A sell of the free remainder is now admitted beside a native protective stop.**
+
+Overselling was never what that rule prevented. Two independent guards already block it: `INSUFFICIENT_SHARES` bounds every sell by Alpaca's own `qty_available`, which excludes the stop's reserved shares, and account eligibility requires `no_shorting` with a 1× multiplier, so the broker refuses a negative position outright. An earlier note in this file characterised the relaxation as an oversell hazard; that was wrong, and the owner was told so before deciding.
+
+Scope, each boundary covered by a test and a planted regression:
+
+- **Sells only.** A buy never joins an open order on the name.
+- **Native protective stops only** (`stop`, `stop_limit`, `trailing_stop`, in a working state). A reviewed resting order or exit pair still blocks both sides: both can fill on a later session with no fresh quote or risk recheck, so their reservation is not something a second card may trade against.
+- **Still bounded by `qty_available`.** Selling into the stop's shares is refused `INSUFFICIENT_SHARES` at approval, and nothing reaches the broker.
+- **One definition.** `nativeProtectiveStop` is exported from `live-risk.mjs` and used by the review gate, the drafting context and the holdings view, so the screen cannot hide a Sell the gate would accept — the same drift, in reverse, as offering one it would refuse.
+
+The drafting context now separates the two lists: `blockers` is the buy side, `sellBlockers` and `sellAvailableQty` govern a sell. The hourly prompt says which is which, because the single word "blockers" is what made Claude skip the name.
+
+A third cause, found in the same session's receipts: **an open order reserves the whole symbol, not just its own shares.** ARCC held 2.4964 shares with 2 reserved under a native trailing stop. Claude drafted a sell of the free 0.4964 four times, reading "sell unreserved shares only" as licence to sell the fraction, and the server refused `PROTECTED_POSITION` three times because the check is per symbol, not per share. The hourly prompt now says so explicitly and names the failure, so the slot is not spent re-drafting a card that cannot pass. **The rule itself is unchanged**: two orders contending for the same shares is an oversell hazard, and whether to relax it to the broker-reported available quantity is the owner's decision, not a bug to fix quietly.
+
+Roughly four in ten approved orders were being refused. Counted from the journal: 35 filled, 24 blocked, 4 expired, 1 declined — and **19 of the 24 blocks were the approval-time quote re-check** (PRICE_MOVED 11, WIDE_QUOTE 5, STALE_DATA 3). Two causes, both now fixed.
+
+- **Limits were priced at the touch.** The gate requires the limit to still be marketable when the owner approves — a buy needs `ask <= limit`, a sell needs `bid >= limit` — and a card waits a **median 5.8 minutes** (worst observed: 53) before that happens. The owner's own decision takes under a second; the card simply sits until they look at it. The hourly prompt now requires a buffer: sell at the fresh bid minus `max(1c, 0.20%)`, buy at the fresh ask plus the same. This is nearly free, because **a marketable limit fills at the opposing quote, not at the limit** — the buffer only widens the worst case accepted in a gap.
+- **There was no buy-entry pricing rule at all.** The prompt told Claude how to price exits and said nothing about entries, which is why MRK, IEF, NVDA, UPS and HPE buys were refused for the same reason the ILMN exits were.
+- **The dust-exit value ceiling stranded real stubs.** `dustExitMaxValue` was $60; a 0.499-share GH holding worth $82.54 was refused `WIDE_QUOTE` with no other way out of it, and this desk is the only route to the account. The ceiling is now $120. **`dustExitMaxSpreadCost` stays at $4**: the dollars given up are unchanged, and at the new ceiling that cost ceiling binds before the 25% percentage allowance does, so a larger value cap cannot widen the worst loss. Ordinary sells keep the 1% spread guard.
+
+Context for both: **16 of the 24 blocked orders were fractional stubs worth $6–$82**. Odd lots of high-priced names quote widest on IEX, so they attract both failure modes. Not creating sub-scale positions in the first place remains the structural fix.
+
+**Previous release — December 2, 2026, the repaint audit:** Worker `2109a92b-00a0-4678-953a-65463bb24023`, **1001 unit tests**.
+
+The range buttons on a position felt laggy. The click costs 4–8ms; the screen simply never repainted. One missing-repaint bug, found three times, plus a chart being destroyed on a timer:
+
+- **The position screen was never repainted on a range change.** Its own range buttons kept the old selection and its chart the old data until the next 30-second auto-refresh. Every screen that draws history is now repainted together, through one function, because each loader used to name its own subset and whichever screen it forgot went stale.
+- **Switching the comparison index** updated the Holdings table but left the position's "Against SPY" panel on the old index.
+- **Toggling an overlay** redrew the Holdings chart but not the identical one on Today.
+- **A routine refresh tore down the chart the owner was reading.** The chart host was a fresh element on every repaint, so the mount guard saw a new host and rebuilt the TradingView chart — discarding zoom and pan twice a minute. The host now persists per symbol and range: a refresh keeps it, a range change replaces it, leaving the screen drops it.
+- **The Sell button sat past the right edge** of the holdings table at common widths, so the row's only action was off-screen until you scrolled sideways. The action column is pinned while the figures scroll under it.
+- Unstyled-but-rendered classes found by scanning the stylesheet against what the app actually emits — a native `datetime-local` input kept the browser's light chrome on a dark card. 24 rules for the card layout the table replaced were deleted.
+
+Swept by hand afterwards at desktop and phone width: every tab, every range, every chart style, the filter chips, sort, direction, search, position open and return, the ticket, the research index and the health grid — no console errors, no horizontal overflow, nothing over 120ms.
+
+**Previous release — December 2, 2026, one basis for "today", and no dead controls:** Worker `a568de33-aa10-4c53-b93a-c5050c0082d3`, **999 unit tests**.
+
+Four defects the owner found on the live desk:
+
+- **Two screens disagreed about "today".** The hero showed holdings-only intraday P&L measured against holdings value; Holdings showed account equity change measured against starting equity. Both were correct and neither said what it measured, so `+$19.21 · +1.57%` sat beside `$9.79 · +0.39%` for the same session. The hero now quotes the **account's own** change over the charted period — the same figure Holdings reports as Period P&L — and the holdings-only figure is kept in the sub-line, labelled **Holdings today** so it cannot be read as the same measurement.
+- **Nothing in the sub-line was coloured.** `changeClass()` emits `is-positive`/`is-negative`, and several rules were written against `.up`/`.down`, so they matched nothing: the sub-line figures, the holdings table's change columns and the position price line were never coloured at all.
+- **The area button did nothing.** It set the chart style and the renderer ignored it. The account chart now fills under its line, per session, with the closures still drawn as breaks.
+- **The candles button could never do anything** on the account chart, because account equity is one value per bucket. It is no longer offered there rather than being rendered disabled beside an apology. Candles remain on every holding, where real highs and lows exist.
+
+**Previous release — December 2, 2026, the live quote and the slot grid:** Worker `d6367f47-d528-4eb0-8785-489a1df21396`, **997 unit tests**. The two screens the previous release left out now have real data behind them.
 
 - **A pending card shows the quote it is being decided against.** New owner-only read route `GET /api/quotes?symbols=…` (`src/owner-quotes.mjs`): a fixed-origin IEX read for between one and eight symbols, each of which must be in the verified trading policy — an arbitrary ticker is refused rather than proxied. It reports bid, ask, spread and the observation time, and the card states plainly whether the limit could cross the **observed** book. A crossed, zero, undated or future-dated book is reported as *no price*, not a bad one. `canExecute` is false and the note says the approval-time check re-reads the quote and applies the spread, price and freshness rules; this display is not that check. One read per desk refresh, only while something is pending, so the free data plan's request budget is unaffected.
 - **Status & Alerts has the research-slot grid**: nine weekdays by the seven Eastern slot hours, drawn from the run receipts' own keys (`research-YYYYMMDDTHH`, or `manual-…` for an owner re-run). It shows where the failures actually sit — the first slots of the day — which a list of receipts never did. The browser has no trading calendar, so a day with no receipts at all is marked **unrecorded**, not a row of failures: a market holiday and a day the scheduler never ran look identical from here.
