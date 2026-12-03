@@ -120,6 +120,11 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
  const store=createProtectionStore(db,{accountId,owner,now});
  const clock=()=>{const at=now();check(Number.isSafeInteger(at)&&at>=0&&at<Date.parse('9999-12-31T23:59:59Z'));return at;};
  const scope=()=>check(broker?.mode==='live'&&broker.accountId===accountId,'WRONG_ACCOUNT');
+ // Only an explicit, recorded owner cancellation counts. An EXPIRED or REJECTED
+ // child is a failure nobody chose and stays unresolved, as it should.
+ const ownerCancelledProtection=async parentId=>Boolean(await db.prepare(
+  "SELECT 1 FROM trade_operator_actions WHERE account_id=? AND owner=? AND intent_id=? AND action='cancel_protection' LIMIT 1")
+  .bind(accountId,owner,parentId).first());
  async function health(healthy,code){
   const at=clock();await db.batch([
    db.prepare(`INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES('protection','',?,?,?,?,?)
@@ -242,6 +247,15 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
       check(snapshot?.mode==='live'&&snapshot.coherent===true&&snapshot.account?.id===accountId&&Number.isFinite(captured)&&captured<=at&&at<captured+10000&&Array.isArray(snapshot.positions));
       const held=snapshot.positions.filter(position=>position.symbol===p.payload.order.symbol);check(held.length<=1);
       if(held.length===0||units(held[0].qty)===0n)await store.retire(p,{reason:'VERIFIED_FLAT_POSITION'});
+      // The owner cancelled this stop themselves, in this app, and an operator
+      // action records that they did. A cancelled stop is a DECISION, not an
+      // unresolved order: there is no doubt about what sits at the broker, and
+      // the position shows "No stop" wherever it appears. Leaving the parent
+      // open instead held protectionReady false and froze every buy on the
+      // account -- the same deadlock NEE caused for nine days, reached this
+      // time by pressing the Cancel button. Retiring it changes no position and
+      // places no order; it only stops a settled question blocking new ones.
+      else if(await ownerCancelledProtection(p.id))await store.retire(p,{reason:'OWNER_CANCELLED_PROTECTION'});
      }
     }
     if(child&&workKind)await db.prepare('INSERT INTO trade_protection_work(account_id,last_kind,updated_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET last_kind=excluded.last_kind,updated_at=excluded.updated_at WHERE updated_at<=excluded.updated_at').bind(accountId,workKind,clock()).run();

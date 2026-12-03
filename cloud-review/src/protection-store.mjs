@@ -172,7 +172,11 @@ export function createProtectionStore(db,{accountId,owner='owner',now=()=>Date.n
       return row?child({...row,parent_payload_hash:item.parentPayloadHash}):read(id);
     },
     async retire(input,{reason='REVIEWED_RANGE_SOLD'}={}){
-      if(!['REVIEWED_RANGE_SOLD','VERIFIED_FLAT_POSITION'].includes(reason))fail(400,'Invalid protection retirement reason.');
+      // OWNER_CANCELLED_PROTECTION closes a range the owner deliberately left
+      // unprotected by cancelling its stop in this app. It is the only reason
+      // that retires a range whose shares are STILL HELD, which is why it must
+      // be established by a recorded operator action and never inferred.
+      if(!['REVIEWED_RANGE_SOLD','VERIFIED_FLAT_POSITION','OWNER_CANCELLED_PROTECTION'].includes(reason))fail(400,'Invalid protection retirement reason.');
       if(input?.owner!==owner||input?.accountId!==accountId||input?.mode!=='live')return false;
       const item=await readParent(input.id);
       if(!item)return false;

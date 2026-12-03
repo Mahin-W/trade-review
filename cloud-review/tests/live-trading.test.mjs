@@ -805,10 +805,16 @@ test('protective cancellation is separately owner-bound, one-shot and not confir
   assert.deepEqual(result.cancel,{requested:true,confirmed:false});await h.service().cancelProtection(first.intent.id,input);assert.equal(h.calls.filter(c=>c.method==='DELETE').length,1);
   const brokerStop=h.state.sent.get(child.clientOrderId);Object.assign(brokerStop,{status:'canceled'});h.state.orders=[];h.state.now++;
   result=await h.service().cancelProtection(first.intent.id,input);assert.equal(result.cancel.confirmed,true);assert.equal(result.trading.protectionReady,false);
-  // Cancellation alone leaves the held share unresolved; it never mints a replacement.
-  await h.service().maintainProtection();assert.equal((await h.service().status()).unresolvedProtection,1);assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+  // Cancellation never mints a replacement: the share stays unprotected, which
+  // is what the owner asked for. It no longer stays UNRESOLVED either -- a
+  // recorded owner cancellation retires the range on a later cycle, so a
+  // deliberate choice cannot freeze every buy on the account. See 'a stop the
+  // owner cancelled stops blocking buys, without touching the position'.
+  await h.service().maintainProtection();assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
   h.state.positions=[];h.state.now++;assert.equal((await h.service().maintainProtection()).healthy,true);
-  assert.equal((await h.db.prepare('SELECT reason FROM trade_protection_retirements').first()).reason,'VERIFIED_FLAT_POSITION');
+  // The owner's cancellation came first, so that is what retired the range --
+  // the later flat exit finds nothing left to close.
+  assert.equal((await h.db.prepare('SELECT reason FROM trade_protection_retirements').first()).reason,'OWNER_CANCELLED_PROTECTION');
  }finally{h.close();}
 });
 
@@ -1159,4 +1165,95 @@ test('a sell beyond the free remainder is still refused, and a resting order sti
   assert.equal(over.calls.some(call=>call.method==='POST'&&String(call.path).includes('/v2/orders')),false,
    'and nothing reached the broker');
  } finally { over.close?.(); }
+});
+
+test('a stop the owner cancelled stops blocking buys, without touching the position',async()=>{
+ // Cancelling a stop left its parent open forever, so protectionReady stayed
+ // false and every buy on the account was refused at drafting. AMZN and MRK
+ // froze the desk that way for a full session: three research runs completed
+ // and produced zero cards, with 61% of the account sitting in cash.
+ const h=harness();try{
+  await h.service().activate();
+  const first=await h.service().create(payload());
+  const submitted=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});
+  h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];
+  await h.service().reconcileAll();
+  const child=(await h.service().maintainProtection()).protection;
+  const input={payloadHash:first.intent.payloadHash,protectionId:child.id};
+  await h.service().cancelProtection(first.intent.id,input);
+  Object.assign(h.state.sent.get(child.clientOrderId),{status:'canceled'});h.state.orders=[];h.state.now++;
+  const cancelled=await h.service().cancelProtection(first.intent.id,input);
+  assert.equal(cancelled.cancel.confirmed,true);
+  assert.equal(cancelled.trading.protectionReady,false,'immediately after cancelling, coverage is genuinely unresolved');
+  // The scheduler then settles it: the owner decided, and the decision is
+  // recorded, so the parent retires. The share is still held and still
+  // unprotected -- that stays visible, it simply no longer freezes buying.
+  // The scheduler does one bounded unit per run and alternates between
+  // reconciling and settling ranges, so this takes a cycle or two -- minutes
+  // in production, where it runs every five.
+  let after=null;
+  for(let cycle=0;cycle<6&&!(after?.healthy);cycle++){h.state.now+=120000;after=await h.service().maintainProtection();}
+  assert.equal(after.healthy,true,'coverage resolves without the position changing');
+  assert.equal((await h.service().status()).unresolvedProtection,0);
+  assert.equal((await h.service().status()).protectionReady,true,'so buys are admissible again');
+  assert.deepEqual(h.state.positions,[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}],'and nothing was sold');
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1,'no replacement stop was minted');
+  const retirement=await h.db.prepare('SELECT reason FROM trade_protection_retirements').first();
+  assert.equal(retirement.reason,'OWNER_CANCELLED_PROTECTION','and the reason records that the owner chose it');
+ }finally{h.close();}
+});
+
+test('a range whose stop simply filled still retires as a verified flat position',async()=>{
+ // The owner-cancellation rule must not swallow the ordinary case: a stop that
+ // sold the shares retires because the position is gone, with no operator
+ // action involved and nothing to infer from.
+ const h=harness();try{
+  await h.service().activate();
+  const first=await h.service().create(payload());
+  const submitted=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});
+  h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];
+  await h.service().reconcileAll();
+  const child=(await h.service().maintainProtection()).protection;
+  // The stop triggers and sells the share; the owner cancelled nothing.
+  Object.assign(h.state.sent.get(child.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'95'});
+  h.state.orders=[];h.state.positions=[];h.state.now++;
+  let healthy=false;
+  for(let cycle=0;cycle<6&&!healthy;cycle++){h.state.now+=120000;healthy=(await h.service().maintainProtection()).healthy;}
+  assert.equal(healthy,true);
+  // However this range closes, it must never be recorded as a choice the owner
+  // made: no operator action exists, so there is nothing to infer one from.
+  const rows=(await h.db.prepare('SELECT reason FROM trade_protection_retirements').all()).results;
+  assert.equal(rows.some(row=>row.reason==='OWNER_CANCELLED_PROTECTION'),false,JSON.stringify(rows));
+ }finally{h.close();}
+});
+
+test('a stop cancelled by anything but the owner stays unresolved, and still blocks buys',async()=>{
+ // The whole justification for retiring a held, unprotected range is that the
+ // owner chose it and the choice is recorded. A stop the BROKER cancelled is
+ // the opposite: nobody decided, protection failed, and the block is doing its
+ // job. Nothing may infer a decision from the cancelled state alone, and no
+ // other operator action may stand in for one.
+ for(const unrelated of [null,'acknowledge_discrepancy']){
+  const h=harness();try{
+   await h.service().activate();
+   const first=await h.service().create(payload());
+   const submitted=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+   Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});
+   h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];
+   await h.service().reconcileAll();
+   const child=(await h.service().maintainProtection()).protection;
+   // Cancelled at the broker, with no cancel_protection action anywhere.
+   Object.assign(h.state.sent.get(child.clientOrderId),{status:'canceled'});h.state.orders=[];
+   if(unrelated)await h.db.prepare('INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at) VALUES(?,?,?,?,?,?,?,?)')
+    .bind('x:'+first.intent.id,'live-account','owner',first.intent.id,unrelated,'unrelated',first.intent.payloadHash,new Date().toISOString()).run();
+   for(let cycle=0;cycle<6;cycle++){h.state.now+=120000;await h.service().maintainProtection();}
+   const status=await h.service().status();
+   assert.equal(status.protectionReady,false,`${unrelated??'no action'}: an unchosen cancellation must not clear the block`);
+   assert.equal(status.unresolvedProtection,1);
+   const rows=(await h.db.prepare('SELECT reason FROM trade_protection_retirements').all()).results;
+   assert.equal(rows.some(row=>row.reason==='OWNER_CANCELLED_PROTECTION'),false,JSON.stringify(rows));
+  }finally{h.close();}
+ }
 });
