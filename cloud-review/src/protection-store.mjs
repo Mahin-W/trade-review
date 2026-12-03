@@ -176,7 +176,7 @@ export function createProtectionStore(db,{accountId,owner='owner',now=()=>Date.n
       // unprotected by cancelling its stop in this app. It is the only reason
       // that retires a range whose shares are STILL HELD, which is why it must
       // be established by a recorded operator action and never inferred.
-      if(!['REVIEWED_RANGE_SOLD','VERIFIED_FLAT_POSITION','OWNER_CANCELLED_PROTECTION'].includes(reason))fail(400,'Invalid protection retirement reason.');
+      if(!['REVIEWED_RANGE_SOLD','VERIFIED_FLAT_POSITION','OWNER_CANCELLED_PROTECTION','OWNER_OVERRODE_BLOCK'].includes(reason))fail(400,'Invalid protection retirement reason.');
       if(input?.owner!==owner||input?.accountId!==accountId||input?.mode!=='live')return false;
       const item=await readParent(input.id);
       if(!item)return false;

@@ -80,7 +80,16 @@ self.addEventListener('push', (event) => {
   const [kind,id]=choices.length===1&&(!protective||protectionId)?choices[0]:[null,null];
   const url = kind === 'protection' ? `/?trade=${encodeURIComponent(tradeId)}` : kind ? `/?${kind}=${encodeURIComponent(id)}` : '/';
   const healthLabel = healthLabels.get(payload.healthComponent);
-  const healthBody = healthLabel
+  // Protective coverage is the one check that stops the account trading, so its
+  // alert has to say that. "Protective stops: attention required" was true and
+  // useless: the owner had no way to know buying had stopped until they noticed
+  // a session produce no cards at all.
+  const protectionHealth = payload.healthComponent === 'protection';
+  const healthBody = protectionHealth
+    ? (payload.healthState === 'recovered'
+      ? 'Buys resumed. Protective coverage is complete again.'
+      : 'BUYS STOPPED: a holding has no working protective stop, so no new order can be proposed. Open Status & Alerts to restore a stop or override the block.')
+    : healthLabel
     ? `${healthLabel}: ${payload.healthState === 'recovered' ? 'recovered' : 'attention required'}. Open Trade Review to check current health.`
     : `An operational check ${payload.healthState === 'recovered' ? 'recovered' : 'needs attention'}. Open Trade Review to check current health.`;
   const work=pushTail.then(async () => {

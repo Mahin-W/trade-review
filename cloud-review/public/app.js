@@ -2409,7 +2409,18 @@ function renderTrades() {
     }
 
     if(trading.monitoringReady===false)status.append(element('p','tiny-note','Order reconciliation is not current. New orders are blocked; monitoring or a read-only order check can restore readiness.'));
-    if(trading.protectionReady===false)status.append(element('p','tiny-note','New buys are blocked until protective-stop monitoring and coverage are verified. Existing approved stops can still execute.'));
+    if(trading.protectionReady===false){
+      status.append(element('p','message message-error','Buys stopped. A holding has no working protective stop, so no new order can be proposed. Existing approved stops can still execute, and selling is unaffected.'));
+      // The block is a safety default, not a verdict. Whatever caused it -- a
+      // stop you cancelled, one the broker killed, a lookup that never
+      // resolved -- you must be able to accept the risk and keep trading
+      // without being forced to sell a position to get there.
+      const override=element('button','button button-secondary','Override: buy anyway');
+      override.type='button';override.id='protection-override';
+      override.disabled=!tradeAvailable()||state.busy||state.loading||state.authBusy;
+      override.addEventListener('click',()=>void overrideProtectionBlock());
+      status.append(override,element('p','tiny-note','Overriding records your decision and clears the block for the holdings it names. It places no order and creates no stop: those positions stay unprotected until you add one.'));
+    }
   }
   const protection=$('protection-coverage');protection.replaceChildren();
   if(verified&&state.protection){
@@ -2911,6 +2922,25 @@ function renderTicketPreview(){
     host.append(element('p','tiny-note','“Most you can lose” assumes the stop fills exactly at its trigger. A triggered stop becomes a market sell, so the real fill can be worse.'));
   host.append(element('p','tiny-note','Arithmetic only. Nothing here reserves cash, checks a quote or sends an order.'));
 }
+// The owner accepting an unprotected position, explicitly, rather than being
+// locked out of their own account until they sell something.
+async function overrideProtectionBlock(){
+  if(!tradeAvailable()||state.busy||state.loading||state.authBusy)return;
+  if(!confirm('Buy with an unprotected holding?\n\nThis clears the block and records that you accepted the risk. It places no order and creates no protective stop.'))return;
+  state.busy=true;notify('');notify('',true);updateControls();
+  try{
+    const result=await api('/api/trading/protection-override',{acknowledge:true});
+    if(result?.trading)state.trading=result.trading;
+    const cleared=Array.isArray(result?.cleared)?result.cleared:[];
+    const held=Array.isArray(result?.held)?result.held:[];
+    notify(cleared.length
+      ? `Block cleared for ${cleared.join(', ')}. ${held.length?`${held.join(', ')} could not be cleared: a stop may still be live at the broker, so check it there first.`:'Those holdings remain unprotected.'}`
+      : held.length?`Nothing was cleared. ${held.join(', ')} may still have a live stop at the broker; resolve it there or cancel it here first.`
+      :'There was no protection block to clear.');
+  }catch(error){notify(error.message,true);}
+  finally{state.busy=false;await load();}
+}
+
 function updateControls() {
   $('refresh').disabled = state.loading || state.busy || state.authBusy;
   renderTopbar();

@@ -150,6 +150,38 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   return {intent,protection:safeChild(child),cancel:{requested:Boolean(claimed),confirmed:child.state==='CANCELED'},trading:await status()};
  }
  function safeChild(c){return Object.fromEntries(['id','parentId','parentPayloadHash','symbol','qty','stopPrice','takeProfitPrice','state','filledQty','filledAveragePrice','lastFillAt','reservedQty','brokerStatus','reason','createdAt','updatedAt','dispatchStartedAt'].map(k=>[k,c[k]]));}
+ // The protection block is a safety default, not a verdict. Any cause can
+ // trigger it -- a cancelled stop, a broker rejection, a lookup that never
+ // resolved -- and while it holds, NOTHING can be bought on the account. The
+ // owner must be able to say "I know, these shares are unprotected, let me
+ // trade anyway" without being forced to sell a position to get there. It
+ // retires only ranges whose children are all terminal, because a range whose
+ // stop may still be live at the broker is not a thing to quietly forget; the
+ // caller is told exactly what was cleared and what was not.
+ async function overrideProtectionBlock(input){
+  if(!input||Object.keys(input).sort().join(',')!=='acknowledge'||input.acknowledge!==true)fail('INVALID_REQUEST',400);
+  await requireEnabled();
+  const coordinator=protectionCoordinator();
+  const parents=await coordinator.store.listParents(),children=await coordinator.store.list();
+  const TERMINAL_STATES=new Set(['FILLED','CANCELED','EXPIRED','REJECTED']);
+  const unresolved=parents.filter(p=>{
+   const rows=children.filter(c=>c.parentId===p.id);
+   const covered=rows.filter(c=>['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(c.state)).reduce((n,c)=>n+Number(c.qty)-Number(c.filledQty),0);
+   return covered!==Math.floor(Number(p.filledQty));
+  });
+  const cleared=[],held=[];
+  for(const p of unresolved){
+   const rows=children.filter(c=>c.parentId===p.id);
+   const symbol=p.payload.order.symbol;
+   if(rows.length&&rows.every(c=>TERMINAL_STATES.has(c.state))){
+    await env.DB.prepare('INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING')
+     .bind('override-protection:'+p.id,env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER,p.id,'override_protection_block','Owner accepted an unprotected position to resume buying.',p.payloadHash,new Date(time()).toISOString()).run();
+    if(await coordinator.store.retire(p,{reason:'OWNER_OVERRODE_BLOCK'}))cleared.push(symbol);else held.push(symbol);
+   } else held.push(symbol);
+  }
+  await coordinator.maintain().catch(()=>{});
+  return {cleared,held,trading:await status()};
+ }
  async function status(){
   const at=time(),blockReasons=gates(at);let requiresCashOnlyActivation=true,critical={monitoringReady:false,paused:false,executionDiscrepancy:false},protection={protectionReady:false,unresolvedProtection:0};
   if(configured()){
@@ -557,5 +589,5 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   }catch{return intents.map(intent=>({...intent,origin:null}));}
  }
  const ownerResult=operation=>async(...args)=>{const result=await operation(...args);if(!result?.intent)return result;return {...result,intent:(await withOrigins([result.intent]))[0]};};
- return {status,activate,list,create:ownerResult(create),decide:ownerResult(decide),reconcileAll,reconcile:ownerResult(reconcile),recover:ownerResult(recover),cancel:ownerResult(cancel),cancelProtection:ownerResult(cancelProtection),maintainProtection,pause,context};
+ return {status,activate,list,create:ownerResult(create),decide:ownerResult(decide),reconcileAll,reconcile:ownerResult(reconcile),recover:ownerResult(recover),cancel:ownerResult(cancel),cancelProtection:ownerResult(cancelProtection),overrideProtectionBlock:ownerResult(overrideProtectionBlock),maintainProtection,pause,context};
 }

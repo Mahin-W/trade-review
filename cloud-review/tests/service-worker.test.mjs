@@ -202,3 +202,22 @@ test('invalid or ambiguous protective payloads cannot claim a parent order stage
   assert.doesNotMatch(n.options.body,/filled|accepted|SECRET_|ready for review/);
  }
 });
+
+test('a protection alert says buying has stopped, because that is what it means',async()=>{
+ // "Protective stops: attention required" was true and useless. The owner had
+ // no way to know the account had stopped buying until they noticed a whole
+ // session produce no cards, and this is the one check that halts trading.
+ const h=await harness();
+ const id='11111111-1111-4111-8111-111111111111';
+ await h.fire('push',{data:{json:()=>({healthAlertId:id,healthComponent:'protection',healthState:'problem'})}});
+ const blocked=h.notifications.at(-1);
+ assert.match(blocked.options.body,/BUYS STOPPED/);
+ assert.match(blocked.options.body,/no new order can be proposed/);
+ assert.match(blocked.options.body,/override the block/,'and it points at the control that fixes it');
+ await h.fire('push',{data:{json:()=>({healthAlertId:id,healthComponent:'protection',healthState:'recovered'})}});
+ assert.match(h.notifications.at(-1).options.body,/Buys resumed/);
+ // Every other component keeps its ordinary wording.
+ await h.fire('push',{data:{json:()=>({healthAlertId:id,healthComponent:'quotes',healthState:'problem'})}});
+ assert.match(h.notifications.at(-1).options.body,/attention required/);
+ assert.doesNotMatch(h.notifications.at(-1).options.body,/BUYS STOPPED/);
+});

@@ -1257,3 +1257,64 @@ test('a stop cancelled by anything but the owner stays unresolved, and still blo
   }finally{h.close();}
  }
 });
+
+test('the owner can override a protection block without selling anything',async()=>{
+ // Whatever stopped the buys, the owner must be able to accept the risk and
+ // keep trading. Being locked out of your own account until you sell a
+ // position is not a safety property, it is a trap.
+ const h=harness();try{
+  await h.service().activate();
+  const first=await h.service().create(payload());
+  const submitted=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});
+  h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];
+  await h.service().reconcileAll();
+  const child=(await h.service().maintainProtection()).protection;
+  // The BROKER cancelled it -- nobody chose this, so it blocks, as it should.
+  Object.assign(h.state.sent.get(child.clientOrderId),{status:'canceled'});h.state.orders=[];h.state.now++;
+  await h.service().maintainProtection();
+  assert.equal((await h.service().status()).protectionReady,false,'the block is real before the override');
+  const posts=h.calls.filter(c=>c.method==='POST').length;
+  const result=await h.service().overrideProtectionBlock({acknowledge:true});
+  assert.deepEqual(result.cleared,['AAPL']);
+  assert.deepEqual(result.held,[]);
+  assert.equal(result.trading.protectionReady,true,'buys are admissible again');
+  assert.deepEqual(h.state.positions,[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}],'nothing was sold');
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,posts,'and no order was placed');
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1,'no replacement stop was minted either');
+  // The decision is recorded, with the reason naming it as an override.
+  const action=await h.db.prepare("SELECT action FROM trade_operator_actions WHERE action='override_protection_block'").first();
+  assert.ok(action,'the override is an auditable operator action');
+  const retirement=await h.db.prepare('SELECT reason FROM trade_protection_retirements').first();
+  assert.equal(retirement.reason,'OWNER_OVERRODE_BLOCK');
+ }finally{h.close();}
+});
+
+test('an override refuses a range whose stop may still be live at the broker',async()=>{
+ // A child in UNKNOWN might be a working stop nobody can see. Retiring it would
+ // quietly forget an order that can still sell the shares, so the override
+ // leaves it alone and says so instead of pretending it cleared.
+ const h=harness();try{
+  await h.service().activate();
+  const first=await h.service().create(payload());
+  const submitted=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});
+  h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];
+  await h.service().reconcileAll();
+  const child=(await h.service().maintainProtection()).protection;
+  await h.db.prepare("UPDATE trade_protective_orders SET state='UNKNOWN' WHERE id=?").bind(child.id).run();
+  const result=await h.service().overrideProtectionBlock({acknowledge:true});
+  assert.deepEqual(result.cleared,[]);
+  assert.deepEqual(result.held,['AAPL']);
+  const retirement=await h.db.prepare('SELECT reason FROM trade_protection_retirements').first();
+  assert.equal(retirement,null,'nothing was retired behind an order that may still exist');
+ }finally{h.close();}
+});
+
+test('an override needs an explicit acknowledgement, and is owner-only',async()=>{
+ const h=harness();try{
+  await h.service().activate();
+  for(const bad of [{},{acknowledge:false},{acknowledge:'yes'},{acknowledge:true,extra:1}])
+   await assert.rejects(h.service().overrideProtectionBlock(bad),error=>error.code==='INVALID_REQUEST');
+ }finally{h.close();}
+});
