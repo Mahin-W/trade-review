@@ -1050,8 +1050,11 @@ function validOwnerQuotes(value,symbols){
   return true;
 }
 function pendingQuoteSymbols(){
-  return [...new Set((state.intents??[]).filter(intent=>tradeStatus(intent)==='PENDING')
-    .map(intent=>intent.payload?.order?.symbol).filter(symbol=>typeof symbol==='string'))].sort().slice(0,8);
+  const ticket=$('trade-symbol').value.trim().toUpperCase();
+  const symbols=(state.intents??[]).filter(intent=>tradeStatus(intent)==='PENDING')
+    .map(intent=>intent.payload?.order?.symbol).filter(symbol=>typeof symbol==='string');
+  if(/^[A-Z][A-Z0-9.-]{0,14}$/.test(ticket))symbols.push(ticket);
+  return [...new Set(symbols)].sort().slice(0,8);
 }
 // One display read per desk refresh, only while something is actually waiting
 // on a decision. The free data plan has a request budget, so this never polls
@@ -1849,6 +1852,12 @@ function approveBlockReason(intent){
  if(intent.policyVersion!==state.trading.policyVersion)return 'Trading rules changed after this card was created, so it can only be declined.';
  if(!state.trading.enabled)return state.trading.blockReasons?.length?`Live submissions are blocked: ${state.trading.blockReasons.join(' ')}`:'Live submissions are blocked.';
  if(!approvedProtectionTerms(intent))return 'The reviewed protective stop terms are not valid for this buy.';
+ // The server refuses a buy while any held position is unprotected, so say so
+ // here instead of letting the owner press Approve and meet the refusal. A
+ // just-filled buy clears on its own once its stop is live, usually within a
+ // few minutes; anything else needs the override in Status & Alerts.
+ if(intent.payload.order.side==='buy'&&state.trading.protectionReady===false)
+  return 'a holding has no working protective stop yet, so no buy can be sent. This clears on its own once the stop is live — usually a few minutes after a buy fills. To buy without waiting, use Override in Status & Alerts.';
  const expiry=restingExpiryBlockReason(intent);if(expiry)return expiry;
  if(!currentTradeEvidence(intent)){
   const e=intent.evidence;
@@ -1940,7 +1949,29 @@ function retryBlockedTrade(intent){
   $('trade-analysis-risk').value=intent.payload.risk??'';
   if(source){$('trade-analysis-source-title').value=source.title??'';$('trade-analysis-source-url').value=source.url??'';}
   $('trade-limit').focus();$('trade-limit').select?.();
-  notify(`Fresh ${order.side} review prepared for ${order.qty} ${order.symbol} at ${order.limitPrice}. ${intent.reason==='PRICE_MOVED'?'The quote moved past that limit last time, so adjust it for the current market. ':''}Check the limit, then create the review. Nothing has been sent, and the new card still needs your approval.`);
+  renderTicketPreview();renderTicketQuote();
+  // "Retry with fresh data" refetched the quote and then copied the exact limit
+  // that had just been refused, so a PRICE_MOVED card failed again on every
+  // retry. Fresh data has to mean a fresh PRICE: repriced off the current book
+  // with the same margin a drafted card gets.
+  void (async()=>{
+    await loadQuotes();
+    const quote=state.quotes?.data?.quotes?.[order.symbol];
+    if(state.busy||state.loading||$('trade-symbol').value.trim().toUpperCase()!==order.symbol)return;
+    if(quote?.status!=='available'){
+      renderTicketQuote();
+      notify(`Fresh ${order.side} review prepared for ${order.qty} ${order.symbol}. No live quote is available right now, so the limit is still the one that was refused — set it against the market before creating the review.`,true);
+      return;
+    }
+    const repriced=bufferedLimit(order.side,Number(quote.bid),Number(quote.ask));
+    if(repriced)$('trade-limit').value=repriced;
+    renderTicketPreview();renderTicketQuote();
+    const stop=Number(intent.payload.protection?.stopPrice);
+    const stopStale=order.side==='buy'&&Number.isFinite(stop)&&stop>0&&stop>=Number(quote.bid);
+    notify(`Fresh ${order.side} review prepared for ${order.qty} ${order.symbol}, repriced to ${usd(repriced??order.limitPrice)} off the current ${order.side==='buy'?'ask':'bid'} ${usd(order.side==='buy'?quote.ask:quote.bid)}.`
+      +(stopStale?` Your ${usd(intent.payload.protection.stopPrice)} stop is no longer below the bid, so it must be lowered before this can be created.`:'')
+      +' Nothing has been sent, and the new card still needs your approval.',stopStale);
+  })();
 }
 function localPreflightRecord(intent) {
   // This held a third copy of the reason list, and a shorter one than the
@@ -2031,8 +2062,12 @@ function updateTradeControls() {
   $('trading-pause').disabled = !canEdit;
   document.querySelectorAll('.trade-actions button').forEach(button => {
     const intent = state.intents.find(item => item.id === button.dataset.intentId);
+    // One source for both: the button's enabled state and the note under it are
+    // the same question, and keeping two lists of reasons meant adding one to
+    // the note left the button live, so the owner could press Approve and meet
+    // a refusal the card had already explained.
     button.disabled = !canEdit || !intent || tradeStatus(intent) !== 'PENDING'
-      || (button.dataset.decision === 'approve' && (!currentTradingPolicy() || !state.trading.enabled || intent.policyVersion !== state.trading.policyVersion || !currentTradeEvidence(intent) || !approvedProtectionTerms(intent) || restingExpiryBlockReason(intent) !== null));
+      || (button.dataset.decision === 'approve' && Boolean(approveBlockReason(intent)));
     // While the decision is in flight the button says what is happening rather
     // than going quietly grey with its original label still on it.
     const sending = state.deciding?.id === button.dataset.intentId && state.deciding?.decision === button.dataset.decision;
@@ -2941,12 +2976,66 @@ async function overrideProtectionBlock(){
   finally{state.busy=false;await load();}
 }
 
+// The live book, on the screen where the owner types a limit. Without it they
+// were pricing from a number they could not see, and the server requires the
+// limit to be marketable at that instant: a buy needs ask <= limit, a sell
+// needs bid >= limit. Every refusal today came from that gap.
+const LIMIT_BUFFER_PERCENT=0.20;
+function bufferedLimit(side,bid,ask){
+  const touch=side==='buy'?ask:bid;
+  if(!Number.isFinite(touch)||touch<=0)return null;
+  const margin=Math.max(0.01,touch*LIMIT_BUFFER_PERCENT/100);
+  const raw=side==='buy'?touch+margin:touch-margin;
+  if(!(raw>0))return null;
+  // Round the way the side needs: up for a buy, down for a sell, so rounding
+  // can never push the limit back inside the quote it was meant to clear.
+  const places=raw>=1?2:4,factor=10**places;
+  return ((side==='buy'?Math.ceil(raw*factor):Math.floor(raw*factor))/factor).toFixed(places);
+}
+function renderTicketQuote(){
+  const host=$('ticket-quote');if(!host)return;
+  host.replaceChildren();
+  const symbol=$('trade-symbol').value.trim().toUpperCase(),side=$('trade-side').value;
+  if(!/^[A-Z][A-Z0-9.-]{0,14}$/.test(symbol))return;
+  const quote=state.quotes?.data?.quotes?.[symbol];
+  if(!quote||quote.status!=='available'){
+    host.append(element('p','tiny-note',`No usable quote for ${symbol} yet. The limit is still checked against the live book when the card is saved.`));
+    return;
+  }
+  const row=element('div','ticket-quote-row');
+  for(const [label,value] of [['Bid',usd(quote.bid)],['Ask',usd(quote.ask)],['Spread',usd(quote.spread)]]){
+    const cell=element('span','ticket-quote-cell');
+    cell.append(element('span','ticket-quote-label',label),element('span','ticket-quote-value',value));
+    row.append(cell);
+  }
+  host.append(row);
+  if(!side){host.append(element('p','tiny-note','Choose a side to price this against the book.'));return;}
+  const suggested=bufferedLimit(side,Number(quote.bid),Number(quote.ask));
+  if(suggested){
+    const apply=element('button','button button-secondary ticket-quote-apply',
+      `Use ${side==='buy'?'ask':'bid'} ${usd(suggested)}`);
+    apply.type='button';
+    apply.addEventListener('click',()=>{$('trade-limit').value=suggested;renderTicketPreview();renderTicketQuote();});
+    host.append(apply);
+    host.append(element('p','tiny-note',`${side==='buy'?'Ask':'Bid'} ${usd(side==='buy'?quote.ask:quote.bid)} plus a ${LIMIT_BUFFER_PERCENT}% margin, so a tick against you does not refuse the order. A marketable limit fills at the opposing quote, not at your limit.`));
+  }
+  const typed=Number($('trade-limit').value.trim());
+  if(Number.isFinite(typed)&&typed>0){
+    const marketable=side==='buy'?typed>=Number(quote.ask):typed<=Number(quote.bid);
+    host.append(element('p',`ticket-quote-verdict ${marketable?'is-positive':'is-negative'}`,marketable
+      ?`Marketable now: ${usd(typed)} is ${side==='buy'?'at or above the ask':'at or below the bid'}.`
+      :`NOT marketable: ${usd(typed)} is ${side==='buy'?'below the ask':'above the bid'}, so saving this card will be refused.`));
+  }
+  host.append(element('p','tiny-note',`Observed ${readableTime(quote.observedAt)}. The book moves; the card is checked again when it is saved and again when you approve it.`));
+}
+
 function updateControls() {
   $('refresh').disabled = state.loading || state.busy || state.authBusy;
   renderTopbar();
   renderRailMeta();
   renderBackControl();
   renderTicketPreview();
+  renderTicketQuote();
   updateNotificationState();
   updateAuthControls();
   updateTradeControls();
@@ -3256,7 +3345,9 @@ $('recover-passkey').addEventListener('click', () => void recoverPasskey());
 $('setup-code').addEventListener('input', updateAuthControls);
 // The read-out has to follow the fields as they are typed, not only a refresh.
 for(const field of ['symbol','side','qty','limit','stop'])
-  for(const event of ['input','change'])$('trade-'+field).addEventListener(event,renderTicketPreview);
+  for(const event of ['input','change'])$('trade-'+field).addEventListener(event,()=>{renderTicketPreview();renderTicketQuote();});
+// A new symbol needs its own book, so the ticket asks for one as it is typed.
+for(const event of ['input','change'])$('trade-symbol').addEventListener(event,()=>void loadQuotes());
 $('setup-code').addEventListener('keydown', (event) => {
   if (event.key === 'Enter') { event.preventDefault(); void authenticate(true); }
 });

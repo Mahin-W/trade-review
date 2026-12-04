@@ -708,3 +708,13 @@ body:has(#desk-rail:not([hidden])) .wordmark{display:none}
 .research-index-slot{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .holding-period-detail{margin:10px 0 0;font-size:12.5px;font-variant-numeric:tabular-nums}
 .holding-chart-unavailable{color:#5a6474}
+/* The live book on the ticket. The owner was typing a limit against a price
+   that was nowhere on the screen, and every refusal today came from that gap. */
+.ticket-quote{margin-top:10px;padding:12px 14px;background:var(--input);border:1px solid #1e242d;border-radius:11px}
+.ticket-quote-row{display:flex;flex-wrap:wrap;gap:18px;font-variant-numeric:tabular-nums}
+.ticket-quote-cell{display:flex;flex-direction:column;gap:2px}
+.ticket-quote-label{font-size:11px;color:var(--muted)}
+.ticket-quote-value{font-size:16px;font-weight:600;white-space:nowrap}
+.ticket-quote-apply{margin-top:12px;min-height:38px;padding:8px 12px;font-size:12.5px;white-space:nowrap}
+.ticket-quote-verdict{margin:10px 0 0;font-size:12.5px;line-height:1.6;font-weight:600}
+.ticket-quote .tiny-note{margin-top:8px}

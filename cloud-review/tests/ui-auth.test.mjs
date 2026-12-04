@@ -3041,3 +3041,70 @@ test('a routine refresh does not tear down the chart the owner is reading',async
  holdingToggle(h).events.get('click')();await h.settle();
  assert.equal(h.run("state.holdingViews.AAPL?.chartHost?.sentinel??'rebuilt'"),'rebuilt','and coming back builds a fresh one');
 });
+
+test('a buy cannot be approved while a holding is unprotected, and the card says why',async()=>{
+ // The server refuses this, so the button must not offer it. Pressing Approve
+ // and meeting a refusal is how a card gets burned: by the time the block
+ // clears, the quote has moved and the retry fails for a different reason.
+ const buy=tradeIntent({payload:{...tradeIntent().payload,
+  order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.00',timeInForce:'day'},
+  protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}});
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[buy],trading:tradingStatus({protectionReady:false})});
+ const approve=h.tradeButtons().find(button=>button.dataset.decision==='approve');
+ assert.equal(approve.disabled,true,'the approve button is not offered');
+ const note=tradeNodes(h).map(node=>node.textContent).join(' ');
+ assert.match(note,/no working protective stop yet, so no buy can be sent/);
+ assert.match(note,/clears on its own/,'and says the wait is finite');
+ assert.match(note,/Override in Status & Alerts/,'and names the way out for someone who will not wait');
+ // Declining is always available: nothing about protection stops you saying no.
+ assert.equal(h.tradeButtons().find(button=>button.dataset.decision==='decline').disabled,false);
+});
+
+test('a sell is unaffected by a protection block, because only buys add exposure',async()=>{
+ const sell=tradeIntent({payload:{...tradeIntent().payload,
+  order:{symbol:'AAPL',side:'sell',qty:'1',limitPrice:'100.00',timeInForce:'day'}}});
+ delete sell.payload.protection;
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[sell],trading:tradingStatus({protectionReady:false})});
+ const approve=h.tradeButtons().find(button=>button.dataset.decision==='approve');
+ assert.equal(approve.disabled,false,'selling out of an unprotected position is exactly what should stay possible');
+});
+
+test('"retry with fresh data" reprices off the live book instead of reusing the refused limit',async()=>{
+ // It refetched the quote and then copied the exact limit that had just been
+ // refused, so a PRICE_MOVED card failed again on every single retry.
+ const at=new Date().toISOString();
+ const blocked=tradeIntent({state:'REJECTED',reason:'PRICE_MOVED',
+  payload:{...tradeIntent().payload,
+   order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'90.00',timeInForce:'day'},
+   protection:{type:'stop',stopPrice:'80.00',timeInForce:'gtc',extendedHours:false}}});
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[blocked],trading:tradingStatus(),
+  quotes:{schemaVersion:1,checkedAt:at,canExecute:false,feed:'iex',note:'Observed IEX quote for display.',
+   quotes:{AAPL:{bid:'99.90',ask:'100.10',spread:'0.20',observedAt:at,status:'available'}}}});
+ const retry=tradeNodes(h).find(node=>node.dataset?.retryBlocked==='1');
+ assert.ok(retry,'a refused card offers a retry');
+ retry.events.get('click')();await h.settle();
+ // 100.10 ask + max(1c, 0.20%) = 100.31, rounded UP so it cannot fall back in.
+ assert.equal(h.elements.get('trade-limit').value,'100.31','the limit comes from the current ask, not the refused one');
+ assert.notEqual(h.elements.get('trade-limit').value,'90.00');
+ assert.equal(h.elements.get('trade-symbol').value,'AAPL');
+ assert.equal(h.elements.get('trade-qty').value,'4');
+ assert.equal(h.requests.some(request=>request.method==='POST'),false,'repricing sends nothing');
+});
+
+test('a retry says so when there is no live book, rather than quietly reusing the refused price',async()=>{
+ const at=new Date().toISOString();
+ const blocked=tradeIntent({state:'REJECTED',reason:'PRICE_MOVED',
+  payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'90.00',timeInForce:'day'},
+   protection:{type:'stop',stopPrice:'80.00',timeInForce:'gtc',extendedHours:false}}});
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[blocked],trading:tradingStatus(),
+  quotes:{schemaVersion:1,checkedAt:at,canExecute:false,feed:'iex',note:'Observed IEX quote for display.',
+   quotes:{AAPL:{bid:null,ask:null,spread:null,observedAt:at,status:'unavailable'}}}});
+ tradeNodes(h).find(node=>node.dataset?.retryBlocked==='1').events.get('click')();await h.settle();
+ assert.equal(h.elements.get('trade-limit').value,'90.00','nothing is invented without a book');
+ assert.match(h.elements.get('error').textContent,/No live quote is available/);
+ assert.match(h.elements.get('error').textContent,/the limit is still the one that was refused/);
+});
