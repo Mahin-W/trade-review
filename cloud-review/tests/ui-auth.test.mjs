@@ -3061,6 +3061,73 @@ test('a buy cannot be approved while a holding is unprotected, and the card says
  assert.equal(h.tradeButtons().find(button=>button.dataset.decision==='decline').disabled,false);
 });
 
+const statusText=h=>descendants(h.elements.get('trading-status')).map(node=>node.textContent).join(' ');
+
+const restsUntil=new Date(Date.now()+3*86400000).toISOString();
+const restingBuy=(overrides={})=>tradeIntent({id:'7f1e0c3a-1111-4a22-8c44-aaaabbbbcccc',state:'ACKNOWLEDGED',
+ brokerOrderId:'broker-1',clientOrderId:'client-1',resting:true,
+ restUntil:restsUntil,
+ payload:{...tradeIntent().payload,restUntil:restsUntil,
+  order:{symbol:'AAPL',side:'buy',qty:'2',limitPrice:'90.00',timeInForce:'gtc'},
+  protection:{type:'stop',stopPrice:'80.00',timeInForce:'gtc',extendedHours:false}},...overrides});
+
+test('Status names the resting buys holding the cash, instead of only reporting what survived them',async()=>{
+ // The desk said "cash after the buffer is $14.67" and stopped there. Finding
+ // out that two of the owner's own approved orders were sitting on $715 took a
+ // database query, so a blocked buy read as a fault in the desk.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[restingBuy()],trading:tradingStatus(),quotes:ownerQuotes()});
+ const text=statusText(h);
+ assert.match(text,/\$180\.00 of your cash is reserved by 1 resting buy order\b/,'the total is stated');
+ assert.match(text,/cannot fund any other buy until they fill, expire, or you cancel them/);
+ assert.match(text,/AAPL: 2 @ \$90\.00 holds \$180\.00/,'and the order is named');
+ assert.match(text,/10\.1% below the ask/,'with how far it sits from the market');
+ assert.match(text,/Cancel it on its card in Proposals/,'and the way to free the cash');
+});
+
+test('a resting buy is priced even though it is not a pending card',async()=>{
+ // Without a quote the owner cannot tell a live bid from dead weight, which is
+ // the only question that matters about an order resting for days.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[restingBuy()],trading:tradingStatus(),quotes:ownerQuotes()});
+ assert.deepEqual(h.requests.filter(request=>request.path.startsWith('/api/quotes')).map(request=>request.path),
+  ['/api/quotes?symbols=AAPL'],'the resting symbol is quoted even with no pending card');
+ assert.doesNotMatch(statusText(h),/no live quote to compare/);
+});
+
+test('a partly filled resting buy reserves only the remainder',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[restingBuy({state:'PARTIALLY_FILLED',filledQty:0.5})],trading:tradingStatus(),quotes:ownerQuotes()});
+ assert.match(statusText(h),/\$135\.00 of your cash is reserved/,'1.5 unfilled shares at $90, not 2');
+});
+
+test('a resting SELL is not reported as holding cash, because it holds shares',async()=>{
+ const sell=restingBuy();
+ sell.payload.order={symbol:'AAPL',side:'sell',qty:'2',limitPrice:'110.00',timeInForce:'gtc'};
+ delete sell.payload.protection;
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[sell],trading:tradingStatus(),quotes:ownerQuotes()});
+ assert.doesNotMatch(statusText(h),/of your cash is reserved/);
+});
+
+test('a filled or cancelled resting buy reserves nothing',async()=>{
+ for(const state of ['FILLED','CANCELED','EXPIRED','PENDING']){
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+   intents:[restingBuy({state})],trading:tradingStatus(),quotes:ownerQuotes()});
+  assert.doesNotMatch(statusText(h),/of your cash is reserved/,`${state} holds no cash at the broker`);
+ }
+});
+
+test('a resting buy with no usable quote still reports the cash it holds',async()=>{
+ const at=new Date().toISOString();
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[restingBuy()],trading:tradingStatus(),
+  quotes:ownerQuotes({quotes:{AAPL:{bid:null,ask:null,spread:null,observedAt:at,status:'unavailable'}}})});
+ const text=statusText(h);
+ assert.match(text,/\$180\.00 of your cash is reserved/,'the reservation is arithmetic, not a quote');
+ assert.match(text,/no live quote to compare/,'and the missing comparison is admitted, not guessed');
+});
+
 test('a sell is unaffected by a protection block, because only buys add exposure',async()=>{
  const sell=tradeIntent({payload:{...tradeIntent().payload,
   order:{symbol:'AAPL',side:'sell',qty:'1',limitPrice:'100.00',timeInForce:'day'}}});

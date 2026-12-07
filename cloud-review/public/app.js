@@ -1051,10 +1051,38 @@ function validOwnerQuotes(value,symbols){
 }
 function pendingQuoteSymbols(){
   const ticket=$('trade-symbol').value.trim().toUpperCase();
-  const symbols=(state.intents??[]).filter(intent=>tradeStatus(intent)==='PENDING')
+  // A resting order waits days, so its own symbol is as worth pricing as a
+  // pending card's: the only way to tell a live bid from dead weight holding
+  // cash hostage is how far its limit sits from the market right now.
+  const symbols=(state.intents??[]).filter(intent=>tradeStatus(intent)==='PENDING'||openRestingBuy(intent))
     .map(intent=>intent.payload?.order?.symbol).filter(symbol=>typeof symbol==='string');
   if(/^[A-Z][A-Z0-9.-]{0,14}$/.test(ticket))symbols.push(ticket);
   return [...new Set(symbols)].sort().slice(0,8);
+}
+const openRestingBuy=intent=>restingIntent(intent)&&intent?.payload?.order?.side==='buy'
+  &&['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(intent?.state);
+// An open resting buy holds its whole unfilled notional in cash at the broker
+// until it fills or expires, which can be days. The desk reported the cash that
+// survived that reservation and never once said where the rest had gone, so a
+// blocked buy looked like a fault in the desk instead of two of the owner's own
+// approved orders sitting on the money.
+function restingCashHeld(){
+  const rows=[];let total=0;
+  for(const intent of state.intents??[]){
+    if(!openRestingBuy(intent))continue;
+    const order=intent.payload?.order??{},symbol=order.symbol;
+    const qty=Number(order.qty),limit=Number(order.limitPrice),filled=Number(intent.filledQty??0);
+    if(typeof symbol!=='string'||!Number.isFinite(qty)||!Number.isFinite(limit)||!(limit>0))continue;
+    const open=qty-(Number.isFinite(filled)?filled:0);
+    if(!(open>0))continue;
+    total+=open*limit;
+    const quote=state.quotes?.data?.quotes?.[symbol];
+    const reference=quote?.status==='available'?Number(quote.ask):NaN;
+    rows.push({symbol,qty:String(Math.round(open*1e9)/1e9),limit:limit.toFixed(2),
+      reserved:open*limit,restUntil:intent.restUntil??null,
+      away:Number.isFinite(reference)&&reference>0?(limit/reference-1)*100:null});
+  }
+  return {total,rows};
 }
 // One display read per desk refresh, only while something is actually waiting
 // on a decision. The free data plan has a request budget, so this never polls
@@ -2443,6 +2471,16 @@ function renderTrades() {
       if(!currentTradingPolicy())status.append(element('p','message message-error','The temporary policy ended. Refresh to load the normal limits; these transition cards cannot be sent.'));
     }
 
+    // The blockers above can say cash is gone without saying where it went.
+    const held=restingCashHeld();
+    if(held.total>0){
+      status.append(element('p','message',`$${held.total.toFixed(2)} of your cash is reserved by ${held.rows.length} resting buy order${held.rows.length===1?'':'s'}. It cannot fund any other buy until they fill, expire, or you cancel them.`));
+      for(const row of held.rows){
+        const away=row.away===null?'no live quote to compare'
+          :`limit is ${Math.abs(row.away).toFixed(1)}% ${row.away<0?'below':'above'} the ask`;
+        status.append(element('p','tiny-note',`${row.symbol}: ${row.qty} @ $${row.limit} holds $${row.reserved.toFixed(2)} · ${away} · rests until ${row.restUntil?readableTime(row.restUntil):'unknown'}. Cancel it on its card in Proposals to free the cash.`));
+      }
+    }
     if(trading.monitoringReady===false)status.append(element('p','tiny-note','Order reconciliation is not current. New orders are blocked; monitoring or a read-only order check can restore readiness.'));
     if(trading.protectionReady===false){
       status.append(element('p','message message-error','Buys stopped. A holding has no working protective stop, so no new order can be proposed. Existing approved stops can still execute, and selling is unaffected.'));
