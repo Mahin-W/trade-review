@@ -103,7 +103,22 @@ export function reviewedProtectionCoverage(parents,children,orders){
   for(const child of children.filter(c=>c.parentId===parent.id)){
    let seen=child;
    if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)&&orders!==undefined){
-    try{const current=orders.find(o=>o.client_order_id===child.clientOrderId);seen=current?{...child,...observation(current,child)}:{...child,state:'UNKNOWN'};}catch{seen={...child,state:'UNKNOWN'};}
+    try{
+     const current=orders.find(o=>o.client_order_id===child.clientOrderId);
+     // An OCO pair cannot be judged from a list that does not carry its legs.
+     // getOrders() requests nested:'false', so the stop half -- the half that
+     // is the protection -- is absent, and pairObservation rightly threw
+     // PROTECTION_UNRESOLVED. Reporting that as UNKNOWN turned a pair the
+     // nested reconcile() had already confirmed into a permanent coverage gap:
+     // the first OCO exit in production pinned protectionReady false and
+     // blocked every buy, unexplainably, until someone read the database. An
+     // unreadable pair is not an absent one, so defer to the journal state
+     // that reconcile() maintains through its own nested read. A pair that is
+     // missing from the list, or one whose legs ARE present and wrong, is
+     // still unresolved below.
+     const unreadablePair=child.takeProfitPrice!=null&&current&&!Array.isArray(current.legs);
+     seen=unreadablePair?child:current?{...child,...observation(current,child)}:{...child,state:'UNKNOWN'};
+    }catch{seen={...child,state:'UNKNOWN'};}
    }
    covered+=q(child.filledQty);
    if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(seen.state))covered+=q(child.qty)-q(child.filledQty);

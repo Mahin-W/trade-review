@@ -175,6 +175,53 @@ test('a pair that cannot be accounted for fails closed rather than claiming cove
  }
 });
 
+test('a confirmed pair stays covered when read from the non-nested order list the desk actually passes',async()=>{
+ // getOrders() requests nested:'false', so an OCO entry arrives with no legs
+ // at all -- the stop half is simply absent from the list. pairObservation
+ // requires a stop leg and threw PROTECTION_UNRESOLVED, which this reported as
+ // UNKNOWN for a pair the nested reconcile had already confirmed. On the first
+ // OCO exit in production (PG, December 7) that pinned protectionReady false
+ // and blocked every buy, with nothing on screen that could explain it.
+ const f=await fixture();try{
+  await f.make().maintain();
+  const parents=await f.store.listParents(),covered=await f.store.list();
+  assert.equal(covered[0].state,'ACKNOWLEDGED','the pair is confirmed in the journal');
+  const {legs,...flat}=f.state.pair;
+  assert.equal(legs.length,1,'the nested shape does carry the stop leg');
+  const coverage=reviewedProtectionCoverage(parents,covered,[flat]);
+  assert.equal(coverage.coverageReady,true,'a list that cannot show legs must not invent a coverage gap');
+  assert.equal(coverage.unresolvedProtection,0);
+  assert.equal(coverage.pendingProtectionShares,'0');
+ }finally{f.db.close();}
+});
+
+test('a pair missing from the order list is still unresolved, nested or not',async()=>{
+ // The fallback is only for a pair the list cannot describe. A pair the broker
+ // does not report at all is a real gap and must keep blocking.
+ const f=await fixture();try{
+  await f.make().maintain();
+  const parents=await f.store.listParents(),covered=await f.store.list();
+  const coverage=reviewedProtectionCoverage(parents,covered,[]);
+  assert.equal(coverage.coverageReady,false,'absent is not the same as unreadable');
+  assert.equal(coverage.unresolvedProtection,1);
+ }finally{f.db.close();}
+});
+
+test('a nested pair that is genuinely broken is still caught',async()=>{
+ // The fallback must not become a blanket excuse: when the legs ARE present,
+ // every check still runs.
+ const f=await fixture();try{
+  await f.make().maintain();
+  const parents=await f.store.listParents(),covered=await f.store.list();
+  const wrongStop={...f.state.pair,legs:[{...f.state.pair.legs[0],stop_price:'1.00'}]};
+  assert.equal(reviewedProtectionCoverage(parents,covered,[wrongStop]).coverageReady,false,
+   'a stop at the wrong trigger is not protection');
+  const noStop={...f.state.pair,legs:[{...f.state.pair.legs[0],stop_price:null}]};
+  assert.equal(reviewedProtectionCoverage(parents,covered,[noStop]).coverageReady,false,
+   'a pair whose stop half is gone is not protection');
+ }finally{f.db.close();}
+});
+
 test('an unresolved pair reports the position as uncovered to the rest of the system',async()=>{
  const f=await fixture();try{
   await f.make().maintain();
