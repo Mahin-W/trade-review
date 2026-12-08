@@ -31,6 +31,87 @@ test('missed scheduled research creates one durable incident and one alert, then
   assert.doesNotMatch(JSON.stringify(status),/private-key|private-secret|private-account/);
  }finally{h.close();}
 });
+test('a research slot already recovered is never rewritten, so old receipts can age out',async()=>{
+ // This statement is why the account burned its whole daily D1 write budget by
+ // 16:07 two days running. The recovery sweep rewrote EVERY older research row
+ // on every cron cycle -- 190 of them by December 8 -- and each rewrite reset
+ // last_attempt, the exact column the 30-day prune tests. The rows could
+ // therefore never expire, so the table grew without bound and the per-cycle
+ // write cost grew with it: a November 17 receipt was still being written 21
+ // days later. Quadratic writes out of a linear amount of history.
+ const h=fixture();try{
+  // Older than the slot that recovers, so the sweep covers it, but well inside
+  // the 30-day retention, so the prune is not what moves it.
+  const ancient=Date.parse('2026-11-15T14:00:00.000Z');
+  const settledKey='research-20261115T14',failedKey='research-20261115T15';
+  const read=key=>h.db.prepare("SELECT ok,code,failures,last_attempt,last_success FROM health_observations WHERE component='research' AND subject=?").bind(key).first();
+  // Monitoring has to predate the slot, or the hour is never evaluated at all
+  // and no recovery is reached -- the same setup the test above uses.
+  const target=h.state.now;h.state.now-=30*60000;await h.watchdog().runChecks();h.state.now=target;
+  h.db.prepare("INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES('research',?,1,'OK',?,?,0)").bind(settledKey,ancient,ancient).run();
+  h.db.prepare("INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES('research',?,0,'RESEARCH_MISSING',?,NULL,2)").bind(failedKey,ancient).run();
+  await completed(h,'research-20261116T14');
+  await h.watchdog().runChecks();
+  const settled=await read(settledKey);
+  assert.equal(settled.last_attempt,ancient,'a row already marked OK keeps its original timestamp');
+  assert.equal(settled.last_success,ancient);
+  // The sweep must still do its real job: an older slot that genuinely failed
+  // is recovered once a later run succeeds.
+  const repaired=await read(failedKey);
+  assert.equal(repaired.ok,1,'a failed older slot is still recovered');
+  assert.equal(repaired.code,'OK');
+  assert.equal(repaired.failures,0);
+  assert.notEqual(repaired.last_attempt,ancient,'and that recovery does stamp the row');
+  // Recovering twice must not keep writing it either.
+  const stamped=repaired.last_attempt;
+  h.state.now+=180000;
+  await h.watchdog().runChecks();
+  assert.equal((await read(failedKey)).last_attempt,stamped,'the second cycle rewrites nothing');
+  assert.equal((await read(settledKey)).last_attempt,ancient,'and the already-OK row is still untouched');
+ }finally{h.close();}
+});
+
+test('the skip applies only to rows that already equal what the sweep would write',async()=>{
+ // The guard exists to avoid a no-op write, so it must key on the whole target
+ // state. A row that is OK but still carries a failure count, or one that is
+ // failed but has not been counted yet, is NOT already recovered and must
+ // still be normalised -- otherwise a stale failure count or a stuck code
+ // survives a recovery and keeps showing on the health screen.
+ const h=fixture();try{
+  const target=h.state.now;h.state.now-=30*60000;await h.watchdog().runChecks();h.state.now=target;
+  const ancient=Date.parse('2026-11-15T14:00:00.000Z');
+  const seed=(subject,ok,code,failures)=>h.db.prepare("INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES('research',?,?,?,?,NULL,?)")
+   .bind(subject,ok,code,ancient,failures).run();
+  seed('research-20261115T11',1,'OK',3);             // healthy but miscounted
+  seed('research-20261115T12',0,'RESEARCH_MISSING',0); // failed, never counted
+  seed('research-20261115T13',1,'RESEARCH_MISSING',0); // ok flag and code disagree
+  seed('research-20261115T10',0,'OK',0);               // and disagree the other way
+  await completed(h,'research-20261116T14');
+  await h.watchdog().runChecks();
+  for(const subject of ['research-20261115T10','research-20261115T11','research-20261115T12','research-20261115T13']){
+   const row=await h.db.prepare("SELECT ok,code,failures,last_attempt FROM health_observations WHERE component='research' AND subject=?").bind(subject).first();
+   assert.equal(row.ok,1,subject);
+   assert.equal(row.code,'OK',subject);
+   assert.equal(row.failures,0,subject+' has its stale failure count cleared');
+   assert.notEqual(row.last_attempt,ancient,subject+' was genuinely rewritten');
+  }
+ }finally{h.close();}
+});
+
+test('an aged-out research receipt is actually pruned once nothing refreshes it',async()=>{
+ // The prune existed all along; the sweep just kept resetting the clock it
+ // reads. With the sweep quiet, a 31-day-old OK receipt finally disappears.
+ const h=fixture();try{
+  const target=h.state.now;h.state.now-=30*60000;await h.watchdog().runChecks();h.state.now=target;
+  const old=h.state.now-31*24*60*60*1000;
+  h.db.prepare("INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES('research','research-20261010T14',1,'OK',?,?,0)").bind(old,old).run();
+  await completed(h,'research-20261116T14');
+  await h.watchdog().runChecks();
+  assert.equal((await h.db.prepare("SELECT COUNT(*) AS n FROM health_observations WHERE subject='research-20261010T14'").first()).n,0,
+   'a month-old healthy receipt is removed rather than rewritten forever');
+ }finally{h.close();}
+});
+
 test('official closed calendar suppresses research expectations; DST dates use Eastern schedule',async()=>{
  const h=fixture({closed:true});try{await h.watchdog().runChecks();assert.equal(h.pushes.length,0);assert.equal((await h.watchdog().status()).healthy,true);}finally{h.close();}
  for(const [date,key] of [['2026-03-09T13:26:00.000Z','research-20260309T13'],['2026-11-02T14:26:00.000Z','research-20261102T14']]){

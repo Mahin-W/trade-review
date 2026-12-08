@@ -178,6 +178,20 @@ Daily gross turnover is capped at **150% of reference equity**, with no per-orde
 
 Turnover was raised from 20% to 50% on November 25, 2026 and to 150% on November 26, at the owner's request, for short-horizon compounding. It is worth recording what the measurement showed: across the seven sessions to that date, 22 cards were blocked and exactly **one** was blocked by `TURNOVER_LIMIT`. Nine were refused `PRICE_MOVED`, four expired unapproved, four hit `WIDE_QUOTE` and three `STALE_DATA`. The cap was raised to remove a ceiling, not because the ceiling was what limited activity. Gross exposure went to 90% rather than higher on purpose: every point of gross is cash a resting buy cannot reserve.
 
+### The daily D1 write budget, and the sweep that ate it
+
+On December 7 and again on December 8 the account exhausted its free daily D1 write allowance at **16:07 ET**, after which every write failed until the midnight-UTC reset. Nothing was looping in the usual sense and traffic was normal. One statement was responsible.
+
+When a scheduled research run succeeds, the watchdog marks *older* research slots as recovered — a one-time flip per slot. The statement carried no guard against rows already in that state, so every `*/3` cycle rewrote **every** older research receipt: 188 rows × 480 cycles = **90,240 writes/day**, 90% of the 100,000 free budget, for no change in value. A receipt from November 17 was still being written on December 8, 21 days later.
+
+It also disabled its own cleanup. The 30-day prune deletes healthy observations by `last_attempt`, which is precisely the column the sweep reset to `now` on every pass — so no research row could ever age out, the table grew by ~9 rows a day without bound, and the per-cycle cost grew with it. Two days of exhaustion at the same clock time were the flat part of a curve that would have crossed the budget before the closing bell within three days.
+
+The fix is one clause: **never write a row that already equals what the write would set it to** (`AND NOT (ok=1 AND code='OK' AND failures=0)`). That stops the writes and, because the timestamps stop moving, lets the existing prune bound the table on its own. Two smaller statements that rewrote `UNVERIFIED` over `UNVERIFIED` every cycle got the same treatment.
+
+Verified in production: across 12 cron cycles after deploy, the November 17 receipt's `last_attempt` did not move. Mutation testing covers the whole predicate — dropping any one of the three conditions lets a stale failure count or a stuck code survive a recovery, and each of those is a separate test.
+
+The general lesson for this codebase: an `UPDATE ... WHERE` over a table that grows with history is a per-cycle cost that grows with history. A guard that makes the write conditional on the value actually changing is not an optimisation here, it is what keeps the cost flat. **The symptom was visible a day before the first exhaustion** — a routine listing of `health_observations` returned 47KB — and was noted as odd without being chased.
+
 ### Health alerts
 
 A health check that fails once and passes on the next cycle is not news. Migration 0022 stopped pushing recoveries; a problem still pushed on **every re-open**, and an intermittent fault re-opens constantly. `requests/research-protocol` reached generation 628 — roughly 314 cycles. The protection check reached 14 in eight days, three of them on the morning of November 26: a market holiday, nothing trading, and both protective stops healthy at the broker the whole time.

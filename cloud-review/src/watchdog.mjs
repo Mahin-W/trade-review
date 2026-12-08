@@ -125,7 +125,14 @@ export function createWatchdog(env,{now=Date.now,clientFactory=createAlpacaClien
    // A later successful scheduled run restores research service health. Older
    // missed-run receipts remain absent/failed; we never invent a completion.
    writes.push(
-    db.prepare("UPDATE health_observations SET ok=1,code='OK',last_attempt=?,last_success=?,failures=0 WHERE component='research' AND (subject<? OR subject=?) AND last_attempt<=?").bind(at,at,recovered,recovered+'.start',at),
+    // Only rows that are not already recovered. Without this guard the sweep
+    // rewrote every older research receipt on every cycle and reset
+    // last_attempt, which is the column the 30-day prune below reads -- so the
+    // rows never aged out, the table grew without bound, and the per-cycle
+    // write cost grew with it until the daily D1 write budget was gone by
+    // mid-afternoon. A receipt is a historical fact; re-stamping it says
+    // nothing and costs a write per row per cycle, forever.
+    db.prepare("UPDATE health_observations SET ok=1,code='OK',last_attempt=?,last_success=?,failures=0 WHERE component='research' AND (subject<? OR subject=?) AND last_attempt<=? AND NOT (ok=1 AND code='OK' AND failures=0)").bind(at,at,recovered,recovered+'.start',at),
     db.prepare("UPDATE health_incidents SET resolved_at=?,last_seen=?,generation=generation+1 WHERE component='research' AND (subject<? OR subject=?) AND resolved_at IS NULL AND last_seen<=?").bind(at,at,recovered,recovered+'.start',at)
    );
   }
@@ -141,8 +148,8 @@ export function createWatchdog(env,{now=Date.now,clientFactory=createAlpacaClien
    db.prepare("INSERT INTO health_incidents(id,component,subject,code,first_seen,last_seen) SELECT ?,o.component,o.subject,o.code,o.last_attempt,o.last_attempt FROM health_observations o WHERE o.ok=0 AND (SELECT COUNT(*) FROM health_incidents)<255 AND NOT EXISTS(SELECT 1 FROM health_incidents i WHERE i.component=o.component AND i.subject=o.subject) ORDER BY o.last_attempt LIMIT 1").bind(crypto.randomUUID()),
    db.prepare("UPDATE health_incidents SET resolved_at=?,last_seen=?,generation=generation+1 WHERE component='requests' AND subject='monitor.capacity' AND resolved_at IS NULL AND (SELECT COUNT(*) FROM health_incidents WHERE resolved_at IS NULL AND subject!='monitor.capacity')<255 AND NOT EXISTS(SELECT 1 FROM health_observations o WHERE o.ok=0 AND NOT EXISTS(SELECT 1 FROM health_incidents i WHERE i.component=o.component AND i.subject=o.subject))").bind(at,at),
    db.prepare("DELETE FROM health_observations WHERE ok=1 AND last_attempt<? AND subject!='' AND NOT EXISTS(SELECT 1 FROM health_incidents WHERE health_incidents.component=health_observations.component AND health_incidents.subject=health_observations.subject AND resolved_at IS NULL)").bind(at-30*DAY),
-   db.prepare("UPDATE health_observations SET code='UNVERIFIED' WHERE component='requests' AND ok=0 AND last_attempt<?").bind(at-DAY),
-   db.prepare("UPDATE health_incidents SET code='UNVERIFIED' WHERE component='requests' AND subject!='monitor.capacity' AND resolved_at IS NULL AND last_seen<?").bind(at-DAY),
+   db.prepare("UPDATE health_observations SET code='UNVERIFIED' WHERE component='requests' AND ok=0 AND last_attempt<? AND code!='UNVERIFIED'").bind(at-DAY),
+   db.prepare("UPDATE health_incidents SET code='UNVERIFIED' WHERE component='requests' AND subject!='monitor.capacity' AND resolved_at IS NULL AND last_seen<? AND code!='UNVERIFIED'").bind(at-DAY),
    db.prepare("INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES('cron','',1,'OK',?,NULL,0) ON CONFLICT(component,subject) DO UPDATE SET last_attempt=excluded.last_attempt WHERE last_attempt<=excluded.last_attempt").bind(at),
    db.prepare("SELECT h.started_at,h.protection_started_at,p.last_attempt AS protection_last_attempt FROM health_monitoring h LEFT JOIN health_observations p ON p.component='protection' AND p.subject='' WHERE h.singleton=1")
   ]);
