@@ -108,7 +108,9 @@ export async function getPortfolioReview(env,{id,owner}={}){
 
 export async function assertPortfolioReviewSource(env,{runKey,runToken,url,symbol,side},{now=Date.now}={}){
  const account=binding(env),at=clock(now),prefix=`${env.APP_ORIGIN}/api/trading/portfolio-reviews/`,id=typeof url==='string'&&url.startsWith(prefix)?url.slice(prefix.length):'';
- if(side!=='sell'||!UUID.test(id)||url!==prefix+id)fail(409,'Private portfolio evidence is limited to same-run held-symbol sell or trim proposals.');
+ // Protecting a held position is the same kind of claim as exiting one: both
+ // are about shares the account already owns, which is what this evidence is.
+ if(!['sell','protect'].includes(side)||!UUID.test(id)||url!==prefix+id)fail(409,'Private portfolio evidence is limited to same-run held-symbol sell, trim or protect proposals.');
  const row=await env.DB.prepare("SELECT p.* FROM portfolio_reviews p JOIN research_runs r ON r.owner=p.owner AND r.run_key=p.run_key WHERE p.id=? AND p.owner='owner' AND p.account_id=? AND p.mode='live' AND p.run_key=? AND p.valid_until>? AND r.status='STARTED' AND r.lease_token=? AND r.lease_expires_at>? AND r.private_started=1").bind(id,account,runKey,at,runToken,at).first();
  if(!row)fail(409,'The private portfolio source is missing, expired or belongs to another research run.');
  const value=await present(row),position=value.positions.find(p=>p.symbol===symbol);

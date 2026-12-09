@@ -1318,3 +1318,196 @@ test('an override needs an explicit acknowledgement, and is owner-only',async()=
    await assert.rejects(h.service().overrideProtectionBlock(bad),error=>error.code==='INVALID_REQUEST');
  }finally{h.close();}
 });
+
+// --- Protecting a holding the account already owns -------------------------
+// Protection used to arrive only bolted to a purchase, so a holding whose
+// reviewed range had been retired -- or one bought before this app existed --
+// could never be given a stop by any route. These cover the card that closes
+// that door: no order, no cash, a stop over shares already held.
+const protectPayload=(changes={})=>({protect:{symbol:'AAPL',qty:'6',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false,...changes},
+ rationale:'The holding carries no stop and the position is material.',risk:'A stop is not a guaranteed fill and may sell below its trigger.',
+ sources:[{title:'SEC',url:'https://www.sec.gov/'}]});
+async function protectHarness(changes={}){
+ const h=harness(changes);await h.service().activate();
+ h.state.positions=[{symbol:'AAPL',qty:'6',qty_available:'6',market_value:'600'}];
+ return h;
+}
+
+test('a holding already owned can be given a stop by its own card, and the stop reaches the broker',async()=>{
+ const h=await protectHarness();try{
+  const saved=await h.service().create(protectPayload());
+  assert.equal(saved.intent.state,'PENDING');
+  // No order means no cash reserved and nothing for the dispatch path to take.
+  assert.equal(saved.intent.payload.order,undefined);
+  assert.equal(saved.intent.reservedCash,0);
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  // The card itself stays APPROVED: it is not an order and never becomes one.
+  assert.equal(result.intent.state,'APPROVED');
+  assert.equal(result.placed,true);
+  assert.equal(result.protection.symbol,'AAPL');
+  assert.equal(result.protection.qty,6);
+  assert.equal(result.protection.stopPrice,'95.00');
+  assert.equal(result.protection.state,'ACKNOWLEDGED');
+  // One protective stop sent, and not a single limit order.
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+  const sent=[...h.state.sent.values()].at(-1);
+  assert.equal(sent.side,'sell');assert.equal(sent.type,'stop');assert.equal(sent.qty,'6');
+  assert.equal(sent.stop_price,'95.00');assert.equal(sent.time_in_force,'gtc');assert.equal(sent.extended_hours,false);
+  // And the holding now reports as covered, which is the whole point.
+  const inbox=await h.service().list();
+  assert.equal(inbox.protection.positions.find(p=>p.symbol==='AAPL').coverage,'full');
+  assert.equal(inbox.protection.coverageReady,true);
+ }finally{h.close();}
+});
+
+test('a protect card is accepted while protection is unresolved, because it is the remedy',async()=>{
+ const h=await protectHarness();try{
+  // An unresolved protective range pins protectionReady false and blocks every
+  // buy. If it also blocked this card the owner would have no route back but to
+  // sell the position, which is exactly the trap being closed.
+  await h.db.prepare("UPDATE health_observations SET ok=0,code='PROTECTION_UNRESOLVED',failures=3 WHERE component='protection'").run();
+  const status=await h.service().status();
+  assert.equal(status.protectionReady,false);
+  const saved=await h.service().create(protectPayload());
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  assert.equal(result.placed,true);
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+  // A buy under the same conditions is still refused.
+  await assert.rejects(h.service().create(payload()),error=>error.code==='PROTECTION_UNRESOLVED');
+ }finally{h.close();}
+});
+
+test('a stop at or above the bid is refused, because that is a market sell and not protection',async()=>{
+ const h=await protectHarness();try{
+  // The fixture quote is bid 99.99 / ask 100. Both of these are refused by the
+  // two percent floor as well, so the REASON is what separates the two checks:
+  // a stop through the bid is already triggered, which is a different mistake
+  // from one that is merely too close, and the owner is told which they made.
+  for(const stopPrice of ['100.00','99.99','120.00']){
+   await assert.rejects(h.service().create(protectPayload({stopPrice})),
+    error=>error.code==='PROTECTION_PRICE'&&/must be below the current bid/.test(error.message),stopPrice);
+  }
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,0);
+ }finally{h.close();}
+});
+
+test('a stop inside ordinary intraday noise is refused at the same two percent floor a buy uses',async()=>{
+ const h=await protectHarness();try{
+  // One percent below the bid: closer than the floor, so it only guarantees
+  // selling the first dip. Below the bid, though, so it is reported as too
+  // close rather than as already triggered.
+  await assert.rejects(h.service().create(protectPayload({stopPrice:'99.00'})),
+   error=>error.code==='PROTECTION_PRICE'&&/at least 2% below the current bid/.test(error.message));
+  // Just outside it is accepted.
+  const saved=await h.service().create(protectPayload({stopPrice:'97.98'}));
+  assert.equal(saved.intent.payload.protect.stopPrice,'97.98');
+ }finally{h.close();}
+});
+
+test('protecting more shares than the account holds places no order and leaves the claim waiting',async()=>{
+ const h=await protectHarness();try{
+  h.state.positions=[{symbol:'AAPL',qty:'2',qty_available:'2',market_value:'200'}];
+  const saved=await h.service().create(protectPayload());
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  assert.equal(result.placed,false);
+  assert.equal(result.protection.state,'CLAIMED');
+  assert.equal(result.protection.reason,'PROTECTION_PREFLIGHT_FAILED');
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,0);
+ }finally{h.close();}
+});
+
+test('shares already reserved by another sell cannot be protected twice over',async()=>{
+ const h=await protectHarness();try{
+  // All six shares are already committed to a resting sell at the broker.
+  h.state.orders=[{id:'other-1',client_order_id:'foreign-1',symbol:'AAPL',side:'sell',type:'limit',status:'new',
+   qty:'6',filled_qty:'0',time_in_force:'gtc',order_class:'simple',extended_hours:false,limit_price:'120.00',stop_price:null}];
+  const saved=await h.service().create(protectPayload());
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  assert.equal(result.placed,false);
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,0);
+ }finally{h.close();}
+});
+
+test('approving the same protect card twice places exactly one stop and reports that one',async()=>{
+ const h=await protectHarness();try{
+  const saved=await h.service().create(protectPayload());
+  const first=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  const second=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  // A repeated approval must answer with the stop that exists, not with
+  // silence. Reporting nothing the second time reads as "no protection was
+  // placed", which is the opposite of the truth and the worse way to be wrong.
+  assert.ok(second.protection,'the second approval must report the existing stop');
+  assert.equal(second.protection.id,first.protection.id);
+  assert.equal(second.placed,true);
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+  assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_protective_orders').first()).n,1);
+ }finally{h.close();}
+});
+
+test('a declined protect card places nothing and can never be claimed',async()=>{
+ const h=await protectHarness();try{
+  const saved=await h.service().create(protectPayload());
+  const result=await h.service().decide(saved.intent.id,{decision:'decline',payloadHash:saved.intent.payloadHash});
+  assert.equal(result.intent.state,'DECLINED');
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,0);
+  await h.service().maintainProtection();
+  assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_protective_orders').first()).n,0);
+ }finally{h.close();}
+});
+
+test('a protect card consumes no turnover allowance, because placing a stop spends nothing',async()=>{
+ const h=await protectHarness();try{
+  const before=(await h.service().context(['AAPL'])).drafting.turnover.spent;
+  const saved=await markClaude(h,(await h.service().create(protectPayload())).intent);
+  await h.service().decide(saved.id,{decision:'approve',payloadHash:saved.payloadHash});
+  assert.equal((await h.service().context(['AAPL'])).drafting.turnover.spent,before);
+ }finally{h.close();}
+});
+
+test('an exit pair may be placed over a holding, with the stop below the bid and the target above the ask',async()=>{
+ const h=await protectHarness();try{
+  await assert.rejects(h.service().create(protectPayload({takeProfitPrice:'99.00'})),error=>error.code==='PROTECTION_PRICE');
+  const saved=await h.service().create(protectPayload({takeProfitPrice:'120.00'}));
+  assert.equal(saved.intent.payload.protect.takeProfitPrice,'120.00');
+ }finally{h.close();}
+});
+
+test('a protect card whose first placement failed its preflight is retried by approving again',async()=>{
+ const h=await protectHarness();try{
+  // The position cannot cover the approved shares yet, so the preflight refuses
+  // and leaves a durable claim with no order at the broker.
+  h.state.positions=[{symbol:'AAPL',qty:'2',qty_available:'2',market_value:'200'}];
+  const saved=await h.service().create(protectPayload());
+  const first=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  assert.equal(first.placed,false);
+  assert.equal(first.protection.state,'CLAIMED');
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,0);
+  // The holding is now whole. Approving again must place the stop the owner
+  // already approved rather than report nothing and leave it unprotected.
+  h.state.positions=[{symbol:'AAPL',qty:'6',qty_available:'6',market_value:'600'}];
+  const second=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  assert.equal(second.placed,true);
+  assert.equal(second.protection.id,first.protection.id);
+  assert.equal(second.protection.state,'ACKNOWLEDGED');
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+  assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_protective_orders').first()).n,1);
+ }finally{h.close();}
+});
+
+test('the five minute protection cron also places a stop an approval left unclaimed',async()=>{
+ const h=await protectHarness();try{
+  // The immediate placement is the primary path, but it must not be the only
+  // one: a card approved while the lease was held by another process would
+  // otherwise sit approved with nothing at the broker.
+  const saved=await h.service().create(protectPayload());
+  await h.db.prepare("UPDATE trade_intents SET state='APPROVED',approval=?,approved_at=? WHERE id=?")
+   .bind(JSON.stringify({decision:'approve',payloadHash:saved.intent.payloadHash,reviewerId:'owner',approvedAt:new Date(h.state.now).toISOString()}),
+    new Date(h.state.now).toISOString(),saved.intent.id).run();
+  assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_protective_orders').first()).n,0);
+  const result=await h.service().maintainProtection();
+  assert.equal(result.processed,true);
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+  assert.equal((await h.db.prepare('SELECT state FROM trade_protective_orders').first()).state,'ACKNOWLEDGED');
+ }finally{h.close();}
+});

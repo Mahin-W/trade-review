@@ -415,3 +415,20 @@ test('a stop that is not working no longer reserves anything, and an unknown ord
  assert.throws(()=>risk.validateLiveSnapshot(sellFixture([stopOrder({side:'buy',type:'stop'})])),
   error=>error.code==='EXTERNAL_ORDER');
 });
+
+test('the protect-a-holding quote check validates the card itself, not only its price against the quote',()=>{
+ // Callers reach this with a payload they are expected to have normalized, so
+ // it re-derives the terms rather than trusting the object it was handed. A
+ // malformed card must be refused here even when the quote is perfectly fine.
+ const quote={bp:99.99,ap:100,t:iso(now)};
+ const card=(change={})=>({protect:{symbol:'AAPL',qty:'6',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false,...change},
+  rationale:'x',risk:'y',sources:[{title:'Fixture',url:'https://www.sec.gov/'}]});
+ assert.doesNotThrow(()=>risk.validateLiveProtectQuote(card(),quote,now));
+ for(const change of [{qty:'6.5'},{qty:'0'},{symbol:'aapl'},{timeInForce:'day'},{extendedHours:true},{stopPrice:'0'}]){
+  assert.throws(()=>risk.validateLiveProtectQuote(card(change),quote,now),
+   error=>error.status===400,JSON.stringify(change));
+ }
+ // And a stop through the bid is still refused as already triggered.
+ assert.throws(()=>risk.validateLiveProtectQuote(card({stopPrice:'100.00'}),quote,now),
+  error=>error.code==='PROTECTION_PRICE'&&/below the current bid/.test(error.message));
+})

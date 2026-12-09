@@ -74,3 +74,18 @@ test('partial empty payment coverage never becomes a zero-income assertion and o
  f.calls.length=0;f.state.pages=[[div('private-activity-id',{qty:undefined,per_share_amount:undefined,cusip:'private-cusip',account_id:'private-account',description:'private-description'})]];
  out=await f.read();assert.deepEqual(out.dividends.records,[{date:'2026-11-01',netAmount:'0.10',qty:null,perShareAmount:null}]);assert.doesNotMatch(JSON.stringify(out),/private-activity-id|private-cusip|private-description|private-account/);
 });
+
+test('a holding shows the protect card that gave it a stop, not only the trades that bought it',async t=>{
+ const f=fixture(t);
+ // Protection arrives as its own card now, so a holding whose stop was added
+ // afterwards had nothing in its history explaining where that stop came from.
+ const binding={owner:'owner',accountId:'private-account',mode:'live',policyVersion:'fixture'};
+ const payload={protect:{symbol:'AAPL',qty:'6',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false},
+  rationale:'The holding carried no stop.',risk:'A stop is not a guaranteed fill.',sources:[{title:'Source',url:'https://www.sec.gov/'}]};
+ const intent=await seedLegacyPending(f.db,binding,payload,AT-60000);
+ await f.db.prepare('INSERT INTO claude_trade_receipts(owner,account_id,mode,request_key,payload_hash,intent_id) VALUES(?,?,?,?,?,?)')
+  .bind('owner','private-account','live',crypto.randomUUID(),'a'.repeat(64),intent.id).run();
+ const out=await f.read();
+ assert.deepEqual(out.evaluations.proposals.map(p=>[p.id,p.side,p.qty,p.stopPrice,p.limitPrice]),
+  [[intent.id,'protect','6','90.00',null]]);
+});

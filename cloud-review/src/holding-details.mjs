@@ -1,7 +1,7 @@
 import {createAlpacaClient} from './alpaca.mjs';
 import {readMarketNews} from './market-data.mjs';
 import {getPortfolioReview} from './portfolio-review.mjs';
-import {hashTradeIntent,normalizeTradePayload} from './trade-intents.mjs';
+import {hashTradeIntent,normalizeTradePayload,isProtectCard,intentSymbol} from './trade-intents.mjs';
 import {ReviewError} from './errors.mjs';
 
 const DAY=86400000,SYMBOL=/^[A-Z][A-Z0-9.-]{0,14}$/,UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -44,15 +44,20 @@ async function evaluations(env,symbol,at){
  try{
   const results=await env.DB.batch([
    env.DB.prepare("SELECT p.id FROM portfolio_reviews p WHERE p.owner='owner' AND p.account_id=? AND p.mode='live' AND p.created_at BETWEEN ? AND ? AND EXISTS(SELECT 1 FROM json_each(p.payload,'$.positions') j WHERE json_extract(j.value,'$.symbol')=?) ORDER BY p.created_at DESC,p.id DESC LIMIT 1").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,at-90*DAY,at,symbol),
-   env.DB.prepare("SELECT t.* FROM trade_intents t JOIN claude_trade_receipts r ON r.intent_id=t.id AND r.owner=t.owner AND r.account_id=t.account_id AND r.mode=t.mode WHERE t.owner='owner' AND t.account_id=? AND t.mode='live' AND t.created_at BETWEEN ? AND ? AND json_extract(t.payload,'$.order.symbol')=? ORDER BY t.created_at DESC,t.id DESC LIMIT 5").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,iso(at-90*DAY),iso(at),symbol)
+   env.DB.prepare("SELECT t.* FROM trade_intents t JOIN claude_trade_receipts r ON r.intent_id=t.id AND r.owner=t.owner AND r.account_id=t.account_id AND r.mode=t.mode WHERE t.owner='owner' AND t.account_id=? AND t.mode='live' AND t.created_at BETWEEN ? AND ? AND COALESCE(json_extract(t.payload,'$.order.symbol'),json_extract(t.payload,'$.protect.symbol'))=? ORDER BY t.created_at DESC,t.id DESC LIMIT 5").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,iso(at-90*DAY),iso(at),symbol)
   ]);
   let snapshot=null;const id=results[0].results[0]?.id;
   if(id){const saved=await getPortfolioReview(env,{id,owner:'owner'});const position=saved.positions.find(row=>row.symbol===symbol);if(!position||saved.source.url!==`${env.APP_ORIGIN}/api/trading/portfolio-reviews/${id}`)throw Error();snapshot={id:saved.id,asOf:saved.asOf,validUntil:saved.validUntil,source:saved.source,position};}
   const proposals=[];
   for(const row of results[1].results){
    const payload=normalizeTradePayload(JSON.parse(row.payload)),evidence=row.evidence?JSON.parse(row.evidence):null;
-   if(!UUID.test(row.id)||payload.order.symbol!==symbol||await hashTradeIntent({id:row.id,owner:row.owner,accountId:row.account_id,mode:row.mode,policyVersion:row.policy_version,payload,evidence,createdAt:row.created_at,expiresAt:row.expires_at})!==row.payload_hash)throw Error();
-   proposals.push({id:row.id,createdAt:row.created_at,state:row.state,side:payload.order.side,qty:payload.order.qty,limitPrice:payload.order.limitPrice,rationale:payload.rationale,risk:payload.risk});
+   if(!UUID.test(row.id)||intentSymbol(payload)!==symbol||await hashTradeIntent({id:row.id,owner:row.owner,accountId:row.account_id,mode:row.mode,policyVersion:row.policy_version,payload,evidence,createdAt:row.created_at,expiresAt:row.expires_at})!==row.payload_hash)throw Error();
+   // A protect card has no side, quantity-to-buy or limit price. It is named
+   // for what it is, with the stop it placed, so the holding's own history
+   // shows when protection was added and not only when shares were bought.
+   proposals.push(isProtectCard(payload)
+    ?{id:row.id,createdAt:row.created_at,state:row.state,side:'protect',qty:payload.protect.qty,limitPrice:null,stopPrice:payload.protect.stopPrice,rationale:payload.rationale,risk:payload.risk}
+    :{id:row.id,createdAt:row.created_at,state:row.state,side:payload.order.side,qty:payload.order.qty,limitPrice:payload.order.limitPrice,rationale:payload.rationale,risk:payload.risk});
   }
   return {...empty,status:'available',reason:null,snapshot,proposals};
  }catch{return empty;}

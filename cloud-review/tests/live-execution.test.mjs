@@ -423,3 +423,26 @@ test('a real broker response contradicts a provable pre-dispatch rejection even 
  }finally{f.db.close();}
 });
 
+
+test('the cash engine refuses a protect-a-holding card by name, not as a malformed order',async()=>{
+ // Nothing routes a protect card here: approving one goes to the protective
+ // journal instead. This is the guard for when something eventually does, and
+ // it must name what the card is -- a card with no order -- rather than report
+ // it as a broken one and leave whoever reads the journal guessing.
+ const db=database(),store=createTradeIntentStore(db,scope);stores.set(store,db);
+ try{
+  const protectPayload={protect:{symbol:'DEMO',qty:'6',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false},
+   rationale:'Synthetic execution fixture.',risk:'No actual broker calls.',sources:[{title:'Fixture',url:'https://example.com'}]};
+  const pending=await store.createPending(protectPayload,{now:NOW-1000,
+   contextReceiptId:(await mintProof(db,scope,'DEMO',NOW-1000)).contextReceiptId});
+  const item=await store.decideExplicit(pending.id,{payloadHash:pending.payloadHash,reviewerId:scope.owner,decision:'approve',now:NOW-1});
+  const posts=[];
+  const engine=createLiveExecutionEngine({store,accountId:scope.accountId,policyVersion:scope.policyVersion,now:()=>NOW,
+   broker:{mode:'live',accountId:scope.accountId,async snapshot(){return {mode:'live',account:{id:scope.accountId},capturedAt:iso(NOW)};},
+    async submitLimitOrder(body){posts.push(body);return accepted(body);},async getOrderByClientId(){return null;}},
+   validateSnapshot:async()=>({validUntil:NOW+10000})});
+  await assert.rejects(engine.execute(item.id),code('NOT_AN_ORDER'));
+  assert.equal(posts.length,0);
+  assert.equal((await store.getIntent(item.id,{now:NOW})).state,'APPROVED');
+ }finally{db.close();}
+});

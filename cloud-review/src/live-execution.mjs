@@ -1,4 +1,4 @@
-import { hashTradeIntent, tradeClientOrderIdFor, tradeOrderAmounts, filledNotionalCents, validateProtectivePlan, isRestingOrder } from './trade-intents.mjs';
+import { hashTradeIntent, tradeClientOrderIdFor, tradeOrderAmounts, filledNotionalCents, validateProtectivePlan, isProtectCard, isRestingOrder } from './trade-intents.mjs';
 import { validateContextEvidence, supportedLiveReviewDuration } from './context-proof.mjs';
 import { localPreflightRejection } from '../public/review-contract.js';
 
@@ -99,6 +99,11 @@ export function createLiveExecutionEngine({ store, broker, accountId, policyVers
       intent.approval.reviewerId === intent.owner && intent.approval.payloadHash === intent.payloadHash, 'NOT_APPROVED');
     const created = timestamp(intent.createdAt), expires = timestamp(intent.expiresAt), approved = timestamp(intent.approval.approvedAt);
     requireThat(supportedLiveReviewDuration(expires - created) && created <= approved && approved < expires, 'INVALID_APPROVAL');
+    // A protect-a-holding card has no order to execute: it reserves no cash,
+    // buys and sells nothing, and its stop is placed through the protective
+    // journal against shares already held. tradeOrderAmounts would reject it
+    // anyway, but as a malformed order rather than as what it is -- so say so.
+    if (isProtectCard(intent.payload)) throw new LiveExecutionError('NOT_AN_ORDER');
     try { tradeOrderAmounts(intent.payload.order); } catch { throw new LiveExecutionError('INVALID_ORDER'); }
   }
   async function freshApproval(intent) {

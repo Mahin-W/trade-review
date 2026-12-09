@@ -12,24 +12,40 @@ const key = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/);
 const time = z.string().max(40).refine(value => Number.isFinite(Date.parse(value)));
 const decimal = z.string().max(40).regex(/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/).refine(value => Number.isFinite(Number(value)) && Math.abs(Number(value)) <= 1e12);
 const number = z.number().finite().min(0).max(1e12);
-const payloadSchema = z.strictObject({
-  order: z.strictObject({ symbol, side: z.enum(['buy', 'sell']),
-    qty: z.string().regex(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,9})?$/),
-    limitPrice: z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/), timeInForce: z.enum(['day','gtc']) }),
-  // Required for a gtc order and forbidden otherwise. This is the expiry being
-  // proposed; the owner may edit it before approving, and their value is what
-  // binds the order.
-  restUntil: z.string().max(40).optional(),
-  protection:z.strictObject({type:z.literal('stop'),stopPrice:z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/),timeInForce:z.literal('gtc'),extendedHours:z.literal(false),
-   // Optional upper exit leg. Supplying it makes the attached exit a
-   // one-cancels-other pair instead of a bare stop; omitting it changes nothing.
-   takeProfitPrice:z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/).optional()}).optional(),
+const price=z.string().regex(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,4})?$/);
+const reviewFields={
   rationale: z.string().min(1).max(TRADE_INTENT_LIMITS.rationaleCharacters),
   risk: z.string().min(1).max(TRADE_INTENT_LIMITS.riskCharacters),
   sources: z.array(z.strictObject({ title: z.string().min(1).max(TRADE_INTENT_LIMITS.sourceTitleCharacters),
     url: z.string().min(1).max(TRADE_INTENT_LIMITS.sourceUrlCharacters), publishedAt: z.string().max(40).optional() }))
     .min(1).max(TRADE_INTENT_LIMITS.sources)
+};
+const orderPayloadSchema = z.strictObject({
+  order: z.strictObject({ symbol, side: z.enum(['buy', 'sell']),
+    qty: z.string().regex(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,9})?$/),
+    limitPrice: price, timeInForce: z.enum(['day','gtc']) }),
+  // Required for a gtc order and forbidden otherwise. This is the expiry being
+  // proposed; the owner may edit it before approving, and their value is what
+  // binds the order.
+  restUntil: z.string().max(40).optional(),
+  protection:z.strictObject({type:z.literal('stop'),stopPrice:price,timeInForce:z.literal('gtc'),extendedHours:z.literal(false),
+   // Optional upper exit leg. Supplying it makes the attached exit a
+   // one-cancels-other pair instead of a bare stop; omitting it changes nothing.
+   takeProfitPrice:price.optional()}).optional(),
+  ...reviewFields
 });
+// A protect-a-holding card: a stop over shares the account ALREADY owns. No
+// order, no limit price, no cash. It carries whole shares because the
+// protective journal counts coverage in integer ranges.
+const protectPayloadSchema = z.strictObject({
+  protect: z.strictObject({ symbol, qty: z.string().regex(/^[1-9]\d{0,8}$/),
+    stopPrice: price, timeInForce: z.literal('gtc'), extendedHours: z.literal(false),
+    takeProfitPrice: price.optional() }),
+  ...reviewFields
+});
+// Protect first: a payload carrying `protect` must be read as one, never fall
+// through to the order branch and be reported as a malformed order.
+const payloadSchema = z.union([protectPayloadSchema, orderPayloadSchema]);
 const runFields={runKey:z.string().min(1).max(80),runToken:z.string().uuid()};
 const blocker=z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/);
 const assetInfo={symbol,sector:z.string().min(1).max(64),kind:z.enum(['equity','unleveraged_etf'])};
@@ -127,7 +143,7 @@ export async function registerTradeTools(server, { env, now = Date.now, tradingF
     } catch (error) { return failed(contextSubject,error); }
   });
   server.registerTool('create_trade_proposal', {
-    description: 'Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. Supply protection.takeProfitPrice to attach a one-cancels-other exit pair instead of a bare stop: the broker then sells at the target or the stop, whichever comes first, with no further run or approval. timeInForce day is a same-session order and must be marketable against the current quote. timeInForce gtc is a resting order the broker holds across sessions until it fills or its expiry: supply restUntil, a UTC instant within drafting.resting.maxDays, and price a resting buy strictly below the bid or a resting sell strictly above the ask. The owner may edit restUntil before approving. Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.',
+    description: 'Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. Supply protection.takeProfitPrice to attach a one-cancels-other exit pair instead of a bare stop: the broker then sells at the target or the stop, whichever comes first, with no further run or approval. timeInForce day is a same-session order and must be marketable against the current quote. timeInForce gtc is a resting order the broker holds across sessions until it fills or its expiry: supply restUntil, a UTC instant within drafting.resting.maxDays, and price a resting buy strictly below the bid or a resting sell strictly above the ask. The owner may edit restUntil before approving. Instead of an order, send protect to put a stop on shares ALREADY HELD, for a holding protection.positions reports as coverage none or partial: give the symbol, whole shares no greater than its unprotectedQty, and a stopPrice at least 2% below the current bid, optionally with takeProfitPrice above the ask to make it an exit pair. A protect card buys nothing, spends no cash and consumes no turnover allowance, and it is accepted even while protectionReady is false, because it is the remedy for that. Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.',
     inputSchema: z.strictObject({ ...runFields, requestKey: key, contextReceiptId:z.string().uuid().optional(), payload: payloadSchema }), annotations: annotations(false)
   }, async input => {
     try {
@@ -158,8 +174,8 @@ export async function registerTradeTools(server, { env, now = Date.now, tradingF
       // handled failure result with HTTP 200, so neither the tail nor the
       // database showed why. The per-run budget was still charged.
       try{console.log(JSON.stringify({event:'trade_proposal_blocked',runKey:input?.runKey??null,
-        requestKey:input?.requestKey??null,symbol:input?.payload?.order?.symbol??null,
-        side:input?.payload?.order?.side??null,contextReceiptId:input?.contextReceiptId??null,
+        requestKey:input?.requestKey??null,symbol:input?.payload?.order?.symbol??input?.payload?.protect?.symbol??null,
+        side:input?.payload?.order?.side??(input?.payload?.protect?'protect':null),contextReceiptId:input?.contextReceiptId??null,
         code:error?.code??null,status:error instanceof ReviewError?error.status:null,
         message:String(error?.message??'').slice(0,300)}));}catch{}
       return failed('trade-create',error);

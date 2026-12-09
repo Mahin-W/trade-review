@@ -1,5 +1,5 @@
 import { ReviewError } from './errors.mjs';
-import { hashTradeIntent, tradeClientOrderIdFor } from './trade-intents.mjs';
+import { hashTradeIntent, tradeClientOrderIdFor, isProtectCard } from './trade-intents.mjs';
 
 const ACTIVE=['CLAIMED','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED'];
 const TERMINAL=['FILLED','CANCELED','EXPIRED','REJECTED'];
@@ -70,13 +70,50 @@ function protectedBuy(item){
     return target>limit&&(target<10000n||(p.takeProfitPrice.split('.')[1]?.length??0)<=2);
   }catch{return false;}
 }
+/** A protect-a-holding card: whole shares of one symbol and the exact stop,
+ * with no order at all. The shares it protects are already owned, so there is
+ * no entry to confirm and no cash to reserve; the preflight checks the broker's
+ * position instead. Terms are validated here with the same strictness as a
+ * protected buy, because a card this module trusts is a card that places a
+ * live sell order. */
+function protectHolding(item){
+  const p=item?.payload?.protect;
+  if(item?.mode!=='live'||!p||item.payload.order!==undefined||item.clientOrderId!==null)return false;
+  const keys=Object.keys(p);
+  if(keys.length<5||keys.length>6||p.timeInForce!=='gtc'||p.extendedHours!==false
+    ||(keys.length===6&&!Object.hasOwn(p,'takeProfitPrice'))
+    ||!/^[1-9]\d{0,8}$/.test(p.qty)||!/^[A-Z][A-Z0-9.-]{0,14}$/.test(p.symbol))return false;
+  try{
+    const stop=decimal(p.stopPrice,4);
+    if(!(stop>0n&&(stop<10000n||(p.stopPrice.split('.')[1]?.length??0)<=2)))return false;
+    if(!Object.hasOwn(p,'takeProfitPrice'))return true;
+    const target=decimal(p.takeProfitPrice,4);
+    return target>stop&&(target<10000n||(p.takeProfitPrice.split('.')[1]?.length??0)<=2);
+  }catch{return false;}
+}
+/** Either kind of parent a reviewed protective child may hang from. */
+const protectedParent=item=>protectedBuy(item)||protectHolding(item);
+/** What a parent's protection must account for, exactly. A buy owes its whole
+ * confirmed fill INCLUDING any fractional remainder -- a fraction that cannot
+ * be claimed as a whole-share range is a real coverage gap and must stay
+ * visible as one. A protect card owes the holding its owner approved covering.
+ *
+ * Both are pure projections of the parent; whether it may be trusted at all is
+ * established separately, by verifiedParent. */
+export const protectionOwedQty=item=>item?.payload?.protect?Number(item.payload.protect.qty):item?.filledQty;
+/** The whole shares still claimable as a new protective range. Fractions are
+ * not claimable, which is why this floors a buy's fill and protectionOwedQty
+ * does not. */
+export const protectedParentQty=item=>item?.payload?.protect?Number(item.payload.protect.qty):Math.floor(item?.filledQty);
 async function verifiedParent(item){
   const created=Date.parse(item?.createdAt),expires=Date.parse(item?.expiresAt),approved=Date.parse(item?.approval?.approvedAt);
   if(!item||typeof item.payloadHash!=='string'||item.payloadHash!==await hashTradeIntent(item)
     ||item.approval?.decision!=='approve'||item.approval.reviewerId!==item.owner||item.approval.payloadHash!==item.payloadHash
     ||![created,expires,approved].every(Number.isFinite)||approved<created||approved>=expires
     ||[item.createdAt,item.expiresAt,item.approval.approvedAt].some(value=>new Date(value).toISOString()!==value)
-    ||item.clientOrderId!==await tradeClientOrderIdFor(item))
+    // A protect card is never dispatched, so it never earns a client order id,
+    // and demanding that absence is what keeps it from being read as an entry.
+    ||(isProtectCard(item.payload)?item.clientOrderId!==null:item.clientOrderId!==await tradeClientOrderIdFor(item)))
     fail(409,'The exact reviewed protection approval could not be verified.');
   return item;
 }
@@ -90,16 +127,50 @@ export function createProtectionStore(db,{accountId,owner='owner',now=()=>Date.n
   const bounded=rows=>{if(rows.length>LIMIT)fail(503,'The protective journal exceeds the bounded review capacity.');return rows;};
   const childrenQuery=parentId=>db.prepare(`SELECT *, (SELECT payload_hash FROM trade_intents WHERE id=c.parent_id) AS parent_payload_hash FROM trade_protective_orders c WHERE owner=? AND account_id=?${parentId===undefined?' AND NOT EXISTS(SELECT 1 FROM trade_protection_retirements r WHERE r.parent_id=c.parent_id)':' AND parent_id=?'} ORDER BY created_at,id LIMIT 251`)
     .bind(...scope,...(parentId===undefined?[]:[identifier(parentId)]));
-  const parentsQuery=()=>db.prepare(`SELECT * FROM trade_intents t WHERE owner=? AND account_id=? AND mode='live' AND filled_qty>0
-    AND json_extract(payload,'$.order.side')='buy' AND json_extract(payload,'$.protection.type')='stop'
+  // A protect card is authorized by its approval record, not by a fill, and it
+  // stays a parent after its review window expires: the stop it placed is still
+  // at the broker, so dropping it here would report the holding as uncovered.
+  const parentsQuery=()=>db.prepare(`SELECT * FROM trade_intents t WHERE owner=? AND account_id=? AND mode='live'
+    AND json_extract(approval,'$.decision')='approve'
+    AND ((filled_qty>0 AND json_extract(payload,'$.order.side')='buy' AND json_extract(payload,'$.protection.type')='stop')
+      OR (client_order_id IS NULL AND json_extract(payload,'$.protect.symbol') IS NOT NULL))
     AND NOT EXISTS(SELECT 1 FROM trade_protection_retirements r WHERE r.parent_id=t.id) ORDER BY created_at,id LIMIT 251`).bind(...scope);
   const verifiedParents=async result=>{const items=bounded(result.results).map(parent);
-    for(const item of items){await verifiedParent(item);if(!protectedBuy(item))fail(409,'The reviewed protection terms could not be verified.');}
+    for(const item of items){await verifiedParent(item);if(!protectedParent(item))fail(409,'The reviewed protection terms could not be verified.');}
     return items;
   };
   return {
     async claim(input){
       if(input?.owner!==owner||input?.accountId!==accountId||input?.mode!=='live')return null;
+      if(protectHolding(input)){
+        await verifiedParent(input);
+        const item=await readParent(input.id);
+        if(!item)return null;
+        await verifiedParent(item);
+        if(item.payloadHash!==input.payloadHash||!protectHolding(item))return null;
+        // The whole approved holding, as one range from zero: there is no
+        // partial fill to follow, because the shares were owned before the
+        // card was written. A second claim is therefore never correct, and the
+        // insert below refuses one rather than extending the range.
+        const to=Number(item.payload.protect.qty);
+        if(!Number.isSafeInteger(to)||to<1)return null;
+        const at=instant(now());
+        // APPROVED and still inside its review window. An approval whose window
+        // has closed is stale reasoning, and a stop priced against a market an
+        // hour or a week gone is not the protection the owner agreed to; it may
+        // be at or through the current price, which makes it a market sell.
+        const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(`protect-holding-v1:${item.payloadHash}:${to}`)));
+        const clientId='trp-'+Array.from(digest,v=>v.toString(16).padStart(2,'0')).join('').slice(0,40),id=crypto.randomUUID();
+        const row=await db.prepare(`INSERT INTO trade_protective_orders(id,parent_id,owner,account_id,from_qty,to_qty,qty,symbol,stop_price,take_profit_price,client_order_id,state,reserved_qty,created_at,updated_at,last_checked_at)
+          SELECT ?,t.id,t.owner,t.account_id,0,?,?,json_extract(t.payload,'$.protect.symbol'),json_extract(t.payload,'$.protect.stopPrice'),json_extract(t.payload,'$.protect.takeProfitPrice'),?,'CLAIMED',?,?,?,?
+          FROM trade_intents t WHERE t.id=? AND t.owner=? AND t.account_id=? AND t.mode='live' AND t.payload_hash=?
+          AND t.client_order_id IS NULL AND t.state='APPROVED' AND t.expires_at>?
+          AND CAST(json_extract(t.payload,'$.protect.qty') AS INTEGER)=?
+          AND NOT EXISTS(SELECT 1 FROM trade_protective_orders WHERE parent_id=t.id)
+          AND NOT EXISTS(SELECT 1 FROM trade_protection_retirements WHERE parent_id=t.id) RETURNING *`)
+          .bind(id,to,to,clientId,to,at,at,at,item.id,...scope,item.payloadHash,at,to).first();
+        return row?child({...row,parent_payload_hash:item.payloadHash}):null;
+      }
       if(!protectedBuy(input))return null;
       await verifiedParent(input);
       const item=await readParent(input.id);
@@ -181,10 +252,12 @@ export function createProtectionStore(db,{accountId,owner='owner',now=()=>Date.n
       const item=await readParent(input.id);
       if(!item)return false;
       await verifiedParent(item);
-      if(!protectedBuy(item)||item.payloadHash!==input.payloadHash)return false;
+      if(!protectedParent(item)||item.payloadHash!==input.payloadHash)return false;
       const row=await db.prepare(`INSERT INTO trade_protection_retirements(parent_id,account_id,owner,closed_at,reason)
         SELECT id,account_id,owner,?,? FROM trade_intents t WHERE id=? AND owner=? AND account_id=? AND mode='live'
-        AND state IN ('FILLED','CANCELED','EXPIRED','REJECTED') AND NOT EXISTS(SELECT 1 FROM trade_protection_retirements WHERE parent_id=t.id)
+        AND (state IN ('FILLED','CANCELED','EXPIRED','REJECTED')
+          OR (client_order_id IS NULL AND state='APPROVED' AND json_extract(payload,'$.protect.symbol') IS NOT NULL))
+        AND NOT EXISTS(SELECT 1 FROM trade_protection_retirements WHERE parent_id=t.id)
         AND NOT EXISTS(SELECT 1 FROM trade_protective_orders WHERE parent_id=t.id AND state IN ('CLAIMED','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED')) RETURNING parent_id`)
         .bind(instant(now()),reason,item.id,...scope).first();
       return Boolean(row);

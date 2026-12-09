@@ -1,5 +1,5 @@
 import { ReviewError } from './errors.mjs';
-import { tradeOrderAmounts, meetsMinimumBuy, validateProtectivePlan, isRestingOrder, RESTING_MAX_DAYS, RESTING_POOL_LIMIT } from './trade-intents.mjs';
+import { tradeOrderAmounts, meetsMinimumBuy, validateProtectivePlan, validateProtectHolding, isProtectCard, isRestingOrder, MIN_STOP_DISTANCE_BASIS_POINTS, RESTING_MAX_DAYS, RESTING_POOL_LIMIT } from './trade-intents.mjs';
 import { QUOTE_MAX_AGE_MS, SYSTEM_MAX_AGE_MS, FUTURE_SKEW_MS, ABSOLUTE_MAX_AGE_MS } from './freshness.mjs';
 
 // Server-owned classifications, never supplied by a proposal. Unknown holdings
@@ -137,6 +137,23 @@ function spreadCheck({bid,ask},maxPercent){
 // The reviewed limit is a maximum buy price or minimum sell price. A favorable
 // move does not change that authorization; the current quote must still make
 // the exact order marketable and keep a reviewed buy stop below the bid.
+/** A protect-a-holding card places a stop over shares already owned, so there
+ * is no limit price to make marketable. What must be true instead is that the
+ * stop is not already triggered: a stop at or above the bid is not protection,
+ * it is a market sell dressed as one, and it would sell the holding the instant
+ * it reached the broker. The same 2% floor a protected buy applies below its
+ * entry applies here below the bid, for the same reason -- a stop inside
+ * ordinary intraday noise just guarantees selling the first dip. */
+export function validateLiveProtectQuote(payload,quote,now){
+ const plan=validateProtectHolding(payload);
+ const {bid,ask}=quoteNumbers(quote,now);
+ spreadCheck({bid,ask},spreadLimitFor(plan.qty,bid,ask));
+ const stop=Number(plan.stopPrice);
+ check(stop<bid,'PROTECTION_PRICE','The reviewed protective stop must be below the current bid.');
+ check(bid-stop>=bid*MIN_STOP_DISTANCE_BASIS_POINTS/10000,'PROTECTION_PRICE',`The reviewed protective stop must sit at least ${MIN_STOP_DISTANCE_BASIS_POINTS/100}% below the current bid.`);
+ if(plan.takeProfitPrice!==undefined)check(Number(plan.takeProfitPrice)>ask,'PROTECTION_PRICE','The reviewed take-profit must be above the current ask.');
+ return {bid,ask};
+}
 export function validateLiveOrderQuote(payload,quote,now){
  const order=payload?.order,{price,qty}=tradeOrderAmounts(order);
  const {bid,ask}=quoteNumbers(quote,now);

@@ -92,7 +92,12 @@ export function createResearchRunGuard(db,{now=Date.now,portfolioEnv}={}){
      const privateSource=portfolioEnv&&typeof source.url==='string'&&source.url.startsWith(`${portfolioEnv.APP_ORIGIN}/api/trading/portfolio-reviews/`);
      if(urls.has(source.url)&&!privateSource)continue;
      if(!portfolioEnv)fail(409,'Draft sources must come from the saved public research stage.');
-     await assertPortfolioReviewSource(portfolioEnv,{runKey:input.runKey,runToken:input.runToken,url:source.url,symbol:input.payload.order?.symbol,side:input.payload.order?.side},{now});
+     // A protect card is a decision about a position already held, exactly the
+     // category private holdings evidence exists for, so it may cite the same
+     // snapshot a sell may. The snapshot must still actually hold the symbol.
+     await assertPortfolioReviewSource(portfolioEnv,{runKey:input.runKey,runToken:input.runToken,url:source.url,
+      symbol:input.payload.order?.symbol??input.payload.protect?.symbol,
+      side:input.payload.protect?'protect':input.payload.order?.side},{now});
     }
    }
   }

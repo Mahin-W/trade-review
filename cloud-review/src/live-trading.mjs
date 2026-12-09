@@ -1,11 +1,11 @@
 import { createAlpacaClient } from './alpaca.mjs';
 import { ReviewError } from './errors.mjs';
-import { createTradeIntentStore, tradeOrderAmounts, normalizeTradePayload, validateProtectivePlan, isRestingOrder, RESTING_POOL_LIMIT } from './trade-intents.mjs';
+import { createTradeIntentStore, tradeOrderAmounts, normalizeTradePayload, validateProtectivePlan, validateProtectHolding, isProtectCard, intentSymbol, isRestingOrder, RESTING_POOL_LIMIT } from './trade-intents.mjs';
 import { createLiveExecutionEngine } from './live-execution.mjs';
-import { LIVE_POLICY, nativeProtectiveStop, CASH_ONLY_ACTIVATION_VERSION, cashOnlyConfiguration, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveQuote, validateLiveOrderQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
+import { LIVE_POLICY, nativeProtectiveStop, CASH_ONLY_ACTIVATION_VERSION, cashOnlyConfiguration, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveQuote, validateLiveOrderQuote, validateLiveProtectQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
 import { activationFailure } from './activation-diagnostics.mjs';
 import { createContextProofStore } from './context-proof.mjs';
-import {createProtectionStore} from './protection-store.mjs';
+import {createProtectionStore,protectedParentQty} from './protection-store.mjs';
 import {createProtectionCoordinator,reviewedProtectionCoverage} from './protection.mjs';
 import {cancellableProtection} from '../public/review-contract.js';
 import {tradeValuation} from './position-valuation.mjs';
@@ -167,12 +167,12 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   const unresolved=parents.filter(p=>{
    const rows=children.filter(c=>c.parentId===p.id);
    const covered=rows.filter(c=>['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(c.state)).reduce((n,c)=>n+Number(c.qty)-Number(c.filledQty),0);
-   return covered!==Math.floor(Number(p.filledQty));
+   return covered!==Math.floor(Number(protectedParentQty(p)));
   });
   const cleared=[],held=[];
   for(const p of unresolved){
    const rows=children.filter(c=>c.parentId===p.id);
-   const symbol=p.payload.order.symbol;
+   const symbol=intentSymbol(p.payload);
    if(rows.length&&rows.every(c=>TERMINAL_STATES.has(c.state))){
     await env.DB.prepare('INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING')
      .bind('override-protection:'+p.id,env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER,p.id,'override_protection_block','Owner accepted an unprotected position to resume buying.',p.payloadHash,new Date(time()).toISOString()).run();
@@ -416,7 +416,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    if(Array.isArray(result)&&result.length<500)closed=result;
   }catch{/* Optional fill-time enrichment cannot replace the durable journal. */}
   const checkedAt=time(),candidates=[...orders,...closed];
-  return {intents:intents.map(intent=>({...intent,valuation:tradeValuation(intent,{position:positions.find(p=>p.symbol===intent.payload.order.symbol),brokerOrder:candidates.find(order=>order?.client_order_id===intent.clientOrderId&&order?.id===intent.brokerOrderId),checkedAt})})),trading:await status(),protection:{...protectionSummary(positions,orders),...await protectionState(orders),reviewedChildren:(await protectionStore().list()).map(safeChild)},
+  return {intents:intents.map(intent=>({...intent,valuation:tradeValuation(intent,{position:positions.find(p=>p.symbol===intentSymbol(intent.payload)),brokerOrder:candidates.find(order=>order?.client_order_id===intent.clientOrderId&&order?.id===intent.brokerOrderId),checkedAt})})),trading:await status(),protection:{...protectionSummary(positions,orders),...await protectionState(orders),reviewedChildren:(await protectionStore().list()).map(safeChild)},
    executionAudits:audits.results.map(row=>({id:row.id,intentId:row.intent_id,observedAt:row.observed_at,observation:JSON.parse(row.observation),discrepancy:true}))};
  }
  async function create(payload,options={}){
@@ -428,22 +428,30 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   }
   const trading=await requireEnabled();
   requirePolicy(selected);if(trading.policyVersion!==selected.version)fail('POLICY_CHANGED');
-  validateProtectivePlan(payload);if(payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');
+  const protecting=isProtectCard(payload),symbol=intentSymbol(payload);
+  // A protect card is deliberately NOT gated on protectionReady. It is the
+  // remedy for unresolved protection, so refusing it while protection is
+  // unresolved would leave the owner no route back except selling the holding.
+  if(protecting)validateProtectHolding(payload);
+  else{validateProtectivePlan(payload);if(payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');}
   await journal.listIntents({now:time(),limit:100});
   if(Object.hasOwn(options,'requestKey')){
    if(typeof options.contextReceiptId!=='string')fail('CONTEXT_REQUIRED');
    // A two-minute creation receipt does not guarantee current order eligibility.
    // Check the exact terms before saving a card; durable replays return above.
-   const quoteReader=client(),quotes=await readCurrentQuotes(s=>quoteReader.getLatestQuotes(s),[payload.order.symbol],time);
+   const quoteReader=client(),quotes=await readCurrentQuotes(s=>quoteReader.getLatestQuotes(s),[symbol],time);
    requirePolicy(selected);
-   validateLiveOrderQuote(payload,quotes[payload.order.symbol],time());
+   if(protecting)validateLiveProtectQuote(payload,quotes[symbol],time());
+   else validateLiveOrderQuote(payload,quotes[symbol],time());
    try{const result=await journal.createPendingOnce(payload,{requestKey:options.requestKey,requestHash:options.requestHash,contextReceiptId:options.contextReceiptId,now:time()});return {...result,trading};}
    catch(error){if(error instanceof ReviewError)throw error;if(String(error?.message).includes('live_pending_limit'))fail('PENDING_LIMIT',429);fail('JOURNAL_UNAVAILABLE',503);}
   }
-  const freshContext=await context([payload?.order?.symbol]);
+  const freshContext=await context([symbol]);
   requirePolicy(selected);
-  const quote=freshContext.quotes.find(row=>row.symbol===payload.order.symbol);
-  validateLiveOrderQuote(payload,{bp:quote?.bid,ap:quote?.ask,t:quote?.timestamp},time());
+  const quote=freshContext.quotes.find(row=>row.symbol===symbol);
+  const observed={bp:quote?.bid,ap:quote?.ask,t:quote?.timestamp};
+  if(protecting)validateLiveProtectQuote(payload,observed,time());
+  else validateLiveOrderQuote(payload,observed,time());
   try{return {intent:await journal.createPending(payload,{now:time(),contextReceiptId:freshContext.contextReceipt.contextReceiptId}),trading,created:true};}
   catch(error){
    if(error instanceof ReviewError)throw error;
@@ -461,13 +469,48 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   const journal=store(),repeat=intent=>intent?.payloadHash===input.payloadHash&&intent.approval?.payloadHash===input.payloadHash&&intent.approval?.reviewerId===OWNER&&intent.approval?.decision===input.decision;
   let intent=await journal.getIntent(id,{now:time()});
   if(!intent)fail('NOT_FOUND',404);
+  const protecting=isProtectCard(intent.payload);
   if(input.decision==='approve'&&intent.policyVersion!==policy().version)fail('POLICY_CHANGED');
-  if(repeat(intent))return {intent,trading:await status()};
-  if(input.decision==='approve'){validateProtectivePlan(intent.payload);const trading=await requireEnabled();if(intent.payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');}
+  if(repeat(intent)){
+   // Approving a protect card is only half the act: the stop still has to reach
+   // the broker, and the first attempt may have failed its preflight -- a share
+   // count the position could not cover, a transient read outage -- leaving a
+   // durable claim and no order. Re-approving therefore retries and reports
+   // that placement rather than answering with silence, which would read as
+   // "no protection was placed" when the opposite may be true. Placement is
+   // idempotent: an existing stop is reconciled, never duplicated.
+   if(protecting&&input.decision==='approve'){
+    const placement=await protectionCoordinator().protectHolding(intent);
+    return {intent,protection:placement.protection?safeChild(placement.protection):null,
+     placed:placement.placed,placementReason:placement.reason,trading:await status()};
+   }
+   return {intent,trading:await status()};
+  }
+  if(input.decision==='approve'){
+   // The deployment and activation gates apply to a protect card exactly as to
+   // any card -- it sends a live sell order to the broker. The protectionReady
+   // gate does not: this card EXISTS to resolve unprotected shares, so blocking
+   // it on unresolved protection would be a deadlock with no way out but
+   // selling the holding.
+   if(protecting){validateProtectHolding(intent.payload);await requireEnabled();}
+   else{validateProtectivePlan(intent.payload);const trading=await requireEnabled();if(intent.payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');}
+  }
   const currentPolicy=policy();if(input.decision==='approve'&&intent.policyVersion!==currentPolicy.version)fail('POLICY_CHANGED');
   try{intent=await store(currentPolicy).decideExplicit(id,{...input,reviewerId:OWNER,now:time()});}
   catch(error){const current=await journal.getIntent(id,{now:time()});if(repeat(current))return {intent:current,trading:await status()};throw error;}
-  if(input.decision==='approve'){intent=await engine(journal,true).execute(id);await attachExitNow(intent);}
+  if(input.decision==='approve'){
+   // A protect card buys and sells nothing, so the execution engine -- which
+   // reserves cash and claims a client order id -- has no work here and would
+   // refuse the card anyway. Its stop is placed through the protective journal
+   // instead, and placed NOW: the claim is only valid while the review window
+   // is open, so leaving it to the cron risks an approval quietly lapsing.
+   if(protecting){
+    const placement=await protectionCoordinator().protectHolding(intent);
+    return {intent,protection:placement.protection?safeChild(placement.protection):null,
+     placed:placement.placed,placementReason:placement.reason,trading:await status()};
+   }
+   intent=await engine(journal,true).execute(id);await attachExitNow(intent);
+  }
   return {intent,trading:await status()};
  }
  function protectionSummary(positions,orders){

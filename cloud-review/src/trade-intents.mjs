@@ -211,19 +211,67 @@ export function validateProtectivePlan(payload,{required=true}={}) {
   return {type:'stop',stopPrice:plan.stopPrice,timeInForce:'gtc',extendedHours:false,takeProfitPrice:plan.takeProfitPrice};
 }
 
+/** A card that places a reviewed protective stop on shares the account ALREADY
+ * HOLDS. It buys nothing, reserves no cash and carries no entry order: the
+ * shares exist before the card does, so what authorizes the stop is the
+ * broker's own position, not a fill this journal recorded.
+ *
+ * Protection used to arrive only attached to a purchase, which left every
+ * holding whose reviewed range had been retired -- and every share acquired
+ * outside this app -- permanently unprotectable. AMZN, MRK and KO sat that way.
+ *
+ * The absent `order` key is deliberate, not an omission. A protect card must
+ * never reach the cash-dispatch path, and leaving out the one field every
+ * consumer there reads makes that a loud failure rather than a quiet trade
+ * nobody approved. */
+export const isProtectCard=payload=>payload!=null&&typeof payload==='object'&&own(payload,'protect');
+/** The single symbol a card concerns, whichever kind of card it is. */
+export const intentSymbol=payload=>isProtectCard(payload)?payload.protect.symbol:payload?.order?.symbol;
+// The market sits BETWEEN a stop and its take-profit, so an exit pair on a
+// holding must span at least both one-sided minimums; narrower and ordinary
+// noise fills one end immediately.
+export const MIN_PROTECT_BAND_BASIS_POINTS=MIN_STOP_DISTANCE_BASIS_POINTS+MIN_TAKE_PROFIT_BASIS_POINTS;
+export function validateProtectHolding(payload) {
+  const plan=payload?.protect;
+  shape(plan,['symbol','qty','stopPrice','timeInForce','extendedHours'],['takeProfitPrice']);
+  if(typeof plan.symbol!=='string'||!/^[A-Z][A-Z0-9.\-]{0,14}$/.test(plan.symbol))bad('A valid equity symbol is required to protect a holding.');
+  if(plan.timeInForce!=='gtc'||plan.extendedHours!==false)bad('Only a regular-session GTC stop-market is supported.');
+  // Whole shares only, exactly as a protected new buy requires: the protective
+  // journal counts ranges in integers and a fractional stop cannot be covered.
+  if(typeof plan.qty!=='string'||!/^[1-9]\d{0,8}$/.test(plan.qty))bad('Protecting a holding requires whole shares.');
+  const stop=decimalUnits(plan.stopPrice,4);
+  if(stop<=0n||(stop>=10000n&&(plan.stopPrice.split('.')[1]?.length??0)>2))bad('The exact stop must have supported precision and be above zero.');
+  const base={symbol:plan.symbol,qty:plan.qty,stopPrice:plan.stopPrice,timeInForce:'gtc',extendedHours:false};
+  if(!own(plan,'takeProfitPrice'))return base;
+  const target=decimalUnits(plan.takeProfitPrice,4);
+  if(target<=stop||(target>=10000n&&(plan.takeProfitPrice.split('.')[1]?.length??0)>2))bad('The exact take-profit must have supported precision and be above the stop.');
+  if(target-stop<(stop*BigInt(MIN_PROTECT_BAND_BASIS_POINTS))/10000n)bad(`A protective exit pair must span at least ${MIN_PROTECT_BAND_BASIS_POINTS/100}% between its stop and its take-profit.`);
+  return {...base,takeProfitPrice:plan.takeProfitPrice};
+}
+
 function validatePayload(input) {
-  shape(input, ['order', 'rationale', 'risk', 'sources'], ['protection', 'restUntil']);
-  const order = input.order;
-  tradeOrderAmounts(order);
-  const resting = order.timeInForce === 'gtc';
-  if (resting !== own(input, 'restUntil')) bad(resting ? 'A GTC order requires a proposed resting expiry.' : 'A same-session order cannot carry a resting expiry.');
+  // Which kind of card this is decided ONCE, here, by the presence of the
+  // `protect` key, and `shape` then forbids every field the other kind uses:
+  // a protect card cannot smuggle in an order, a protection plan or a resting
+  // expiry, and an order card cannot smuggle in a protect block.
+  const protecting = input != null && Object.getPrototypeOf(input) === Object.prototype && own(input, 'protect');
+  if (protecting) shape(input, ['protect', 'rationale', 'risk', 'sources']);
+  else shape(input, ['order', 'rationale', 'risk', 'sources'], ['protection', 'restUntil']);
+  const order = protecting ? null : input.order;
+  const resting = !protecting && order.timeInForce === 'gtc';
+  if (protecting) validateProtectHolding(input);
+  else {
+    tradeOrderAmounts(order);
+    if (resting !== own(input, 'restUntil')) bad(resting ? 'A GTC order requires a proposed resting expiry.' : 'A same-session order cannot carry a resting expiry.');
+  }
   if (!Array.isArray(input.sources) || input.sources.length < 1 || input.sources.length > TRADE_INTENT_LIMITS.sources) bad('One to twelve sources are required.');
   const sources = Array.from(input.sources, source => {
     shape(source, ['title', 'url'], ['publishedAt']);
     return { title: text(source.title, TRADE_INTENT_LIMITS.sourceTitleCharacters, 'Source title'), url: sourceURL(source.url),
       ...(own(source, 'publishedAt') ? { publishedAt: normalizeSourceTimestamp(source.publishedAt) } : {}) };
   });
-  const value = { order: { symbol: order.symbol, side: order.side, qty: order.qty, limitPrice: order.limitPrice, timeInForce: order.timeInForce },
+  const value = { ...(protecting ? { protect: validateProtectHolding(input) }
+      : { order: { symbol: order.symbol, side: order.side, qty: order.qty, limitPrice: order.limitPrice, timeInForce: order.timeInForce } }),
     ...(resting ? { restUntil: normalizeRestUntil(input.restUntil) } : {}),
     rationale: text(input.rationale, TRADE_INTENT_LIMITS.rationaleCharacters, 'Rationale', true),
     risk: text(input.risk, TRADE_INTENT_LIMITS.riskCharacters, 'Risk', true), sources,
@@ -300,7 +348,7 @@ export function createTradeIntentStore(db, binding) {
     async createPending(payload, { now = Date.now(), contextReceiptId } = {}) {
       const createdAt = clock(now), { value, body } = validatePayload(payload);
       sourceDates(value,now);
-      const evidence=contextReceiptId===undefined?null:await proof(contextReceiptId,value.order.symbol,now);
+      const evidence=contextReceiptId===undefined?null:await proof(contextReceiptId,intentSymbol(value),now);
       const intent = { id: crypto.randomUUID(), owner, accountId, mode, policyVersion, payload: value,
         evidence, createdAt, expiresAt: clock(now + (mode==='live'?TRADE_INTENT_LIMITS.reviewMilliseconds:TRADE_INTENT_LIMITS.paperReviewMilliseconds)) };
       const payloadHash = await hashTradeIntent(intent);
@@ -330,7 +378,7 @@ export function createTradeIntentStore(db, binding) {
       const existing = await receipt();
       if (existing) return replay(existing);
       sourceDates(value,now);
-      const evidence=contextReceiptId===undefined?null:await proof(contextReceiptId,value.order.symbol,now);
+      const evidence=contextReceiptId===undefined?null:await proof(contextReceiptId,intentSymbol(value),now);
       const intent = { id: crypto.randomUUID(), owner, accountId, mode, policyVersion, payload: value,
         evidence,createdAt, expiresAt: clock(now + TRADE_INTENT_LIMITS.reviewMilliseconds) };
       const payloadHash = await hashTradeIntent(intent);
@@ -382,7 +430,7 @@ export function createTradeIntentStore(db, binding) {
       const at = clock(now);
       await expire(at);
       const item=await integrity(await read(id));
-      if(mode==='live'&&decision==='approve')validateContextEvidence(item?.evidence,{symbol:item?.payload.order.symbol,now});
+      if(mode==='live'&&decision==='approve')validateContextEvidence(item?.evidence,{symbol:intentSymbol(item?.payload),now});
       // Claude's proposed expiry is only a recommendation. What binds the order
       // is the value in this approval record, which the owner may have edited,
       // so a resting card is authorized for exactly the life the owner chose.
@@ -404,7 +452,12 @@ export function createTradeIntentStore(db, binding) {
       hash(expectedHash); timestamp(claimedAt);
       const item = await integrity(await read(id));
       if (!item || item.payloadHash !== expectedHash) return false;
-      if(mode==='live')try{validateContextEvidence(item.evidence,{symbol:item.payload.order.symbol,now:Date.parse(claimedAt)});}catch{return false;}
+      // A protect card carries no order, reserves no cash and is never
+      // dispatched by the execution engine: its stop is claimed by the
+      // protective journal, against shares the broker already reports. Refusing
+      // it here means the cash path cannot take it even by mistake.
+      if (isProtectCard(item.payload)) bad('A protect-a-holding card is not a dispatchable order.');
+      if(mode==='live')try{validateContextEvidence(item.evidence,{symbol:intentSymbol(item.payload),now:Date.parse(claimedAt)});}catch{return false;}
       const { qty, notional } = tradeOrderAmounts(item.payload.order);
       if (clientOrderId !== await tradeClientOrderIdFor(item) || remainingQty !== qty ||
           reservedCash !== (item.payload.order.side === 'buy' ? notional : 0)) bad('Reservation must exactly match the reviewed order and stable client ID.');

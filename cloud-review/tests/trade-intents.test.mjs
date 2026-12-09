@@ -22,7 +22,8 @@ const payload = (change = {}) => ({
 const fail = status => error => error.status === status;
 const create = async (store, data = payload(), now = NOW) => {
  const {db,binding}=stores.get(store);
- const proof=binding.mode==='live'&&Number.isSafeInteger(now)&&now>=0&&/^[A-Z][A-Z0-9.-]{0,14}$/.test(data?.order?.symbol??'')?await mintProof(db,binding,data.order.symbol,now):null;
+ const subject=data?.order?.symbol??data?.protect?.symbol??'';
+ const proof=binding.mode==='live'&&Number.isSafeInteger(now)&&now>=0&&/^[A-Z][A-Z0-9.-]{0,14}$/.test(subject)?await mintProof(db,binding,subject,now):null;
  return store.createPending(data, { now,...(proof?{contextReceiptId:proof.contextReceiptId}:{}) });
 };
 async function approved(store, data = payload(), now = NOW) {
@@ -570,4 +571,108 @@ test('optional reviewed protection is exact and hash-bound while legacy payloads
  for(const change of [{qty:'0.4'},{qty:'1.1'}])assert.throws(()=>validateProtectivePlan({...protectedValue,order:{...value.order,...change}}));
  for(const change of [{stopPrice:'100.00'},{stopPrice:'95.001'},{extendedHours:true},{timeInForce:'day'},{type:'stop_limit'},{extra:true}])assert.throws(()=>normalizeTradePayload({...protectedValue,protection:{...protectedValue.protection,...change}}));
  assert.throws(()=>normalizeTradePayload({...protectedValue,order:{...value.order,side:'sell'}}));
+});
+
+// --- The protect-a-holding card --------------------------------------------
+// A second kind of card: whole shares of one symbol and the exact stop, over
+// shares the account already owns. It carries no order, which is what keeps it
+// out of the cash-dispatch path, so the validator's job is to make the two
+// kinds impossible to confuse in either direction.
+const protectPayload=(change={})=>({
+  protect:{symbol:'DEMO',qty:'6',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false,...change},
+  rationale:'The holding carries no stop.',risk:'A stop is not a guaranteed fill.',
+  sources:[{title:'Source shape fixture',url:'https://www.sec.gov/newsroom'}]
+});
+
+test('a protect card normalizes to its exact approved terms and nothing else',()=>{
+  const value=tradeIntents.normalizeTradePayload(protectPayload());
+  assert.deepEqual(value.protect,{symbol:'DEMO',qty:'6',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false});
+  assert.equal(Object.hasOwn(value,'order'),false);
+  assert.equal(tradeIntents.isProtectCard(value),true);
+  assert.equal(tradeIntents.intentSymbol(value),'DEMO');
+  const pair=tradeIntents.normalizeTradePayload(protectPayload({takeProfitPrice:'130.00'}));
+  assert.equal(pair.protect.takeProfitPrice,'130.00');
+});
+
+test('a card is one kind or the other, never both and never a hybrid',()=>{
+  // The two shapes cannot be mixed in either direction. A protect card that
+  // could smuggle an order past the validator would be a trade nobody reviewed.
+  assert.throws(()=>tradeIntents.normalizeTradePayload({...protectPayload(),order:{symbol:'DEMO',side:'buy',qty:'1',limitPrice:'10.00',timeInForce:'day'}}),fail(400));
+  assert.throws(()=>tradeIntents.normalizeTradePayload({...protectPayload(),protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}),fail(400));
+  assert.throws(()=>tradeIntents.normalizeTradePayload({...protectPayload(),restUntil:at(86400000)}),fail(400));
+  assert.throws(()=>tradeIntents.normalizeTradePayload({...payload(),protect:protectPayload().protect}),fail(400));
+  assert.equal(tradeIntents.isProtectCard(tradeIntents.normalizeTradePayload(payload())),false);
+});
+
+test('a protect card requires whole shares, a real symbol and a regular-session GTC stop',()=>{
+  for(const change of [{qty:'6.5'},{qty:'0'},{qty:''},{qty:6},{symbol:'demo'},{symbol:''},
+    {timeInForce:'day'},{extendedHours:true},{stopPrice:'0'},{stopPrice:'-1'},{stopPrice:'90.00001'}]){
+    assert.throws(()=>tradeIntents.normalizeTradePayload(protectPayload(change)),fail(400),JSON.stringify(change));
+  }
+});
+
+test('a take-profit on a holding must span both one-sided minimums above the stop',()=>{
+  // The market sits between the two, so a band narrower than stop-distance plus
+  // take-profit-distance gets one end filled on ordinary noise.
+  assert.equal(tradeIntents.MIN_PROTECT_BAND_BASIS_POINTS,300);
+  assert.throws(()=>tradeIntents.normalizeTradePayload(protectPayload({takeProfitPrice:'90.00'})),fail(400));
+  assert.throws(()=>tradeIntents.normalizeTradePayload(protectPayload({takeProfitPrice:'89.00'})),fail(400));
+  assert.throws(()=>tradeIntents.normalizeTradePayload(protectPayload({takeProfitPrice:'92.69'})),fail(400));
+  assert.equal(tradeIntents.normalizeTradePayload(protectPayload({takeProfitPrice:'92.70'})).protect.takeProfitPrice,'92.70');
+});
+
+test('a protect card is journaled, hashed and approved like any card but reserves no cash',async()=>{
+  const db=database();try{
+    const store=createTradeIntentStore(db,scope);
+    const item=await create(store,protectPayload());
+    assert.equal(item.state,'PENDING');
+    assert.equal(item.reservedCash,0);
+    assert.equal(item.resting,false);
+    assert.equal(item.clientOrderId,null);
+    assert.equal(item.payloadHash,await hashTradeIntent(item));
+    const decided=await store.decideExplicit(item.id,{payloadHash:item.payloadHash,reviewerId:scope.owner,decision:'approve',now:NOW+1});
+    assert.equal(decided.state,'APPROVED');
+    assert.equal(decided.clientOrderId,null);
+    assert.equal(decided.approval.restUntil,undefined);
+  }finally{db.close();}
+});
+
+test('a protect card can never be claimed as a dispatchable order',async()=>{
+  const db=database();try{
+    const store=createTradeIntentStore(db,scope);
+    const item=await approved(store,protectPayload());
+    // The cash path reserves money and a client order id. A protect card has
+    // neither, and must be refused by name rather than failing later as a
+    // malformed order.
+    await assert.rejects(store.claimIntent(item.id,{expectedHash:item.payloadHash,
+      clientOrderId:await tradeClientOrderIdFor(item),reservedCash:0,remainingQty:6,claimedAt:at(2)}),
+      error=>error.status===400&&/not a dispatchable order/.test(error.message));
+    assert.equal((await store.getIntent(item.id,{now:NOW+3})).state,'APPROVED');
+  }finally{db.close();}
+});
+
+test('a protect card and an order card for the same symbol hash differently',async()=>{
+  // The hash is what the owner's approval is bound to, so two different
+  // decisions must never be able to share one.
+  const a=await hashTradeProposalPayload(tradeIntents.normalizeTradePayload(protectPayload()));
+  const b=await hashTradeProposalPayload(tradeIntents.normalizeTradePayload(payload()));
+  assert.notEqual(a,b);
+  assert.equal(a,await hashTradeProposalPayload(tradeIntents.normalizeTradePayload(protectPayload())));
+});
+
+test('the phone alert for a protect card names the holding it protects',async()=>{
+  const db=database();try{
+    // The trade push carries the symbol, side and quantity out of the saved
+    // payload. A protect card has no order, so without naming its own fields
+    // the alert said "undefined" for all three and the owner could not tell
+    // what they were being asked to approve.
+    const store=createTradeIntentStore(db,scope);
+    const item=await create(store,protectPayload());
+    const row=await db.prepare('SELECT payload FROM notification_events WHERE subject=?').bind(item.id).first();
+    assert.deepEqual(JSON.parse(row.payload),{tradeIntentId:item.id,tradeSymbol:'DEMO',tradeSide:'protect',tradeQty:'6'});
+    // An order card is unchanged.
+    const buy=await create(store,payload());
+    const buyRow=await db.prepare('SELECT payload FROM notification_events WHERE subject=?').bind(buy.id).first();
+    assert.deepEqual(JSON.parse(buyRow.payload),{tradeIntentId:buy.id,tradeSymbol:'DEMO',tradeSide:'buy',tradeQty:'10'});
+  }finally{db.close();}
 });

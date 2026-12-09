@@ -18,7 +18,8 @@ export async function mintLegacyProof(db,binding,symbol,now,duration=900000){
 }
 
 export async function seedLegacyPending(db,binding,payload,now,duration=900000){
- const evidence=await mintLegacyProof(db,binding,payload.order.symbol,now,duration);
+ // A protect card names its symbol under protect, having no order at all.
+ const evidence=await mintLegacyProof(db,binding,payload.order?.symbol??payload.protect?.symbol,now,duration);
  const intent={...binding,id:crypto.randomUUID(),payload,evidence,createdAt:new Date(now).toISOString(),expiresAt:new Date(now+duration).toISOString()};
  intent.payloadHash=await hashTradeIntent(intent);
  await db.prepare("INSERT INTO trade_intents(id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,state,updated_at,evidence) VALUES(?,?,?,?,?,?,?,?,?,'PENDING',?,?)").bind(intent.id,binding.owner,binding.accountId,binding.mode,binding.policyVersion,JSON.stringify(payload),intent.payloadHash,intent.createdAt,intent.expiresAt,intent.createdAt,JSON.stringify(evidence)).run();

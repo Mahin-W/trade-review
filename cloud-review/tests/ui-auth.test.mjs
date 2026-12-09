@@ -3175,3 +3175,172 @@ test('a retry says so when there is no live book, rather than quietly reusing th
  assert.match(h.elements.get('error').textContent,/No live quote is available/);
  assert.match(h.elements.get('error').textContent,/the limit is still the one that was refused/);
 });
+
+// --- Protect-a-holding cards in the browser -------------------------------
+// This app refuses to display a card it cannot fully verify, so a card shape
+// the client does not know is a card the owner never sees. For protection that
+// would mean the capability silently not existing: the server would accept the
+// card, the phone would buzz, and the Proposals screen would be empty.
+const protectCardIntent=(overrides={})=>tradeIntent({id:'3a7c55d1-2222-4b33-9c55-ddddeeeeffff',
+ origin:'claude',payloadHash:'d'.repeat(64),
+ createdAt:new Date(Date.now()-5000).toISOString(),
+ payload:{protect:{symbol:'AAPL',qty:'6',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false},
+  rationale:'This holding carries no stop and is a material share of the account.',
+  risk:'A stop is not a guaranteed exit price and does not protect outside the regular session.',
+  sources:[{title:'Company filing',url:'https://www.sec.gov/newsroom'}]},
+ ...overrides});
+const protectHarness=async(overrides={},intentOverrides={})=>{
+ const card=protectCardIntent(intentOverrides);
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[card],...overrides});
+ h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,
+  positions:[{symbol:'AAPL',heldQty:'6',protectedQty:'0',unprotectedQty:'6',coverage:'none',orderTypes:[],guaranteedFill:false}],
+  reviewedChildren:[],unresolvedProtection:0,...overrides.protection};
+ await h.click('refresh');
+ return {h,card};
+};
+
+test('a protect-a-holding card is shown, priced against the market and approvable',async()=>{
+ const {h,card}=await protectHarness({quotes:ownerQuotes({quotes:{AAPL:{bid:'100.0000',ask:'100.0200',spread:'0.0200',observedAt:new Date().toISOString(),status:'available'}}})});
+ const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+ assert.match(text,/Protect 6 AAPL you already own with a stop at/);
+ assert.match(text,/buys nothing and spends no cash/);
+ // The distance below the market is the whole decision, so it is stated.
+ assert.match(text,/5\.00% below the bid/);
+ assert.match(text,/Cash required/);
+ assert.match(text,/None\. Nothing is bought\./);
+ // And the honest caveats about what a stop is.
+ assert.match(text,/becomes a market order/);
+ assert.match(text,/not protection outside the regular session/);
+ const approve=tradeNodes(h).find(node=>node.tagName==='BUTTON'&&node.dataset?.decision==='approve');
+ assert.ok(approve,'the card must offer an approve button');
+ assert.equal(approve.textContent,'Approve & place the stop');
+ assert.equal(approve.disabled,false);
+ approve.events.get('click')();await h.settle();
+ assert.deepEqual(h.requests.filter(r=>r.method==='POST').map(r=>({path:r.path,body:r.body})),
+  [{path:`/api/trade-intents/${card.id}/decision`,body:{decision:'approve',payloadHash:card.payloadHash}}]);
+});
+
+test('a protect card stays approvable while unresolved protection blocks every buy',async()=>{
+ // The buy path is frozen in exactly this state, and this card is the way out
+ // of it. If the button were greyed here the owner's only remedy would be to
+ // sell the position.
+ const {h}=await protectHarness({trading:tradingStatus({protectionReady:false,unresolvedProtection:1})});
+ const approve=tradeNodes(h).find(node=>node.tagName==='BUTTON'&&node.dataset?.decision==='approve');
+ assert.equal(approve.disabled,false);
+ const blocked=tradeNodes(h).find(node=>node.className?.includes?.('approve-blocked'));
+ assert.equal(blocked.textContent,'');
+ // A buy card in the same state is still blocked, and says why.
+ const buy=tradeIntent({id:'4b8d66e2-3333-4c44-ad66-eeeeffff0000',
+  payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'2',limitPrice:'100.00',timeInForce:'day'},
+   protection:{type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false}}});
+ h.backend.intents=[buy];await h.click('refresh');
+ assert.match(tradeNodes(h).map(n=>n.textContent).join(' '),/no working protective stop yet/);
+});
+
+test('an approved protect card reports the stop itself, not just that the approval was recorded',async()=>{
+ const card=protectCardIntent({state:'APPROVED',
+  approval:{decision:'approve',payloadHash:'d'.repeat(64),reviewerId:'owner',approvedAt:new Date(Date.now()-2000).toISOString()}});
+ const child={id:'22345678-1234-1234-1234-123456789abc',parentId:card.id,parentPayloadHash:card.payloadHash,
+  symbol:'AAPL',qty:6,filledQty:0,stopPrice:'95.00',state:'ACKNOWLEDGED'};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[card]});
+ h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,positions:[],reviewedChildren:[child],unresolvedProtection:0};
+ await h.click('refresh');
+ // "Approval recorded; order not submitted" is true of the card row and the
+ // worst possible answer to "are my shares covered?".
+ const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+ assert.match(text,/Protected\. Alpaca is holding a 6-share stop at/);
+ assert.doesNotMatch(text,/order not submitted/);
+});
+
+test('an approved protect card whose stop never landed says so instead of claiming protection',async()=>{
+ const card=protectCardIntent({state:'APPROVED',
+  approval:{decision:'approve',payloadHash:'d'.repeat(64),reviewerId:'owner',approvedAt:new Date(Date.now()-2000).toISOString()}});
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[card]});
+ h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,positions:[],reviewedChildren:[],unresolvedProtection:1};
+ await h.click('refresh');
+ assert.match(tradeNodes(h).map(node=>node.textContent).join(' '),/no stop is recorded yet\. Approve again to retry/);
+});
+
+test('an approved protect card whose stop cannot be confirmed refuses to call the holding protected',async()=>{
+ const card=protectCardIntent({state:'APPROVED',
+  approval:{decision:'approve',payloadHash:'d'.repeat(64),reviewerId:'owner',approvedAt:new Date(Date.now()-2000).toISOString()}});
+ const child={id:'32345678-1234-1234-1234-123456789abc',parentId:card.id,parentPayloadHash:card.payloadHash,
+  symbol:'AAPL',qty:6,filledQty:0,stopPrice:'95.00',state:'UNKNOWN',reason:'PROTECTION_LOOKUP_UNCERTAIN'};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[card]});
+ h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,positions:[],reviewedChildren:[child],unresolvedProtection:1};
+ await h.click('refresh');
+ const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+ assert.match(text,/could not be confirmed at Alpaca/);
+ assert.match(text,/Do not assume these shares are protected/);
+});
+
+test('a malformed protect card is refused by the client rather than half rendered',async()=>{
+ for(const protect of [
+   {symbol:'AAPL',qty:'6.5',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false},
+   {symbol:'AAPL',qty:'6',stopPrice:'95.00',timeInForce:'day',extendedHours:false},
+   {symbol:'AAPL',qty:'6',stopPrice:'95.00',timeInForce:'gtc',extendedHours:true},
+   {symbol:'AAPL',qty:'6',stopPrice:'0',timeInForce:'gtc',extendedHours:false},
+   {symbol:'AAPL',qty:'6',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false,takeProfitPrice:'90.00'}]){
+  const card=protectCardIntent();card.payload={...card.payload,protect};
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[card]});
+  await h.click('refresh');
+  assert.doesNotMatch(tradeNodes(h).map(node=>node.textContent).join(' '),/Protect 6/,JSON.stringify(protect));
+ }
+});
+
+test('a card claiming to be both a protect and an order is refused outright',async()=>{
+ // Whichever half such a card were read as, the other half would be terms the
+ // owner approved without being shown them.
+ const card=protectCardIntent();
+ card.payload={...card.payload,order:{symbol:'AAPL',side:'buy',qty:'2',limitPrice:'100.00',timeInForce:'day'}};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[card]});
+ await h.click('refresh');
+ const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+ assert.doesNotMatch(text,/Protect 6/);
+ assert.doesNotMatch(text,/Buy 2 AAPL/);
+});
+
+test('an exit pair over a holding says both ends sell without another approval',async()=>{
+ const {h}=await protectHarness({},{payload:{protect:{symbol:'AAPL',qty:'6',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false,takeProfitPrice:'130.00'},
+  rationale:'This holding carries no stop and is a material share of the account.',
+  risk:'A stop is not a guaranteed exit price and does not protect outside the regular session.',
+  sources:[{title:'Company filing',url:'https://www.sec.gov/newsroom'}]}});
+ const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+ assert.match(text,/one-cancels-other exit pair/);
+ assert.match(text,/Take-profit/);
+ assert.match(text,/both sides can fill/);
+});
+
+test('approving a protect card refuses to bind terms that are not the ones on screen',async()=>{
+ // The button closes over the card as it was rendered. If the stored card has
+ // since changed, approving must send nothing: every approved term is compared,
+ // or an approval binds a stop the owner was never shown. The payload hash AND
+ // the evidence are deliberately held identical here, so the term comparison is
+ // the only thing that can catch each drift.
+ for(const drift of [{stopPrice:'80.00'},{qty:'3'},{symbol:'MSFT'},{takeProfitPrice:'130.00'},{extendedHours:true},{timeInForce:'day'}]){
+  const {h,card}=await protectHarness();
+  const approve=tradeNodes(h).find(node=>node.tagName==='BUTTON'&&node.dataset?.decision==='approve');
+  assert.ok(approve,'the unchanged card must be approvable to begin with');
+  h.backend.intents=[{...card,payload:{...card.payload,protect:{...card.payload.protect,...drift}}}];
+  await h.click('refresh');
+  approve.events.get('click')();await h.settle();
+  assert.deepEqual(h.requests.filter(r=>r.method==='POST'),[],`drift ${JSON.stringify(drift)} must not be approved`);
+ }
+ // The same click on a card that has not drifted does send.
+ const {h,card}=await protectHarness();
+ const approve=tradeNodes(h).find(node=>node.tagName==='BUTTON'&&node.dataset?.decision==='approve');
+ approve.events.get('click')();await h.settle();
+ assert.deepEqual(h.requests.filter(r=>r.method==='POST').map(r=>r.body),[{decision:'approve',payloadHash:card.payloadHash}]);
+});
+
+test('a protect card that reports a filled quantity is refused, not shown',async()=>{
+ // A protect card is not an order and can never fill. A filled quantity on one
+ // means the row is not what it claims to be, and the terms on screen cannot be
+ // trusted to be the terms in force.
+ for(const overrides of [{filledQty:3},{state:'FILLED',filledQty:6},{state:'ACKNOWLEDGED'},{state:'PARTIALLY_FILLED',filledQty:1}]){
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+   intents:[protectCardIntent(overrides)]});
+  await h.click('refresh');
+  assert.doesNotMatch(tradeNodes(h).map(node=>node.textContent).join(' '),/Protect 6/,JSON.stringify(overrides));
+ }
+});

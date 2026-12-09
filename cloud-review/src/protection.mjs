@@ -1,6 +1,6 @@
 import {observeLiveOrder} from './live-execution.mjs';
 import {ReviewError} from './errors.mjs';
-import {createProtectionStore} from './protection-store.mjs';
+import {createProtectionStore,protectedParentQty,protectionOwedQty} from './protection-store.mjs';
 import {cashOnlyConfiguration,eligibleLiveAccount} from './live-risk.mjs';
 
 const INCIDENT_ID='00000000-0000-4000-8000-000000000002';
@@ -99,7 +99,9 @@ export function reviewedProtectionCoverage(parents,children,orders){
  let unresolvedProtection=0,pending=0n;
  if(orders!==undefined)check(Array.isArray(orders)&&orders.length<500);
  for(const parent of parents){
-  let covered=0n;const bought=q(parent.filledQty);
+  // What this parent owes protection on: a buy owes its confirmed fill, a
+  // protect card owes the whole holding its owner approved covering.
+  let covered=0n;const bought=q(protectionOwedQty(parent));
   for(const child of children.filter(c=>c.parentId===parent.id)){
    let seen=child;
    if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(child.state)&&orders!==undefined){
@@ -177,9 +179,17 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
    // journal alone cannot establish that a later broker correction did not
    // bust/reduce the acquisition while older same-symbol holdings remain.
    snapshot=await broker.snapshotProtection(child.symbol);
-   const parentOrder=await broker.getOrderByClientId(parent.clientOrderId);
-   const entry=observeLiveOrder(parentOrder,parent,parent.clientOrderId);
-   check(q(entry.filledQty)>=q(child.toQty),'PROTECTION_PARENT_CHANGED');
+   // Reconfirming the entry fill guards against a broker correction busting or
+   // reducing the acquisition after the journal recorded it. A protect card has
+   // no entry to reconfirm -- its shares predate it -- so for one of those the
+   // position check below IS the whole authorization, and it is the stronger
+   // check of the two: it reads what the account actually holds right now
+   // rather than what one historical order reported.
+   if(!parent?.payload?.protect){
+    const parentOrder=await broker.getOrderByClientId(parent.clientOrderId);
+    const entry=observeLiveOrder(parentOrder,parent,parent.clientOrderId);
+    check(q(entry.filledQty)>=q(child.toQty),'PROTECTION_PARENT_CHANGED');
+   }
    const at=clock(),captured=Date.parse(snapshot?.capturedAt),market=Date.parse(snapshot?.clock?.timestamp);
    check(snapshot?.mode==='live'&&snapshot.coherent===true&&snapshot.account?.id===accountId&&eligibleLiveAccount(snapshot.account)&&cashOnlyConfiguration(snapshot.configuration));
    for(const flag of ['suspend_trade','closing_transactions_only'])check(!Object.hasOwn(snapshot.configuration,flag)||typeof snapshot.configuration[flag]==='boolean');
@@ -229,6 +239,30 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
  return {
   store,
   reconcile,
+  /** Place the stop a just-approved protect card authorizes, for that card
+   * alone, now. The five-minute cron would find it eventually, but a protect
+   * card is claimable ONLY while its review window is open: a cycle busy
+   * reconciling something else could let the approval lapse unclaimed, and the
+   * owner would have approved protection that silently never arrived. The
+   * outcome is returned rather than swallowed, so the approval response can say
+   * whether the stop actually reached the broker.
+   *
+   * Idempotent by construction: an existing child is reconciled, never
+   * duplicated, and the claim itself refuses a second range on a protect card. */
+  async protectHolding(parent){
+   const at=clock(),token=crypto.randomUUID(),leaseUntil=at+60000;
+   const lease=await db.prepare('INSERT INTO trade_protection_lease(account_id,token,expires_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET token=excluded.token,expires_at=excluded.expires_at WHERE expires_at<=? RETURNING token').bind(accountId,token,leaseUntil,at).first();
+   if(!lease)return {placed:false,busy:true,protection:null,reason:'PROTECTION_BUSY'};
+   try{
+    scope();
+    const existing=(await store.list(parent.id))[0];
+    let child=existing??await store.claim(parent);
+    if(!child)return {placed:false,busy:false,protection:null,reason:'PROTECTION_NOT_CLAIMED'};
+    child=child.state==='CLAIMED'&&!child.dispatchStartedAt?await submit(child,parent,leaseUntil):await reconcile(child);
+    return {placed:['ACKNOWLEDGED','PARTIALLY_FILLED','FILLED'].includes(child.state),busy:false,protection:child,reason:child.reason??null};
+   }catch(error){return {placed:false,busy:false,protection:null,reason:typeof error?.code==='string'?error.code:'PROTECTION_UNAVAILABLE'};}
+   finally{await db.prepare('DELETE FROM trade_protection_lease WHERE account_id=? AND token=?').bind(accountId,token).run();}
+  },
   async maintain(){
    let processed=false,child=null,workKind=null;const at=clock(),token=crypto.randomUUID(),leaseUntil=at+60000;
    const lease=await db.prepare('INSERT INTO trade_protection_lease(account_id,token,expires_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET token=excluded.token,expires_at=excluded.expires_at WHERE expires_at<=? RETURNING token').bind(accountId,token,leaseUntil,at).first();
@@ -245,7 +279,7 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
     }
     if(!processed){
      if(cursor?.last_kind==='range'&&children.some(c=>ACTIVE.has(c.state))){child=await store.next();workKind='reconcile';}
-     if(!child)for(const p of parents){const high=children.filter(c=>c.parentId===p.id).reduce((n,c)=>Math.max(n,c.toQty),0);if(Math.floor(p.filledQty)>high){child=await store.claim(p);if(child){workKind='range';break;}}}
+     if(!child)for(const p of parents){const high=children.filter(c=>c.parentId===p.id).reduce((n,c)=>Math.max(n,c.toQty),0);if(protectedParentQty(p)>high){child=await store.claim(p);if(child){workKind='range';break;}}}
      const flatCandidates=parents.some(p=>TERMINAL.has(p.state)&&children.some(c=>c.parentId===p.id)&&children.filter(c=>c.parentId===p.id).every(c=>TERMINAL.has(c.state)));
      if(!child&&(!flatCandidates||Math.floor(clock()/120000)%2===1)){child=await store.next();workKind='reconcile';}
      if(child){processed=true;child=child.state==='CLAIMED'&&!child.dispatchStartedAt?await submit(child,parents.find(p=>p.id===child.parentId),leaseUntil):await reconcile(child);}
@@ -258,9 +292,10 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
      const candidates=parents.filter(p=>TERMINAL.has(p.state)&&children.some(c=>c.parentId===p.id)&&children.filter(c=>c.parentId===p.id).every(c=>TERMINAL.has(c.state)));
      const p=candidates[Math.floor(clock()/240000)%candidates.length];
      if(p){
-      processed=true;const snapshot=await broker.snapshotProtection(p.payload.order.symbol),at=clock(),captured=Date.parse(snapshot?.capturedAt);
+      const parentSymbol=p.payload.protect?p.payload.protect.symbol:p.payload.order.symbol;
+      processed=true;const snapshot=await broker.snapshotProtection(parentSymbol),at=clock(),captured=Date.parse(snapshot?.capturedAt);
       check(snapshot?.mode==='live'&&snapshot.coherent===true&&snapshot.account?.id===accountId&&Number.isFinite(captured)&&captured<=at&&at<captured+10000&&Array.isArray(snapshot.positions));
-      const held=snapshot.positions.filter(position=>position.symbol===p.payload.order.symbol);check(held.length<=1);
+      const held=snapshot.positions.filter(position=>position.symbol===parentSymbol);check(held.length<=1);
       if(held.length===0||units(held[0].qty)===0n)await store.retire(p,{reason:'VERIFIED_FLAT_POSITION'});
       // The owner cancelled this stop themselves, in this app, and an operator
       // action records that they did. A cancelled stop is a DECISION, not an

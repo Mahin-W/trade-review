@@ -355,3 +355,51 @@ test('default trade drafting guard refuses omitted leases before any account rea
  const response=await registered.get('get_trade_context').callback({symbols:['AAPL']});
  assert.equal(response.isError,true);assert.equal(response.structuredContent.status,400);
 });
+
+test('Claude can draft a protect-a-holding card, and only in the exact accepted shape',async t=>{
+ const f=fixture(t);await f.enable();
+ const protectPayload=change=>({protect:{symbol:'AAPL',qty:'6',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false,...change},
+   rationale:'The holding carries no stop.',risk:'A stop is not a guaranteed fill.',
+   sources:[{title:'Source fixture',url:'https://www.sec.gov/newsroom'}]});
+ const created=await f.invoke('create_trade_proposal',{requestKey:'protect-aapl-1',payload:protectPayload()});
+ assert.equal(created.result.isError,false,JSON.stringify(created));
+ assert.equal(content(created).created,true);
+ assert.equal(f.creates,1);
+ const saved=JSON.parse((await f.db.prepare('SELECT payload FROM trade_intents').first()).payload);
+ assert.deepEqual(saved.protect,{symbol:'AAPL',qty:'6',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false});
+ assert.equal(Object.hasOwn(saved,'order'),false);
+ // The schema is the first gate, and these shapes must die on it rather than
+ // deeper: fractional shares the protective journal cannot count, a stop that
+ // could rest outside the regular session, and a card pretending to be both
+ // kinds at once. A schema rejection carries no result body at all, whereas the
+ // payload validator answers with a status and a sentence -- so asserting the
+ // absence is what pins the refusal to the boundary, where the model is told
+ // which field is wrong instead of just being told no.
+ let key=0;
+ for(const bad of [protectPayload({qty:'6.5'}),protectPayload({qty:'0'}),protectPayload({qty:'06'}),
+   protectPayload({timeInForce:'day'}),protectPayload({extendedHours:true}),protectPayload({symbol:'aapl'}),
+   {...protectPayload(),order:payload().order},{...protectPayload(),restUntil:new Date(NOW+86400000).toISOString()},
+   {...protectPayload(),protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}]){
+  const rejected=await f.invoke('create_trade_proposal',{requestKey:`protect-bad-${key++}`,payload:bad});
+  assert.equal(rejected.result.isError,true,JSON.stringify(bad));
+  assert.equal(rejected.result.structuredContent,undefined,JSON.stringify(bad));
+ }
+ // And one the schema allows but the reviewed terms do not, to show the second
+ // gate still answers in its own voice.
+ const narrow=await f.invoke('create_trade_proposal',{requestKey:'protect-narrow',payload:protectPayload({takeProfitPrice:'90.50'})});
+ assert.equal(narrow.result.structuredContent.status,400);
+ assert.match(narrow.result.structuredContent.error,/must span at least 3%/);
+ assert.equal(f.creates,1);
+ assert.equal((await f.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n,1);
+});
+
+test('the proposal tool tells Claude when a protect card is the right card',async t=>{
+ const f=fixture(t);await f.enable();
+ const tool=(await f.tools()).find(item=>item.name==='create_trade_proposal');
+ // Without this the capability exists and is never reached: the model has no
+ // other way to learn that an unprotected holding has a remedy.
+ assert.match(tool.description,/shares ALREADY HELD/);
+ assert.match(tool.description,/coverage none or partial/);
+ assert.match(tool.description,/2% below the current bid/);
+ assert.match(tool.description,/protectionReady is false/);
+});
