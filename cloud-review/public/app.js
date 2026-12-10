@@ -488,6 +488,21 @@ function holdingIsReserved(position){
   return position.qtyAvailable!==null&&position.qtyAvailable!==undefined
     &&compareAmounts(String(position.qtyAvailable),String(position.qty))<0;
 }
+// A fully covered holding reports qty_available 0, so NO_AVAILABLE_SHARES
+// disables its Sell button -- correctly, there is nothing free to sell. But the
+// button simply greyed out, saying nothing, on the one screen where the owner
+// decides what to sell. The shares were not gone; they were reserved by the
+// owner's own stop, and one tap would release them. A dead control with no
+// stated reason and no way forward is indistinguishable from a broken app.
+function sellBlockedByOwnStop(position){
+  if(!position||position.canPrepareSell)return null;
+  // Only when the reservation is the ONLY thing in the way. Any other blocker
+  // means freeing the shares would not actually enable the sell, and offering
+  // it would just move the dead end one tap further along.
+  if(position.sellBlockers.length!==1||position.sellBlockers[0]!=='NO_AVAILABLE_SHARES')return null;
+  const child=(state.protection?.reviewedChildren??[]).find(entry=>entry.symbol===position.symbol&&cancellableProtection(entry));
+  return child??null;
+}
 function protectionBadge(position){
   const info=protectionFor(position.symbol);
   if(!info)return null;
@@ -1229,7 +1244,17 @@ function renderPosition(){
   sell.disabled=!holdingsCurrent()||!position.canPrepareSell||!tradeAvailable()||state.busy||state.loading||state.authBusy;
   sell.addEventListener('click',()=>void prepareHoldingSell(symbol));
   const actions=element('div','position-actions');actions.append(sell);
+  const reserving=sellBlockedByOwnStop(position);
+  if(reserving){
+    const free=element('button','button button-quiet','Cancel the stop to free these shares');
+    free.type='button';free.dataset.protectionId=reserving.id;
+    free.disabled=!tradeAvailable()||state.busy||state.loading||state.authBusy;
+    free.addEventListener('click',()=>void cancelReviewedProtection(reserving));
+    actions.append(free);
+  }
   identity.append(actions);
+  if(reserving)identity.append(element('p','tiny-note',
+    `All ${position.qty} shares are reserved by your own stop at ${usd(reserving.stopPrice)}, so there is nothing free to sell. Cancelling it releases them${stopsMandated()?', though a new stop may be placed again automatically':' and, with automatic protection off, no new stop will replace it'}. Cancelling does not sell anything and is not confirmed until the broker reports it.`));
   head.append(identity);
   const priceLine=element('div','position-price-line');
   priceLine.append(element('span','position-price',usdTotal(position.currentPrice)));

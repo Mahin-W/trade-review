@@ -16,6 +16,12 @@ Alpaca measures `change_today` and `unrealized_intraday_pl` from `lastday_price`
 
 **One uncovered path:** a first session with no earlier close falls back to the session open, keeps the "This session" label and says so in its notes. The portfolio-history fixture's calendar override would not reproduce that case, and the test was removed rather than left failing.
 
+**Pending deploy — a holding can actually be sold:** **1099 unit tests**.
+
+A fully covered holding reports `qty_available: 0`, so `NO_AVAILABLE_SHARES` set `canPrepareSell: false` and the Sell button was **disabled with no reason given**, on the one screen where the owner decides what to sell. The shares were never gone — the owner's own stop reserved them, and one tap released them. A dead control that states no reason and offers no way forward is indistinguishable from a broken app, and that is what "I can't sell my stocks" turned out to be: not a refusal anywhere in the review gate, just a greyed-out button.
+
+The holding now says what is holding the shares, at what price, and offers the cancellation inline, reusing the existing owner-bound `cancellableProtection` control rather than adding a second way to cancel a live order. It is offered **only when the reservation is the sole blocker** — any other blocker means freeing the shares just moves the dead end one tap along — and never on a holding the desk reports as sellable, since dropping a live stop to fix a problem that is not there would remove cover for nothing. The note also says whether a replacement stop will be armed, which depends on the protection flag above, and that cancelling sells nothing and is not confirmed until the broker says so.
+
 **Pending deploy — the account can run unhedged, by the owner's decision:** **1095 unit tests** and the four native runtime checks pass locally.
 
 A protective stop is a standing sell order, so Alpaca reserves the shares it covers and reports them as `qty_available: 0`. On a fully covered holding that leaves **nothing available to sell** — IAU, PG, XOM and VZ were all in that state, and a sell card for any of them would have died at approval on `INSUFFICIENT_SHARES` however good the reasoning behind it. Stops that lock the book conflict with rotating it, and the owner chose to stop hedging rather than keep a book it could not trade.

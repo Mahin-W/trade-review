@@ -3387,3 +3387,77 @@ test('a stop that is present is still verified even with stops not required',asy
  await h.click('refresh');
  assert.doesNotMatch(tradeNodes(h).map(node=>node.textContent).join(' '),/Buy 2 AAPL/);
 });
+
+// --- Freeing reserved shares so a holding can be sold ---------------------
+test('a holding whose every share is reserved by its own stop offers the way out, not a dead button',async()=>{
+ // A fully covered holding reports qty_available 0, so NO_AVAILABLE_SHARES
+ // disables Sell. That is correct -- nothing is free to sell -- but the button
+ // simply greyed out with no reason given, on the one screen where the owner
+ // decides what to sell. The shares were never gone; the owner's own stop held
+ // them, and one tap releases them.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+  broker:positionSnapshot({qtyAvailable:'0',canPrepareSell:false,sellBlockers:['NO_AVAILABLE_SHARES']})});
+ const child={id:'42345678-1234-1234-1234-123456789abc',parentId:'52345678-1234-1234-1234-123456789abc',
+  parentPayloadHash:'e'.repeat(64),symbol:'AAPL',qty:1,filledQty:0,stopPrice:'95.00',state:'ACKNOWLEDGED'};
+ h.backend.protection={automaticNewPositionProtection:false,guaranteedFill:false,
+  positions:[{symbol:'AAPL',heldQty:'1',protectedQty:'1',unprotectedQty:'0',coverage:'full',orderTypes:['stop'],guaranteedFill:false}],
+  reviewedChildren:[child],unresolvedProtection:0};
+ await h.click('refresh');
+ holdingToggle(h).events.get('click')();await h.settle();
+ const text=positionText(h);
+ assert.match(text,/reserved by your own stop at/);
+ assert.match(text,/nothing free to sell/);
+ // With automatic protection off, cancelling is not undone by the next cron.
+ assert.match(text,/no new stop will replace it/);
+ assert.match(text,/does not sell anything/);
+ const free=positionNodes(h).find(node=>node.dataset?.protectionId===child.id);
+ assert.ok(free,'the holding must offer to free its reserved shares');
+ assert.equal(free.disabled,false);
+ free.events.get('click')();await h.settle();
+ assert.deepEqual(h.requests.filter(r=>r.method==='POST').map(r=>({path:r.path,body:r.body})),
+  [{path:`/api/trade-intents/${child.parentId}/cancel-protection`,body:{payloadHash:child.parentPayloadHash,protectionId:child.id}}]);
+});
+
+test('the way out is not offered when freeing the shares would not actually enable the sell',async()=>{
+ // Any blocker other than the reservation means releasing the shares just moves
+ // the dead end one tap further along, which is worse than a quiet button.
+ for(const sellBlockers of [['NO_AVAILABLE_SHARES','OPEN_ORDER'],['OPEN_ORDER'],['ACCOUNT_BLOCKED'],['UNSUPPORTED_ASSET','NO_AVAILABLE_SHARES']]){
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+   broker:positionSnapshot({qtyAvailable:'0',canPrepareSell:false,sellBlockers})});
+  const child={id:'42345678-1234-1234-1234-123456789abc',parentId:'52345678-1234-1234-1234-123456789abc',
+   parentPayloadHash:'e'.repeat(64),symbol:'AAPL',qty:1,filledQty:0,stopPrice:'95.00',state:'ACKNOWLEDGED'};
+  h.backend.protection={automaticNewPositionProtection:false,guaranteedFill:false,positions:[],reviewedChildren:[child],unresolvedProtection:0};
+  await h.click('refresh');
+  holdingToggle(h).events.get('click')();await h.settle();
+  assert.equal(positionNodes(h).some(node=>node.dataset?.protectionId===child.id),false,JSON.stringify(sellBlockers));
+ }
+});
+
+test('no way out is offered when the stop is not in a state this control can cancel',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+  broker:positionSnapshot({qtyAvailable:'0',canPrepareSell:false,sellBlockers:['NO_AVAILABLE_SHARES']})});
+ const child={id:'42345678-1234-1234-1234-123456789abc',parentId:'52345678-1234-1234-1234-123456789abc',
+  parentPayloadHash:'e'.repeat(64),symbol:'AAPL',qty:1,filledQty:0,stopPrice:'95.00',state:'FILLED'};
+ h.backend.protection={automaticNewPositionProtection:false,guaranteedFill:false,positions:[],reviewedChildren:[child],unresolvedProtection:0};
+ await h.click('refresh');
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.equal(positionNodes(h).some(node=>node.dataset?.protectionId===child.id),false);
+});
+
+test('a holding the desk says is sellable is never offered a protection cancellation',async()=>{
+ // canPrepareSell and sellBlockers are two fields that should agree, and the
+ // client checks both are well formed without checking they agree. If a
+ // response ever claims a holding is sellable while still listing a blocker,
+ // the safe reading is the one that does NOT cancel the owner's protection:
+ // offering to drop a live stop on a position that can already be sold would
+ // remove downside cover to solve a problem that is not there.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+  broker:positionSnapshot({qtyAvailable:'0',canPrepareSell:true,sellBlockers:['NO_AVAILABLE_SHARES']})});
+ const child={id:'42345678-1234-1234-1234-123456789abc',parentId:'52345678-1234-1234-1234-123456789abc',
+  parentPayloadHash:'e'.repeat(64),symbol:'AAPL',qty:1,filledQty:0,stopPrice:'95.00',state:'ACKNOWLEDGED'};
+ h.backend.protection={automaticNewPositionProtection:false,guaranteedFill:false,positions:[],reviewedChildren:[child],unresolvedProtection:0};
+ await h.click('refresh');
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.equal(positionNodes(h).some(node=>node.dataset?.protectionId===child.id),false);
+ assert.doesNotMatch(positionText(h),/reserved by your own stop/);
+});
