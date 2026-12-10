@@ -3344,3 +3344,46 @@ test('a protect card that reports a filled quantity is refused, not shown',async
   assert.doesNotMatch(tradeNodes(h).map(node=>node.textContent).join(' '),/Protect 6/,JSON.stringify(overrides));
  }
 });
+
+// --- Unhedged buys in the browser ----------------------------------------
+test('an unprotected buy is approvable when the desk says stops are not required',async()=>{
+ // The client refuses to approve terms it cannot verify, so a buy with no stop
+ // would be rendered with a permanently blocked approve button while the server
+ // was willing to accept it. That is the contract drift that hid the cancel
+ // control for nine days, pointed at the approve button instead.
+ const bare=tradeIntent({id:'5c9e77f3-4444-4d55-be77-00001111aaaa',
+  payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'2',limitPrice:'100.00',timeInForce:'day'}}});
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[bare]});
+ h.backend.protection={automaticNewPositionProtection:false,guaranteedFill:false,positions:[],reviewedChildren:[],unresolvedProtection:0};
+ await h.click('refresh');
+ const approve=tradeNodes(h).find(node=>node.tagName==='BUTTON'&&node.dataset?.decision==='approve');
+ assert.ok(approve,'an unprotected buy must still render its approve button');
+ assert.equal(approve.disabled,false);
+ const text=tradeNodes(h).map(node=>node.textContent).join(' ');
+ // And it must say what the owner is accepting, in plain words.
+ assert.match(text,/No protective stop comes with this buy/);
+ assert.match(text,/nothing will limit the loss/);
+ assert.match(text,/This position is left unprotected/);
+ assert.doesNotMatch(text,/request a new protected buy review/);
+});
+
+test('an unprotected buy stays blocked while the desk still requires stops',async()=>{
+ const bare=tradeIntent({id:'5c9e77f3-4444-4d55-be77-00001111aaaa',
+  payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'2',limitPrice:'100.00',timeInForce:'day'}}});
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[bare]});
+ h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,positions:[],reviewedChildren:[],unresolvedProtection:0};
+ await h.click('refresh');
+ const blocked=tradeNodes(h).find(node=>node.className?.includes?.('approve-blocked'));
+ assert.match(blocked.textContent,/protective stop terms are not valid for this buy/);
+});
+
+test('a stop that is present is still verified even with stops not required',async()=>{
+ // Unhedged is a risk choice. Malformed approved terms are not.
+ const bad=tradeIntent({id:'6daf88e4-5555-4e66-cf88-11112222bbbb',
+  payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'2',limitPrice:'100.00',timeInForce:'day'},
+   protection:{type:'stop',stopPrice:'0',timeInForce:'gtc',extendedHours:false}}});
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[bad]});
+ h.backend.protection={automaticNewPositionProtection:false,guaranteedFill:false,positions:[],reviewedChildren:[],unresolvedProtection:0};
+ await h.click('refresh');
+ assert.doesNotMatch(tradeNodes(h).map(node=>node.textContent).join(' '),/Buy 2 AAPL/);
+});

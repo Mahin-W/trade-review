@@ -1511,3 +1511,156 @@ test('the five minute protection cron also places a stop an approval left unclai
   assert.equal((await h.db.prepare('SELECT state FROM trade_protective_orders').first()).state,'ACKNOWLEDGED');
  }finally{h.close();}
 });
+
+// --- Unhedged mode -------------------------------------------------------
+// A protective stop is a standing sell order, so the broker reserves the shares
+// it covers. On a fully covered holding that leaves nothing available to sell,
+// which is why the owner chose to run unhedged. Turning the mandate off must
+// relax exactly three things -- the stop a buy must carry, the coverage gate on
+// buys, and the arming of new stops -- and nothing else.
+const unhedgedHarness=async(changes={})=>{
+ const h=harness(changes);h.env.AUTOMATIC_PROTECTION_ENABLED='false';
+ await h.service().activate();
+ return h;
+};
+const bareBuy=()=>{const p=payload();delete p.protection;return p;};
+
+test('with protection off a buy needs no stop, and none is armed for it',async()=>{
+ const h=await unhedgedHarness();try{
+  const saved=await h.service().create(bareBuy());
+  assert.equal(saved.intent.state,'PENDING');
+  assert.equal(saved.intent.payload.protection,undefined);
+  const decided=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  assert.equal(decided.intent.clientOrderId!=null,true,'the buy must still reach the broker');
+  // Fill it: a stop is only ever armed after a confirmed fill, so an unfilled
+  // order would prove nothing about whether one would have been armed.
+  Object.assign([...h.state.sent.values()][0],{status:'filled',filled_qty:'1',filled_avg_price:'99'});
+  h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];
+  await h.service().reconcileAll();
+  assert.equal((await h.service().list()).intents[0].state,'FILLED');
+  // Nothing claimed a protective range for that fill, and the maintenance
+  // loop still runs -- it just does not arm anything.
+  await h.service().maintainProtection();
+  assert.deepEqual((await h.service().list()).protection.reviewedChildren,[]);
+ }finally{h.restore?.();}
+});
+
+test('with protection off the desk stops advertising a protection mandate it no longer honours',async()=>{
+ const h=await unhedgedHarness();
+ const listed=await h.service().list();
+ assert.equal(listed.protection.automaticNewPositionProtection,false);
+ assert.ok(!listed.trading.blockReasons.includes('PROTECTION_UNRESOLVED'));
+});
+
+test('with protection off an uncovered holding no longer blocks every buy',async()=>{
+ // This is the trap the flag exists to avoid. Cancelling a stop makes
+ // covered!==bought, which sets unresolvedProtection and pins protectionReady
+ // false. While a mandate is in force that is correct. With no mandate it
+ // would block every buy for ever on every symbol -- the nine-day NEE
+ // deadlock, permanent and account-wide.
+ const on=harness();await on.service().activate();
+ on.state.positions=[{symbol:'AAPL',qty:'6',qty_available:'6',market_value:'600'}];
+ on.db.prepare("UPDATE health_observations SET ok=0,code='PROTECTION_UNRESOLVED' WHERE component='protection'").run();
+ await assert.rejects(()=>on.service().create(payload()),error=>error.code==='PROTECTION_UNRESOLVED'||/PROTECTION_UNRESOLVED/.test(String(error?.message)));
+
+ const off=await unhedgedHarness();
+ off.state.positions=[{symbol:'AAPL',qty:'6',qty_available:'6',market_value:'600'}];
+ off.db.prepare("UPDATE health_observations SET ok=0,code='PROTECTION_UNRESOLVED' WHERE component='protection'").run();
+ const saved=await off.service().create(bareBuy());
+ assert.equal(saved.intent.state,'PENDING');
+});
+
+test('a stop that is offered anyway is still checked in full',async()=>{
+ // Unhedged is the owner's risk choice. A stop sitting at or above the bid is
+ // not a risk choice, it is a broken order that sells the instant it lands.
+ const h=await unhedgedHarness();
+ await assert.rejects(()=>h.service().create({...payload(),protection:{type:'stop',stopPrice:'105.00',timeInForce:'gtc',extendedHours:false}}),
+  error=>/stop/i.test(String(error?.message))||typeof error?.code==='string');
+ // And a well-formed one is accepted and armed as before.
+ const saved=await h.service().create(payload());
+ assert.equal(saved.intent.payload.protection.stopPrice,'95.00');
+});
+
+test('turning protection off changes the policy version, retiring cards reviewed under the mandate',async()=>{
+ // An approval records the version it was reviewed under. A card the owner
+ // approved while every buy carried a mandatory stop must not execute under
+ // rules that no longer require one.
+ const on=harness(),off=await unhedgedHarness();
+ const a=(await on.service().status()).policyVersion,b=(await off.service().status()).policyVersion;
+ assert.notEqual(a,b);
+ assert.match(b,/unhedged/);
+});
+
+test('only an explicit false turns protection off',async()=>{
+ // Fail-safe: a missing, misspelt or empty value keeps the mandate. A flag
+ // that silently disables a money safeguard on a typo is not a safeguard.
+ for(const value of [undefined,'','FALSE','false ','0','no','true']){
+  const h=harness();
+  if(value!==undefined)h.env.AUTOMATIC_PROTECTION_ENABLED=value;
+  await h.service().activate();
+  assert.equal((await h.service().list()).protection.automaticNewPositionProtection,true,`value ${JSON.stringify(value)} must keep protection on`);
+  await assert.rejects(()=>h.service().create(bareBuy()),
+   error=>error!=null,`value ${JSON.stringify(value)} must still demand a stop`);
+ }
+});
+
+test('with protection off a reviewed stop that was never armed stays unarmed, while the stops already live keep being reconciled',async()=>{
+ // The case that actually matters on a running account. A bare buy has no stop
+ // to claim, so the claim gate looks redundant against one; it is not redundant
+ // against a parent that WAS reviewed with a stop and is not yet fully covered.
+ // Those rows exist on the live desk. Equally, the loop must keep reconciling
+ // the stops the owner still holds: they stay live until cancelled, the desk
+ // reports their state from this loop, and the health observation the coverage
+ // gate reads comes from here too.
+ const h=harness();try{
+  await h.service().activate();
+  const two={...payload(),order:{symbol:'AAPL',side:'buy',qty:'2',limitPrice:'100.00',timeInForce:'day'}};
+  const first=await h.service().create(two);
+  const approved=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  const entry=h.state.sent.get(approved.intent.clientOrderId);
+  // One share fills, so one share's range is claimable and the other is not yet.
+  Object.assign(entry,{status:'partially_filled',filled_qty:'1',filled_avg_price:'99'});
+  h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];
+  await h.service().reconcileAll();
+  h.state.now+=86400000;h.state.isOpen=false;
+  const armed=await h.service().maintainProtection();
+  assert.equal(armed.protection.state,'ACKNOWLEDGED');
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+
+  // Now the owner turns the mandate off and the second share fills.
+  h.env.AUTOMATIC_PROTECTION_ENABLED='false';
+  Object.assign(entry,{status:'filled',filled_qty:'2',filled_avg_price:'99'});
+  h.state.positions=[{symbol:'AAPL',qty:'2',qty_available:'1',market_value:'198'}];
+  await h.service().reconcileAll();
+  for(let i=0;i<4;i++){h.state.now+=300000;await h.service().maintainProtection();}
+  // No second range was ever armed for the newly filled share.
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+  const children=(await h.service().list()).protection.reviewedChildren;
+  assert.equal(children.length,1);
+  assert.equal(children[0].state,'ACKNOWLEDGED');
+  // And the live one is still genuinely reconciled, not merely remembered: the
+  // broker cancels it, and the journal must notice without a mandate in force.
+  // A stop that sold or vanished is news in unhedged mode too -- the desk and
+  // the coverage health observation are both fed from this loop.
+  const stopId=[...h.state.sent.keys()].find(key=>key.startsWith('trp-'));
+  assert.ok(stopId,'the protective stop must have been submitted');
+  Object.assign(h.state.sent.get(stopId),{status:'canceled'});
+  for(let i=0;i<6;i++){h.state.now+=300000;await h.service().maintainProtection();}
+  assert.equal((await h.service().list()).protection.reviewedChildren[0].state,'CANCELED');
+  assert.equal(h.calls.filter(c=>c.method==='STOP').length,1,'and still nothing new was armed');
+ }finally{h.close();}
+});
+
+test('with protection off a buy is approved and sent even while coverage reads unresolved',async()=>{
+ // The execution-time gate, not the creation-time one. With no mandate every
+ // holding reads as a coverage gap, so this check would refuse every buy for
+ // ever: the nine-day NEE deadlock made permanent and account-wide.
+ const h=await unhedgedHarness();try{
+  h.state.positions=[{symbol:'MSFT',qty:'4',qty_available:'4',market_value:'400'}];
+  h.db.prepare("UPDATE health_observations SET ok=0,code='PROTECTION_UNRESOLVED',last_success=? WHERE component='protection'").bind(NOW-86400000).run();
+  const saved=await h.service().create(bareBuy());
+  const decided=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  assert.equal(decided.intent.clientOrderId!=null,true,'the buy must reach the broker despite unresolved coverage');
+  assert.ok(!['REJECTED'].includes(decided.intent.state),`unexpected state ${decided.intent.state} (${decided.intent.reason})`);
+ }finally{h.close();}
+});

@@ -1893,9 +1893,14 @@ function validManualPayload(payload){
   && ['buy','sell'].includes(order.side)&&tradeQuantity(order.qty)&&tradePrice(order.limitPrice)&&order.timeInForce==='day'
   && (order.side==='buy'?validTradeProtection(payload):payload.protection===undefined);
 }
+const stopsMandated=()=>state.protection?.automaticNewPositionProtection!==false;
 function approvedProtectionTerms(intent){
  if(protectIntent(intent))return validProtectPlan(intent.payload);
- return intent.payload.order.side!=='buy'||validTradeProtection(intent.payload);
+ if(intent.payload.order.side!=='buy')return true;
+ // A buy with no stop is valid only while the desk says it no longer requires
+ // one. A stop that IS present is still checked in full either way.
+ if(intent.payload.protection===undefined)return !stopsMandated();
+ return validTradeProtection(intent.payload);
 }
 
 // Why Approve is unavailable, in the owner's words. A silently greyed button
@@ -2504,7 +2509,9 @@ function tradeCard(intent) {
 
   if(exitPair(intent))main.append(element('p','proposal-disclaimer','Your approval also authorizes a one-cancels-other exit pair after confirmed whole-share fills: Alpaca holds the take-profit limit and the stop together and cancels whichever does not fill. It can sell on any session, including this one, at either price without a further approval or any fresh check. In a fast market both sides can fill before the cancellation lands.'));
   if(validTradeProtection(intent.payload))main.append(element('p','proposal-disclaimer','Your approval also authorizes separate GTC sell stop orders at this exact trigger after confirmed whole-share fills. Protection is not active during the delay before Alpaca accepts the stop. Stops trigger during regular hours and become market orders; the sale price can be worse than the trigger. Broker expiry limits apply. An earlier discretionary exit requires another approval.'));
-  else if(order.side==='buy')main.append(element('p','proposal-disclaimer','A protective stop was not approved in this older review. Decline and request a new protected buy review.'));
+  else if(order.side==='buy')main.append(element('p','proposal-disclaimer',stopsMandated()
+   ?'A protective stop was not approved in this older review. Decline and request a new protected buy review.'
+   :'No protective stop comes with this buy. Automatic protection is turned off, so nothing will limit the loss if this position falls, and no stop will be placed after it fills. You can add one later from the holding.'));
   const sources = element('ul', 'research-sources');
   for (const source of hasResearch?intent.payload.sources:[]) {
     const row = element('li');
@@ -2605,7 +2612,9 @@ function tradeCard(intent) {
     for(const step of ['Your device asks for your passkey.',
       'Prices, cash and every limit are checked again.',
       `One ${restingIntent(intent)?'GTC':'day'} limit order goes to Alpaca. One.`,
-      ...(validTradeProtection(intent.payload)?[`If all ${order.qty} shares fill, the ${exitPair(intent)?'stop and target pair is':'protective stop is'} placed.`]:[])])
+      ...(validTradeProtection(intent.payload)
+        ?[`If all ${order.qty} shares fill, the ${exitPair(intent)?'stop and target pair is':'protective stop is'} placed.`]
+        :order.side==='buy'&&!stopsMandated()?['No stop is placed. This position is left unprotected.']:[])])
       list.append(element('li','',step));
     steps.append(list);
     if(validTradeProtection(intent.payload))steps.append(element('p','tiny-note','There is a gap between the fill and the protection being live. If placing it fails you are told, and the shares are unprotected until you act.'));

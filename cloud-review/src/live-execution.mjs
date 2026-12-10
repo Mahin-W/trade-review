@@ -78,7 +78,7 @@ function outcome(order, intent, clientOrderId) {
  * A validator must independently check account/market/asset/risk evidence and
  * reject unavailable evidence. It cannot resize or alter a reviewed proposal.
  */
-export function createLiveExecutionEngine({ store, broker, accountId, policyVersion, validateSnapshot, now = Date.now }) {
+export function createLiveExecutionEngine({ store, broker, accountId, policyVersion, validateSnapshot, protectionRequired = true, now = Date.now }) {
   requireThat(store && ['getIntent', 'claimIntent', 'finishIntent'].every(name => typeof store[name] === 'function') &&
     broker && ['snapshot', 'submitLimitOrder', 'getOrderByClientId'].every(name => typeof broker[name] === 'function') &&
     typeof accountId === 'string' && accountId.length > 0 && typeof policyVersion === 'string' && policyVersion.length > 0 &&
@@ -108,7 +108,10 @@ export function createLiveExecutionEngine({ store, broker, accountId, policyVers
   }
   async function freshApproval(intent) {
     await integrity(intent);
-    try{validateProtectivePlan(intent.payload);}catch{throw new LiveExecutionError('PROTECTION_REQUIRED');}
+    // A stop is demanded only while policy requires one, but a stop that was
+    // reviewed is still validated in full: the owner approved those exact
+    // terms and the engine is the last place they can be checked.
+    try{validateProtectivePlan(intent.payload,{required:protectionRequired});}catch{throw new LiveExecutionError('PROTECTION_REQUIRED');}
     requireThat(intent.policyVersion === policyVersion, 'POLICY_CHANGED');
     const current = clock(), approved = timestamp(intent.approval.approvedAt);
     requireThat(approved <= current && current - approved <= 60000 && current < timestamp(intent.expiresAt), 'APPROVAL_EXPIRED');

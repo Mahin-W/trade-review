@@ -132,7 +132,14 @@ export function reviewedProtectionCoverage(parents,children,orders){
 
 /** One bounded unit per invocation. The dispatch marker is durable before POST;
  * a timeout, crash or 404 after that marker is lookup-only, without reposting. */
-export function createProtectionCoordinator({db,accountId,owner='owner',broker,now=Date.now,canSubmit=async()=>{}}){
+// claimNewProtection=false stops this coordinator ARMING new stops while leaving
+// everything else running. Reconciliation, retirement and the flat-position
+// sweep must keep working: the stops the owner already holds still have to be
+// tracked truthfully until they are cancelled, and the health observation the
+// desk reads comes from this same loop. Stopping the whole loop would leave
+// live stops unmonitored and the monitor stale, which is worse than either
+// hedged or unhedged.
+export function createProtectionCoordinator({db,accountId,owner='owner',broker,now=Date.now,canSubmit=async()=>{},claimNewProtection=true}){
  check(db?.prepare&&typeof now==='function'&&typeof canSubmit==='function');
  const store=createProtectionStore(db,{accountId,owner,now});
  const clock=()=>{const at=now();check(Number.isSafeInteger(at)&&at>=0&&at<Date.parse('9999-12-31T23:59:59Z'));return at;};
@@ -279,7 +286,7 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
     }
     if(!processed){
      if(cursor?.last_kind==='range'&&children.some(c=>ACTIVE.has(c.state))){child=await store.next();workKind='reconcile';}
-     if(!child)for(const p of parents){const high=children.filter(c=>c.parentId===p.id).reduce((n,c)=>Math.max(n,c.toQty),0);if(protectedParentQty(p)>high){child=await store.claim(p);if(child){workKind='range';break;}}}
+     if(!child&&claimNewProtection)for(const p of parents){const high=children.filter(c=>c.parentId===p.id).reduce((n,c)=>Math.max(n,c.toQty),0);if(protectedParentQty(p)>high){child=await store.claim(p);if(child){workKind='range';break;}}}
      const flatCandidates=parents.some(p=>TERMINAL.has(p.state)&&children.some(c=>c.parentId===p.id)&&children.filter(c=>c.parentId===p.id).every(c=>TERMINAL.has(c.state)));
      if(!child&&(!flatCandidates||Math.floor(clock()/120000)%2===1)){child=await store.next();workKind='reconcile';}
      if(child){processed=true;child=child.state==='CLAIMED'&&!child.dispatchStartedAt?await submit(child,parents.find(p=>p.id===child.parentId),leaseUntil):await reconcile(child);}

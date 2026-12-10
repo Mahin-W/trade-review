@@ -66,6 +66,9 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
  if(owner!==OWNER)fail('OWNER_REQUIRED',403);
  const time=()=>{const value=now();if(!Number.isSafeInteger(value)||value<0||value>Date.parse('9999-12-31T23:44:59.999Z'))fail('CLOCK_UNAVAILABLE',503);return value;};
  const policy=()=>effectiveLivePolicy(env,time());
+ // Read from the policy rather than the env directly, so the flag and the
+ // version that binds an approval can never disagree.
+ const stopsRequired=()=>policy().protectionRequired!==false;
  const requirePolicy=selected=>{const current=policy();if(selected.version!==current.version)fail('POLICY_CHANGED');return current;};
  const configured=()=>Boolean(env?.DB?.prepare&&env.ALPACA_READ_MODE==='live'&&text(env.ALPACA_READ_KEY)&&text(env.ALPACA_READ_SECRET)&&text(env.ALPACA_EXPECTED_ACCOUNT_ID)&&env.ALPACA_EXPECTED_ACCOUNT_ID.length<=128);
  function gates(at){
@@ -114,7 +117,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    if(material(before)!==material(after))fail('ACCOUNT_CHANGED');
    return {...after,configuration,clock,asset,capturedAt:new Date(started).toISOString(),mode:'live',coherent:true};
   }};
-  return createProtectionCoordinator({db:env.DB,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,owner:OWNER,broker,now,
+  return createProtectionCoordinator({db:env.DB,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,owner:OWNER,broker,now,claimNewProtection:stopsRequired(),
    async canSubmit(child){requireGates();if(!activeRow(await activation(),time()))fail('ACTIVATION_REQUIRED');const issue=await env.DB.prepare("SELECT a.id FROM trade_execution_audits a WHERE a.intent_id=? AND a.discrepancy=1 AND NOT EXISTS(SELECT 1 FROM trade_operator_actions o WHERE o.id='audit:'||a.id) LIMIT 1").bind(child.parentId).first();if(issue)fail('EXECUTION_DISCREPANCY');}});
  }
  async function maintainProtection(){if(!configured())return {processed:false,protection:null,healthy:false,unresolvedProtection:1};return protectionCoordinator().maintain();}
@@ -317,7 +320,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     const quotes=await readCurrentQuotes(s=>transport.getLatestQuotes(s),[symbol],time);
     return {...after,asset,quote:quotes[symbol],clock,configuration,mode:'live',capturedAt:new Date(started).toISOString(),coherent:true,writerVerified:true};
    }};
-  return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,now,
+  return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,protectionRequired:selected.protectionRequired!==false,now,
    async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.protectiveExitClientOrderIds=await protectiveExitIds();if(input.intent.payload.order.side==='buy')input.snapshot.protectionReady=(await protectionState(input.snapshot.orders)).protectionReady;requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
  }
  async function recoveryJournal(intent){
@@ -433,7 +436,10 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   // remedy for unresolved protection, so refusing it while protection is
   // unresolved would leave the owner no route back except selling the holding.
   if(protecting)validateProtectHolding(payload);
-  else{validateProtectivePlan(payload);if(payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');}
+  else{
+   validateProtectivePlan(payload,{required:stopsRequired()});
+   if(stopsRequired()&&payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');
+  }
   await journal.listIntents({now:time(),limit:100});
   if(Object.hasOwn(options,'requestKey')){
    if(typeof options.contextReceiptId!=='string')fail('CONTEXT_REQUIRED');
@@ -442,7 +448,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    const quoteReader=client(),quotes=await readCurrentQuotes(s=>quoteReader.getLatestQuotes(s),[symbol],time);
    requirePolicy(selected);
    if(protecting)validateLiveProtectQuote(payload,quotes[symbol],time());
-   else validateLiveOrderQuote(payload,quotes[symbol],time());
+   else validateLiveOrderQuote(payload,quotes[symbol],time(),{policy:selected});
    try{const result=await journal.createPendingOnce(payload,{requestKey:options.requestKey,requestHash:options.requestHash,contextReceiptId:options.contextReceiptId,now:time()});return {...result,trading};}
    catch(error){if(error instanceof ReviewError)throw error;if(String(error?.message).includes('live_pending_limit'))fail('PENDING_LIMIT',429);fail('JOURNAL_UNAVAILABLE',503);}
   }
@@ -451,7 +457,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   const quote=freshContext.quotes.find(row=>row.symbol===symbol);
   const observed={bp:quote?.bid,ap:quote?.ask,t:quote?.timestamp};
   if(protecting)validateLiveProtectQuote(payload,observed,time());
-  else validateLiveOrderQuote(payload,observed,time());
+  else validateLiveOrderQuote(payload,observed,time(),{policy:selected});
   try{return {intent:await journal.createPending(payload,{now:time(),contextReceiptId:freshContext.contextReceipt.contextReceiptId}),trading,created:true};}
   catch(error){
    if(error instanceof ReviewError)throw error;
@@ -493,7 +499,11 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    // it on unresolved protection would be a deadlock with no way out but
    // selling the holding.
    if(protecting){validateProtectHolding(intent.payload);await requireEnabled();}
-   else{validateProtectivePlan(intent.payload);const trading=await requireEnabled();if(intent.payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');}
+   else{
+    validateProtectivePlan(intent.payload,{required:stopsRequired()});
+    const trading=await requireEnabled();
+    if(stopsRequired()&&intent.payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');
+   }
   }
   const currentPolicy=policy();if(input.decision==='approve'&&intent.policyVersion!==currentPolicy.version)fail('POLICY_CHANGED');
   try{intent=await store(currentPolicy).decideExplicit(id,{...input,reviewerId:OWNER,now:time()});}
@@ -516,7 +526,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
  function protectionSummary(positions,orders){
   const units=value=>{if(typeof value!=='string'||!/^(?:0|[1-9]\d*)(?:\.\d{1,9})?$/.test(value))throw Error('quantity');const [w,f='']=value.split('.');return BigInt(w)*1000000000n+BigInt(f.padEnd(9,'0'));};
   const quantity=value=>{const tail=String(value%1000000000n).padStart(9,'0').replace(/0+$/,'');return String(value/1000000000n)+(tail?'.'+tail:'');};
-  return {automaticNewPositionProtection:true,guaranteedFill:false,positions:positions.map(p=>{
+  return {automaticNewPositionProtection:stopsRequired(),guaranteedFill:false,positions:positions.map(p=>{
    let protectedUnits=0n,heldUnits=0n,unknown=false;const types=new Set();
    // A reviewed exit pair protects through its stop leg, which the broker
    // reports as a child of an order whose own type is 'limit'. Counting only
@@ -545,7 +555,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   // does not occupy the single same-session slot, so it is not an ACTIVE_ORDER.
   // It still blocks its own symbol, which the per-symbol reasons below cover.
   if(active.some(intent=>!intent.resting))blockers.push('ACTIVE_ORDER');
-  if(!trading.protectionReady)blockers.push('PROTECTION_UNRESOLVED');
+  if(stopsRequired()&&!trading.protectionReady)blockers.push('PROTECTION_UNRESOLVED');
   if(configuration.suspend_trade===true)blockers.push('TRADING_SUSPENDED');if(!eligibleLiveAccount(account)||!cashOnlyConfiguration(configuration))blockers.push('ACCOUNT_BLOCKED');
   const exitIds=new Set(protectiveExits),working=['new','accepted','partially_filled','pending_new'];
   const expected=o=>(o.type==='limit'&&restingIds.has(o.client_order_id)&&working.includes(o.status))

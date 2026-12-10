@@ -10,6 +10,7 @@ import { readOwnerQuotes, requestedQuoteSymbols } from './owner-quotes.mjs';
 import { sanitizeActivationDiagnostic } from './activation-diagnostics.mjs';
 import { createWatchdog } from './watchdog.mjs';
 import { normalizeManualOrder } from './manual-order.mjs';
+import { protectionRequiredFrom } from './live-risk.mjs';
 
 const security = {
   'Cache-Control':'no-store',
@@ -203,7 +204,7 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
         if(request.method==='GET'){const trading=await tradingFactory(env,{now,owner:user.id});const result=await withTradeAccess(await trading.list(),env,user.id);await observe(env,{component:'requests',subject:'api.trades',ok:true});return json(result);}
         method(request,'POST');
         if(user.id!=='owner')throw new ReviewError(403,'Owner access is required.');
-        const payload=normalizeManualOrder(body,{origin:env.APP_ORIGIN});
+        const payload=normalizeManualOrder(body,{origin:env.APP_ORIGIN,protectionRequired:protectionRequiredFrom(env)});
         const trading=await tradingFactory(env,{now,owner:user.id});
         const saved=await trading.create(payload);
         return json(await withTradeAccess({...saved,notification:await queuedNotification()},env,user.id),saved.created===false?200:201);

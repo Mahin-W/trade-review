@@ -31,6 +31,14 @@
     "LIVE_TRADING_ENABLED": "true",
     "LEGACY_WRITER_STOPPED_AT": "2026-11-16T17:33:21Z",
     "BACKUP_MONITOR_ENABLED": "true",
+    // "false" drops the mandatory protective stop on every buy, stops new stops
+    // being armed, and stops coverage gating buys -- an unhedged account, where
+    // nothing limits a gap down. Protective stops are standing sell orders, so
+    // the broker reserves the shares they cover and reports them unavailable,
+    // which is the tradeoff: a fully covered holding cannot be sold at all.
+    // Leave it "true" unless you have decided otherwise. Only the exact string
+    // "false" disables the mandate, so a typo fails safe.
+    "AUTOMATIC_PROTECTION_ENABLED": "true",
     "PORTFOLIO_INITIAL_CAPITAL": "3000.00"
   }
 }

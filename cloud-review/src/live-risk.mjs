@@ -53,7 +53,16 @@ export const CASH_ONLY_ACTIVATION_VERSION='phone-live-v1-20261116';
 // allowance and deliberately separate from it: a resting order competes for
 // neither the intraday pacing nor the capacity Claude needs to react today, and
 // is charged to the Eastern day it actually fills on.
-export const LIVE_POLICY=Object.freeze({version:'phone-live-v6-20261126',grossPercent:90,namePercent:35,sectorPercent:50,
+// Protective stops are a standing sell order, so the broker reserves the shares
+// they cover and reports them as unavailable. On a fully covered holding that
+// leaves nothing to sell, which is why the owner chose to run unhedged: stops
+// that lock the book conflict with rotating it. protectionRequired=false drops
+// the mandatory stop on every buy, stops the maintenance loop placing new ones,
+// and stops coverage gating buys. Nothing then caps a gap down. It is a policy
+// flag and not a deletion so the invariant is one deploy setting away, and it
+// is read as !=='false' so a missing or misspelt value keeps protection on.
+export const protectionRequiredFrom=env=>env?.AUTOMATIC_PROTECTION_ENABLED!=='false';
+export const LIVE_POLICY=Object.freeze({version:'phone-live-v6-20261126',protectionRequired:true,grossPercent:90,namePercent:35,sectorPercent:50,
  restingTurnoverPercent:30,restingMaxDays:RESTING_MAX_DAYS,restingPoolLimit:RESTING_POOL_LIMIT,
  dailyTurnoverPercent:150,initialTurnoverPercent:150,slicePercent:100,openDelayMinutes:15,closeBufferMinutes:30,minIntervalMinutes:0,
  quoteMaxAgeMilliseconds:QUOTE_MAX_AGE_MS,systemMaxAgeMilliseconds:SYSTEM_MAX_AGE_MS,maxQuoteSpreadPercent:1,
@@ -154,7 +163,7 @@ export function validateLiveProtectQuote(payload,quote,now){
  if(plan.takeProfitPrice!==undefined)check(Number(plan.takeProfitPrice)>ask,'PROTECTION_PRICE','The reviewed take-profit must be above the current ask.');
  return {bid,ask};
 }
-export function validateLiveOrderQuote(payload,quote,now){
+export function validateLiveOrderQuote(payload,quote,now,{policy=LIVE_POLICY}={}){
  const order=payload?.order,{price,qty}=tradeOrderAmounts(order);
  const {bid,ask}=quoteNumbers(quote,now);
  spreadCheck({bid,ask},spreadLimitFor(order.side==='sell'?qty:0,bid,ask));
@@ -167,8 +176,12 @@ export function validateLiveOrderQuote(payload,quote,now){
   check(order.side==='buy'?price<bid:price>ask,'RESTING_MARKETABLE','A resting limit must sit away from the current quote; use a same-session order to trade at the current price.');
  }else check(order.side==='buy'?ask<=price:bid>=price,'PRICE_MOVED','The current quote is outside the reviewed price limit.');
  if(order.side==='buy'){
-  try{validateProtectivePlan(payload);}catch{fail('PROTECTION_REQUIRED','A new buy requires whole shares and an exact reviewed GTC stop.');}
-  check(Number(payload.protection.stopPrice)<bid,'PROTECTION_PRICE','The reviewed protective stop must be below the current bid.');
+  // A stop that IS offered is still checked exactly as before, whether or not
+  // policy demands one: an unhedged account is the owner's choice, a stop
+  // sitting above the bid is a broken order.
+  try{validateProtectivePlan(payload,{required:policy.protectionRequired!==false});}
+  catch{fail('PROTECTION_REQUIRED','A new buy requires whole shares and an exact reviewed GTC stop.');}
+  if(payload.protection!==undefined)check(Number(payload.protection.stopPrice)<bid,'PROTECTION_PRICE','The reviewed protective stop must be below the current bid.');
  }
  return {bid,ask};
 }
@@ -255,7 +268,7 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  // This optional account flag can prohibit an otherwise fractionable asset.
  // Absence preserves compatibility; an explicit prohibition is never enabled.
  if(!Number.isInteger(qty))check(s.asset.fractionable===true&&s.configuration.fractional_trading!==false,'FRACTIONAL_UNAVAILABLE','Fractional orders are unavailable for this asset or account.');
- validateLiveOrderQuote(intent.payload,s.quote,now);
+ validateLiveOrderQuote(intent.payload,s.quote,now,{policy});
  check(Array.isArray(s.positions)&&Array.isArray(s.orders),'INVALID_DATA','Holdings and open orders are unavailable.');
  // The journal permits one discretionary active same-session order plus the
  // bounded set of reviewed resting orders it has already dispatched. Existing
@@ -300,7 +313,10 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  }
  if(o.side==='buy'){
   if(policy.transition)check(!policy.transition.inventory.some(row=>row.symbol===o.symbol),'TRANSITION_ORIGINAL_BUY','Original transition inventory cannot be repurchased during the transition.');
-  check(s.protectionReady!==false,'PROTECTION_UNRESOLVED','Existing reviewed protection is unresolved.');
+  // Gating buys on coverage is only coherent while something is maintaining
+  // coverage. With protection off every holding reads as a gap, so this would
+  // block every buy for ever -- the nine-day NEE deadlock on every symbol.
+  if(policy.protectionRequired!==false)check(s.protectionReady!==false,'PROTECTION_UNRESOLVED','Existing reviewed protection is unresolved.');
   check(meetsMinimumBuy(o),'MINIMUM_BUY','Buy orders must have at least one dollar of reviewed notional value.');
   const buffer=Math.max(5,equity*.005);
   check(notional<=Math.floor(Math.min(cash,nonMarginCapacity)*100)/100-buffer,'INSUFFICIENT_CASH','The order exceeds available cash after reservations and the cash buffer.');
