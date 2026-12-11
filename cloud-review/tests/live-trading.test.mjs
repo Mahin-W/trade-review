@@ -1570,6 +1570,24 @@ test('with protection off an uncovered holding no longer blocks every buy',async
  assert.equal(saved.intent.state,'PENDING');
 });
 
+test('status tells the client whether stops are mandated, not just whether coverage resolved',async()=>{
+ // The browser mirrors the buy gate so the owner is not sent into a refusal.
+ // It can only mirror it correctly if this flag ships beside protectionReady:
+ // reading coverage alone made the client block buys the server would send,
+ // with nothing able to clear it because nothing re-arms a stop.
+ const on=harness();await on.service().activate();
+ assert.equal((await on.service().status()).protectionRequired,true,'required by default');
+
+ const off=await unhedgedHarness();
+ off.state.positions=[{symbol:'AAPL',qty:'6',qty_available:'6',market_value:'600'}];
+ off.db.prepare("UPDATE health_observations SET ok=0,code='PROTECTION_UNRESOLVED' WHERE component='protection'").run();
+ const status=await off.service().status();
+ assert.equal(status.protectionRequired,false,'and reported off when the owner turned it off');
+ // Coverage is still reported honestly: the flag says the gate is not armed,
+ // it does not pretend the holdings are covered.
+ assert.equal(status.protectionReady,false,'while coverage is still reported unresolved');
+});
+
 test('a stop that is offered anyway is still checked in full',async()=>{
  // Unhedged is the owner's risk choice. A stop sitting at or above the bid is
  // not a risk choice, it is a broken order that sells the instant it lands.

@@ -200,7 +200,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    }catch{blockReasons.push('Fresh broker settings or activation evidence are unavailable.');}
   }
   const selected=policy(),transition=publicTransition(selected);
-  return {...critical,...protection,configured:configured(),enabled:blockReasons.length===0,mode:'live',accountLabel:'Existing Alpaca live account',policyVersion:selected.version,blockReasons,requiresCashOnlyActivation,
+  return {...critical,...protection,protectionRequired:stopsRequired(),configured:configured(),enabled:blockReasons.length===0,mode:'live',accountLabel:'Existing Alpaca live account',policyVersion:selected.version,blockReasons,requiresCashOnlyActivation,
    limits:Object.fromEntries(['grossPercent','namePercent','sectorPercent','dailyTurnoverPercent','slicePercent','minIntervalMinutes'].map(key=>[key,selected[key]])),...(transition?{transition}:{}),checkedAt:new Date(time()).toISOString()};
  }
  async function requireEnabled(){const trading=await status();if(!trading.enabled)fail('ACTIVATION_REQUIRED');return trading;}

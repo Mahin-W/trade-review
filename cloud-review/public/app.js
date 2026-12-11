@@ -1942,11 +1942,11 @@ function approveBlockReason(intent){
  if(!approvedProtectionTerms(intent))return protectIntent(intent)
   ?'The reviewed protective stop terms on this card are not valid.'
   :'The reviewed protective stop terms are not valid for this buy.';
- // The server refuses a buy while any held position is unprotected, so say so
- // here instead of letting the owner press Approve and meet the refusal. A
- // just-filled buy clears on its own once its stop is live, usually within a
- // few minutes; anything else needs the override in Status & Alerts.
- if(!protectIntent(intent)&&intent.payload.order.side==='buy'&&state.trading.protectionReady===false)
+ // Mirrors a server gate, so it must track whether that gate is armed. With
+ // automatic protection off the server sends the buy regardless of coverage,
+ // and blocking here would refuse a card the broker would have accepted --
+ // unprotected holdings are then the owner's accepted risk, not a fault.
+ if(!protectIntent(intent)&&intent.payload.order.side==='buy'&&state.trading.protectionRequired!==false&&state.trading.protectionReady===false)
   return 'a holding has no working protective stop yet, so no buy can be sent. This clears on its own once the stop is live — usually a few minutes after a buy fills. To buy without waiting, use Override in Status & Alerts.';
  const expiry=restingExpiryBlockReason(intent);if(expiry)return expiry;
  if(!currentTradeEvidence(intent)){
@@ -2728,7 +2728,7 @@ function renderTrades() {
       }
     }
     if(trading.monitoringReady===false)status.append(element('p','tiny-note','Order reconciliation is not current. New orders are blocked; monitoring or a read-only order check can restore readiness.'));
-    if(trading.protectionReady===false){
+    if(trading.protectionRequired!==false&&trading.protectionReady===false){
       status.append(element('p','message message-error','Buys stopped. A holding has no working protective stop, so no new order can be proposed. Existing approved stops can still execute, and selling is unaffected.'));
       // The block is a safety default, not a verdict. Whatever caused it -- a
       // stop you cancelled, one the broker killed, a lookup that never

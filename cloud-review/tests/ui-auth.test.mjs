@@ -74,7 +74,7 @@ const brokerSnapshot = () => ({
 
 const tradingStatus = (overrides = {}) => ({
   configured:true, enabled:true, mode:'live', accountLabel:'Existing Alpaca live account',
-  policyVersion:'cash-only-v1', blockReasons:[], requiresCashOnlyActivation:false,
+  policyVersion:'cash-only-v1', blockReasons:[], requiresCashOnlyActivation:false, protectionRequired:true,
   limits:{grossPercent:80,namePercent:5,sectorPercent:25}, checkedAt:new Date().toISOString(), ...overrides
 });
 const contextEvidence = (issued = Date.now()-1000, overrides = {}) => ({
@@ -2911,17 +2911,28 @@ test('a crossed or late quote response cannot reach the card',async()=>{
 
 test('research slots are placed by Eastern hour, and an unrecorded day is not called a failure',async()=>{
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus()});
- // 2026-11-30 was a Monday. 14:00Z is 09:00 Eastern in standard time.
- const run=(key,status,outcome,reportId=null)=>({runKey:key,status,outcome,reportId,
-  startedAt:'2026-11-30T14:10:00.000Z',finishedAt:'2026-11-30T14:25:00.000Z'});
+ // The grid only keeps the last nine weekdays, so a pinned calendar date ages
+ // out of it and fails on a date that has nothing to do with the code. Derive
+ // the day instead, and derive the Eastern offset with it so the run keys --
+ // which carry a UTC hour -- still land on 09:00 Eastern across a DST switch.
+ const back=new Date(Date.now()-86400000);
+ while([0,6].includes(back.getUTCDay()))back.setUTCDate(back.getUTCDate()-1);
+ const day=back.toISOString().slice(0,10),stamp=day.replaceAll('-','');
+ const easternHour=at=>Number(new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'2-digit',hour12:false}).format(at));
+ const noonUtc=new Date(`${day}T12:00:00Z`);
+ const offset=12-easternHour(noonUtc),utcHour=String(9+offset).padStart(2,'0');
+ const run=(hour,status,outcome,reportId=null,prefix='research')=>({
+  runKey:`${prefix}-${stamp}T${String(Number(utcHour)+hour).padStart(2,'0')}${reportId&&prefix==='manual'?`-${reportId}`:''}`,
+  status,outcome,reportId,startedAt:`${day}T${utcHour}:10:00.000Z`,finishedAt:`${day}T${utcHour}:25:00.000Z`});
  h.backend.health=healthStatus({researchRuns:[
-  run('research-20261130T14','FAILED','failed'),
-  run('research-20261130T15','COMPLETED','report_created','11111111-1111-4111-8111-111111111111'),
-  run('manual-20261130T16-11111111-1111-4111-8111-111111111111','COMPLETED','report_created','11111111-1111-4111-8111-111111111111'),
+  run(0,'FAILED','failed'),
+  run(1,'COMPLETED','report_created','11111111-1111-4111-8111-111111111111'),
+  run(2,'COMPLETED','report_created','11111111-1111-4111-8111-111111111111','manual'),
  ]});
  await h.click('refresh');
  const grid=descendants(h.elements.get('research-grid'));
- const row=grid.filter(node=>node.tagName==='TR').find(line=>descendants(line).some(cell=>cell.textContent==='11-30'));
+ const label=day.slice(5);
+ const row=grid.filter(node=>node.tagName==='TR').find(line=>descendants(line).some(cell=>cell.textContent===label));
  assert.ok(row,'the day appears as its own row');
  const cells=descendants(row).filter(node=>node.className?.startsWith('slot-'));
  assert.equal(cells.length,7,'one cell per Eastern slot hour');
@@ -3059,6 +3070,43 @@ test('a buy cannot be approved while a holding is unprotected, and the card says
  assert.match(note,/Override in Status & Alerts/,'and names the way out for someone who will not wait');
  // Declining is always available: nothing about protection stops you saying no.
  assert.equal(h.tradeButtons().find(button=>button.dataset.decision==='decline').disabled,false);
+});
+
+const unprotectedBuy=()=>tradeIntent({payload:{...tradeIntent().payload,
+ order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.00',timeInForce:'day'},
+ protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}});
+
+test('with stops not mandated, unresolved coverage no longer blocks a buy',async()=>{
+ // This block mirrors a server gate. Once the owner turns automatic protection
+ // off the server sends the buy whatever the coverage says, so blocking here
+ // would refuse a card the broker would have taken -- and refuse it with no way
+ // to clear it, because nothing re-arms a stop to make coverage resolve again.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[unprotectedBuy()],trading:tradingStatus({protectionRequired:false,protectionReady:false,unresolvedProtection:1})});
+ const approve=h.tradeButtons().find(button=>button.dataset.decision==='approve');
+ assert.equal(approve.disabled,false,'the approve button is offered');
+ const note=tradeNodes(h).map(node=>node.textContent).join(' ');
+ assert.doesNotMatch(note,/no working protective stop yet/,'and the card does not claim a block');
+ assert.doesNotMatch(note,/Override in Status & Alerts/,'nor send the owner to an override they do not need');
+});
+
+test('the mandate flag alone decides the block, so coverage still blocks while stops are required',async()=>{
+ // Guards the pairing: reading protectionReady without protectionRequired was
+ // the bug, and ignoring protectionReady once required would be the opposite
+ // one -- a buy sent into a refusal.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[unprotectedBuy()],trading:tradingStatus({protectionRequired:true,protectionReady:false,unresolvedProtection:1})});
+ assert.equal(h.tradeButtons().find(button=>button.dataset.decision==='approve').disabled,true);
+ assert.match(tradeNodes(h).map(node=>node.textContent).join(' '),/no working protective stop yet/);
+});
+
+test('Status stops announcing that buys are stopped once stops are not mandated',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  trading:tradingStatus({protectionRequired:false,protectionReady:false,unresolvedProtection:1})});
+ assert.doesNotMatch(statusText(h),/Buys stopped/,'no banner for a block that is not in force');
+ h.backend.trading=tradingStatus({protectionRequired:true,protectionReady:false,unresolvedProtection:1});
+ await h.click('refresh');
+ assert.match(statusText(h),/Buys stopped/,'and it returns if the mandate is turned back on');
 });
 
 const statusText=h=>descendants(h.elements.get('trading-status')).map(node=>node.textContent).join(' ');
