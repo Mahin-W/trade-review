@@ -345,3 +345,42 @@ test('fresh backup liveness cannot hide absent or stale signing and device readi
   }finally{h.close();}
  }
 });
+
+// D1's free tier allows 5 million rows read a day and the desk was spending
+// 5.4M, so reads failed account-wide every afternoon. The health tables are
+// tiny -- a few hundred rows -- but the status page reads every row of them,
+// and it was being built on every three-minute tick and thrown away, plus a
+// COUNT(*) over the same table for a number nothing renders. These two guards
+// are about rows read, not correctness, and nothing else will catch a
+// regression: the page would still be right, just unaffordable.
+const recordSql=db=>{
+ const sql=[],prepare=db.prepare.bind(db),batch=db.batch.bind(db);
+ db.prepare=text=>{sql.push(String(text).replace(/\s+/g,' ').trim());return prepare(text);};
+ db.batch=statements=>batch(statements);
+ return sql;
+};
+
+test('the scheduled tick does not build the health page it throws away',async()=>{
+ const h=fixture();try{
+  const sql=recordSql(h.db);
+  await h.watchdog().runChecks();
+  const page=sql.filter(text=>/SELECT \* FROM health_observations ORDER BY/.test(text));
+  assert.equal(page.length,0,`the tick read the observation page: ${JSON.stringify(page)}`);
+  assert.equal(sql.filter(text=>/FROM research_runs WHERE owner=/.test(text)).length,0,'nor 30 days of research runs');
+  // And asking for it still works, for the one caller that renders it.
+  const reported=await h.watchdog().runChecks({report:true});
+  assert.ok(Array.isArray(reported.observations),'report:true still returns the page');
+  assert.equal(await h.watchdog().runChecks(),undefined,'while the default returns nothing to build');
+ }finally{h.close();}
+});
+
+test('the health page reports truncation without counting the whole table',async()=>{
+ const h=fixture();try{
+  const sql=recordSql(h.db);
+  const status=await h.watchdog().status();
+  assert.equal(sql.filter(text=>/COUNT\(\*\).*FROM health_observations/i.test(text)).length,0,
+   'a COUNT(*) scans every row for a number the page does not show');
+  assert.equal(status.observationsTruncated,false,'and a short table is not called truncated');
+  assert.equal(status.observationCount,status.observations.length);
+ }finally{h.close();}
+});

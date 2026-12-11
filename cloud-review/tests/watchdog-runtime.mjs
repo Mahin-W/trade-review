@@ -41,7 +41,13 @@ export default {async fetch(request,env){
  const factory=options=>createAlpacaClient({...options,now});
  const watchdogFactory=options=>createWatchdog(options,{now,clientFactory:factory,push});
  const tradingFactory=async()=>({async reconcileAll(){return {intents:operation.startsWith('unknown')?[{id,state:'UNKNOWN',updatedAt:new Date(at).toISOString()}]:operation==='confirmed'?[{id,state:'ACKNOWLEDGED'}]:[]};}});
- return Response.json(await runScheduledChecks(env,{watchdogFactory,tradingFactory}));
+ // Run the tick exactly as the scheduled handler does -- which discards the
+ // return and never builds the health page -- then read the page separately,
+ // the way the owner's /api/health does. Asking runScheduledChecks for the
+ // payload would have this check exercise a shape production never runs.
+ const discarded=await runScheduledChecks(env,{watchdogFactory,tradingFactory});
+ if(discarded!==undefined)throw Error('the scheduled tick must not build the health page');
+ return Response.json(await watchdogFactory(env).status());
 }};
 `;
 const root=fileURLToPath(new URL('../',import.meta.url));

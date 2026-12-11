@@ -138,7 +138,11 @@ export function createWatchdog(env,{now=Date.now,clientFactory=createAlpacaClien
   }
   if(writes.length)await db.batch(writes);
  }
- async function runChecks({reconcile}={}){
+ // report builds the whole health page: ten queries that read every row of the
+ // health tables. The scheduled handler discards the return value, so it is off
+ // by default and only the owner's /api/health read pays for it. Building it on
+ // every three-minute tick was about 900k D1 rows read a day, for nothing.
+ async function runChecks({reconcile,report=false}={}){
   const at=clock();
   const initial=await db.batch([
    db.prepare('INSERT INTO health_monitoring(singleton,started_at) VALUES(1,?) ON CONFLICT(singleton) DO NOTHING').bind(at),
@@ -226,26 +230,28 @@ export function createWatchdog(env,{now=Date.now,clientFactory=createAlpacaClien
   }
   const protectionChecks=env.LIVE_TRADING_ENABLED==='true'&&Number.isSafeInteger(monitoring.protection_started_at)&&at-monitoring.protection_started_at>5*MINUTE
    ?observationStatements({component:'protection',subject:'scheduler',ok:Number.isSafeInteger(monitoring.protection_last_attempt)&&monitoring.protection_last_attempt<=at&&at-monitoring.protection_last_attempt<=5*MINUTE,code:'PROTECTION_UNAVAILABLE'}):[];
-  await dispatchAlerts();await observe({component:'cron',ok:true},[saveReadiness,...protectionChecks,...backupChecks]);return status();
+  await dispatchAlerts();await observe({component:'cron',ok:true},[saveReadiness,...protectionChecks,...backupChecks]);return report?status():undefined;
  }
  async function status(){
-  const at=clock(),[observed,rows,lastRows,cronRows,monitoringRows,failedRows,countRows,runsRows,readyRows,backupRows]=await db.batch([
-   db.prepare('SELECT * FROM health_observations ORDER BY ok,last_attempt DESC,component,subject LIMIT 512'),
+  const at=clock(),[observed,rows,lastRows,cronRows,monitoringRows,failedRows,runsRows,readyRows,backupRows]=await db.batch([
+   // 513, not 512: the extra row reports truncation without a COUNT(*), which
+   // scanned the whole table on every read for a number nothing displays.
+   db.prepare('SELECT * FROM health_observations ORDER BY ok,last_attempt DESC,component,subject LIMIT 513'),
    db.prepare("SELECT * FROM health_incidents ORDER BY code='MONITOR_CAPACITY' DESC,resolved_at IS NOT NULL,last_seen DESC LIMIT 256"),
    db.prepare('SELECT * FROM health_push_attempts ORDER BY attempted_at DESC,id DESC LIMIT 1'),
    db.prepare("SELECT * FROM health_observations WHERE component='cron' AND subject=''"),
    db.prepare('SELECT started_at FROM health_monitoring WHERE singleton=1'),
    db.prepare('SELECT component FROM health_observations WHERE ok=0 LIMIT 1'),
-   db.prepare('SELECT COUNT(*) AS n FROM health_observations'),
    db.prepare("SELECT * FROM research_runs WHERE owner='owner' AND started_at>=? ORDER BY started_at DESC LIMIT 100").bind(at-30*DAY),
    db.prepare('SELECT checked_at,payload FROM operational_readiness WHERE singleton=1'),
    db.prepare('SELECT * FROM backup_readiness WHERE singleton=1')
   ]);
-  const observations=observed.results.map(row=>({component:row.component,subject:row.subject,ok:row.ok===1,code:row.code,lastAttemptAt:iso(row.last_attempt),lastSuccessAt:iso(row.last_success),consecutiveFailures:row.failures}));
+  const truncated=observed.results.length>512;
+  const observations=(truncated?observed.results.slice(0,512):observed.results).map(row=>({component:row.component,subject:row.subject,ok:row.ok===1,code:row.code,lastAttemptAt:iso(row.last_attempt),lastSuccessAt:iso(row.last_success),consecutiveFailures:row.failures}));
   const incidents=rows.results.map(row=>({id:row.id,kind:row.component,subject:row.subject,code:row.code,firstSeenAt:iso(row.first_seen),lastSeenAt:iso(row.last_seen),resolvedAt:iso(row.resolved_at),notification:{accepted:row.accepted,failed:row.failed,deliveryConfirmed:false}}));
   const last=lastRows.results[0],cron=cronRows.results[0],monitoring=monitoringRows.results[0],failedObservation=failedRows.results[0],ready=readyRows.results[0],backup=backupRows.results[0];
   const backupFresh=env.BACKUP_MONITOR_ENABLED!=='true'||(Number.isSafeInteger(monitoring?.started_at)&&at-monitoring.started_at<=3*MINUTE)||Boolean(backup&&backup.checked_at<=at&&backup.checked_at>=at-3*MINUTE&&backup.signing_ready===1&&backup.subscription_count>0);
-  return {checkedAt:iso(at),monitoringStartedAt:iso(monitoring?.started_at),healthy:backupFresh&&!failedObservation&&incidents.every(row=>row.resolvedAt!==null)&&Boolean(cron?.last_success)&&at>=cron.last_success&&at-cron.last_success<=3*MINUTE,lastCronAt:iso(cron?.last_success),observations,observationsTruncated:(countRows.results[0]?.n??0)>observations.length,observationCount:countRows.results[0]?.n??0,incidents,researchRuns:runsRows.results.map(row=>({runKey:row.run_key,status:row.status,outcome:row.outcome,reportId:row.report_id,startedAt:iso(row.started_at),finishedAt:iso(row.finished_at)})),readiness:ready?{...JSON.parse(ready.payload),checkedAt:iso(ready.checked_at)}:{checkedAt:null,externalClaudePermissions:'unverified',externalClaudeSchedule:'unverified'},backupReadiness:backup?{checkedAt:iso(backup.checked_at),signingReady:backup.signing_ready===1,subscriptionCount:backup.subscription_count,lastPush:backup.last_push?JSON.parse(backup.last_push):null}:null,lastPush:last?{accepted:last.accepted,failed:last.failed,removed:last.removed,code:last.code,failures:safePushFailures(JSON.parse(last.failures??'[]')),attemptedAt:iso(last.attempted_at),deliveryConfirmed:false}:null};
+  return {checkedAt:iso(at),monitoringStartedAt:iso(monitoring?.started_at),healthy:backupFresh&&!failedObservation&&incidents.every(row=>row.resolvedAt!==null)&&Boolean(cron?.last_success)&&at>=cron.last_success&&at-cron.last_success<=3*MINUTE,lastCronAt:iso(cron?.last_success),observations,observationsTruncated:truncated,observationCount:observations.length,incidents,researchRuns:runsRows.results.map(row=>({runKey:row.run_key,status:row.status,outcome:row.outcome,reportId:row.report_id,startedAt:iso(row.started_at),finishedAt:iso(row.finished_at)})),readiness:ready?{...JSON.parse(ready.payload),checkedAt:iso(ready.checked_at)}:{checkedAt:null,externalClaudePermissions:'unverified',externalClaudeSchedule:'unverified'},backupReadiness:backup?{checkedAt:iso(backup.checked_at),signingReady:backup.signing_ready===1,subscriptionCount:backup.subscription_count,lastPush:backup.last_push?JSON.parse(backup.last_push):null}:null,lastPush:last?{accepted:last.accepted,failed:last.failed,removed:last.removed,code:last.code,failures:safePushFailures(JSON.parse(last.failures??'[]')),attemptedAt:iso(last.attempted_at),deliveryConfirmed:false}:null};
  }
  return {runChecks,status,observe,dispatchAlerts,recordPush,recordBackup};
 }

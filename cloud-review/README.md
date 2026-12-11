@@ -43,6 +43,31 @@ The general lesson, twice over now: **a client-side mirror of a server rule is a
 
 **Two honest gaps.** The native runtime smoke builds its own bindings and does not set the flag, so it still exercises the *hedged* path; unhedged behaviour is covered by unit tests and planted regressions only — which is why the missed client mirror above reached the owner's screen rather than a test. And the stops already live are not cancelled by this change — they stay reserved, and therefore unsellable, until the owner cancels each from its holding.
 
+## D1 free-tier reads ran out every day
+
+**Deployed.** The desk read **5,399,765 D1 rows in 24 hours** against the free tier's **5,000,000/day**, so reads started failing account-wide every afternoon — `code: 7500`, and with them the app, not just tooling. Writes (27,538/100,000) and storage (7.29 MB/5 GB) were never close. It was reads, and it was not the trading path.
+
+`wrangler d1 insights --sort-by reads` named the whole bill. The five worst queries were **3.95M rows, 73% of the total**, and all five were health-monitoring reads:
+
+| rows/day | per call | calls/day | query |
+|---|---|---|---|
+| 1,522,686 | 906 | 1,679 | `SELECT * FROM health_observations ORDER BY ok,last_attempt DESC,…` |
+| 894,335 | 456 | 1,959 | `SELECT COUNT(*) AS n FROM health_observations` |
+| 712,000 | 351 | 2,027 | the `health_incidents` cap prune — **writing 0 rows** |
+| 425,848 | 235 | 1,806 | 30 days of `research_runs` |
+| 391,536 | 195 | 2,006 | `SELECT * FROM health_incidents ORDER BY …` |
+
+**The tables are tiny — 470 observations, 100 incidents, 123 runs.** Size was never the problem. Every one of those queries sorts on an expression no index covers, so each call reads the *whole* table to return a bounded slice, and they were called ~2,000 times a day. A few hundred rows, read two thousand times, is a million rows.
+
+Two fixes, both measured against the numbers above rather than guessed at:
+
+- **The cron built the health page and threw it away.** `runChecks` ended with `return status()` — ten queries reading every row of the health tables — and `scheduled()` discards the result. 480 ticks/day × ~1,900 rows ≈ **900k rows/day for nothing.** `report` now defaults to false; only the owner's `/api/health` read pays for the page.
+- **A `COUNT(*)` scanned the table for a number nothing renders.** It fed `observationCount`, which no client reads, and `observationsTruncated`, which is answerable by asking for one row more than the limit: `LIMIT 513`, show 512, truncated if 513 came back. **894k rows/day for one extra row read.**
+
+Together about **1.6M rows/day**, taking the desk to roughly 3.8M against the 5M cap.
+
+**What is still outstanding, honestly.** The cap prune is the worst query left per unit of value — 2,027 executions a day, 351 rows read each, **zero rows written**, because `health_incidents` holds 100 rows and the guard only fires at 255. It cannot be fixed by an index: the `(SELECT COUNT(*) …)` guard is re-evaluated per statement, and the statement is appended to every failing observation rather than once per tick. Removing it there would let the table exceed its cap between ticks, so it needs a cheap capacity probe rather than a deletion. That is a measured change, and measuring it needs a read budget — which the account did not have when this was written.
+
 **Pending deploy — a holding you already own can be given a stop:** **1084 unit tests** and the four native runtime checks pass locally. Not yet deployed.
 
 AMZN, MRK and KO held no stop — about $1,072 unhedged — and there was **no way to add one.** Protection only ever arrived attached to a new purchase: `trade_protection_claim_scope` and the store's parent query both require a parent *buy* whose own payload carries the stop and whose `filled_qty` covers the shares. A holding whose reviewed range was retired (AMZN and MRK via `OWNER_CANCELLED_PROTECTION`, KO via `OWNER_OVERRODE_BLOCK`) or bought outside the app was therefore permanently unprotectable, and the only remedy offered was to sell it.

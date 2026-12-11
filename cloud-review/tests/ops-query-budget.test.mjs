@@ -89,7 +89,9 @@ test('actual active-order reconciliation, terminal audit, monitoring and cold pu
     db.batch=async statements=>{queries++;for(const statement of statements)batched.add(statement);
       try{return await batch(statements);}finally{for(const statement of statements)batched.delete(statement);}};
 
-    const health=await watchdog.runChecks({reconcile:async()=>{
+    // report:true asks for the health page the owner's /api/health read gets.
+    // The scheduled handler does not pass it, and must not: see runChecks.
+    const health=await watchdog.runChecks({report:true,reconcile:async()=>{
       const beforeQueries=queries,beforeReads=brokerReads;
       reconciled=await createLiveTradingService(env,{now:()=>NOW,clientFactory}).reconcileAll();
       reconciliationQueries=queries-beforeQueries;reconciliationReads=brokerReads-beforeReads;
