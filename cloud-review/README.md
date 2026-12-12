@@ -95,7 +95,21 @@ What the data actually showed:
 
 **One change deliberately not made.** Dropping the page's `LIMIT 513` to ~64 looks like the obvious next step once the sort is indexed, since the client only ever renders one observation per component. It would break the page. Every row refreshed in the same tick shares an identical `last_attempt`, so ties are broken by `component` alphabetically — and `research` sorts **last** of the eleven components while holding the most rows. A small limit would truncate exactly the research row the page needs. Fixing that means changing what the endpoint returns, not just how much.
 
-**These are projections, not measurements.** D1's counter is a rolling 24-hour total and the account spent the day over its cap, so the real figure cannot be read until a full day has passed on the new code.
+### Verified after deploy
+
+Measured on the live database, not projected:
+
+| | before | after |
+|---|---|---|
+| `health_observations` | 470 rows | **124 rows** |
+| `health_incidents` | 100 rows | **21 rows** |
+| page query plan | scan + `USE TEMP B-TREE FOR ORDER BY` | `SCAN … USING INDEX health_observations_page`, **no sorter** |
+
+The query plan is the half that matters most: the temp b-tree was why a 470-row table cost ~901 rows to read. With the sorter gone the read tracks the table, so the biggest query goes from ~901 rows a call to ~124 — about **7×** — and the five tracked queries together should fall from 3,965,551 to roughly 370k.
+
+**What is not verified, and will not be for a day.** D1's `rows_read_24h` is a rolling 24-hour total and the account spent this day over its cap, so the headline number still carries the old traffic. The per-query figures above are from `d1 insights` over that same poisoned window.
+
+**The honest remaining unknown is the tail.** `rows_read_24h` was 5,399,765 while the five queries `d1 insights` tracks accounted for 3,965,551. **About 1.45M rows a day are in queries it does not itemise** — below its reporting threshold individually, and now the largest single block of the budget. Nothing above touched them, because nothing above could see them. If the limit is still being hit after a full day on this code, that tail is where to look, and finding it needs a different instrument than `d1 insights`.
 
 **What is still outstanding, honestly.** The cap prune is the worst query left per unit of value — 2,027 executions a day, 351 rows read each, **zero rows written**, because `health_incidents` holds 100 rows and the guard only fires at 255. It cannot be fixed by an index: the `(SELECT COUNT(*) …)` guard is re-evaluated per statement, and the statement is appended to every failing observation rather than once per tick. Removing it there would let the table exceed its cap between ticks, so it needs a cheap capacity probe rather than a deletion. That is a measured change, and measuring it needs a read budget — which the account did not have when this was written.
 
