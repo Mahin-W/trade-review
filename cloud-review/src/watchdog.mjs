@@ -5,6 +5,12 @@ import {researchRunKey} from './research-store.mjs';
 import {ReviewError} from './errors.mjs';
 import {eligibleLiveAccount,cashOnlyConfiguration,CASH_ONLY_ACTIVATION_VERSION} from './live-risk.mjs';
 const MINUTE=60000,DAY=86400000;
+// These three tables are sorted on expressions no index can cover, so every
+// read scans all of them. Their retention is therefore not a storage decision
+// but the dominant D1 rows-read cost: 470 observations, 97% of them stale
+// successful history, were being scanned ~1,200 times a day to display the
+// newest row per component. Shortening retention is what makes reads cheap.
+const OBSERVATION_RETENTION=7*DAY,INCIDENT_RETENTION=7*DAY,RESEARCH_WINDOW=16*DAY;
 const COMPONENTS=new Set(['cron','broker','quotes','calendar','research','order','reconciliation','requests','push','backup','protection']);
 const CODES=new Set(['OK','UNSPECIFIED','CRON_FAILED','BROKER_UNAVAILABLE','ACCOUNT_BLOCKED','MARKET_CLOSED','STALE_CLOCK','STALE_QUOTE','QUOTE_PROVIDER_UNAVAILABLE','CALENDAR_UNAVAILABLE','RESEARCH_NOT_STARTED','RESEARCH_MISSING','RESEARCH_FAILED','ORDER_UNCERTAIN','ORDER_SUBMITTING_STUCK','RECONCILIATION_FAILED','REQUEST_FAILED','CONNECTOR_INPUT_REJECTED','PUSH_FAILED','PUSH_UNAVAILABLE','NO_SUBSCRIPTIONS','BACKUP_MISSING','MONITOR_CAPACITY','BACKUP_NOT_READY','READINESS_BLOCKED','UNVERIFIED','PROTECTION_UNRESOLVED','PROTECTION_UNAVAILABLE']);
 const iso=value=>value==null?null:new Date(value).toISOString();
@@ -35,7 +41,12 @@ export function createWatchdog(env,{now=Date.now,clientFactory=createAlpacaClien
   const success=db.prepare('UPDATE health_incidents SET resolved_at=?,last_seen=?,generation=generation+1,attempts=0,next_attempt=0,lease_token=NULL,lease_until=0 WHERE component=? AND subject=? AND resolved_at IS NULL AND last_seen<=? AND EXISTS(SELECT 1 FROM health_observations WHERE component=? AND subject=? AND ok=1 AND last_attempt=?)').bind(at,at,component,subject,at,component,subject,at);
   if(ok&&!derived)return [...prepend,observation,success];
   return [...prepend,
-    db.prepare('DELETE FROM health_incidents WHERE id IN (SELECT id FROM health_incidents WHERE resolved_at IS NOT NULL ORDER BY last_seen LIMIT 32) AND (SELECT COUNT(*) FROM health_incidents)>=255'),
+    // Keeps room for a fresh incident even when resolved history fills the
+    // table: without it a new critical failure is silently refused, which a
+    // planted regression catches. The guard is an OFFSET probe rather than
+    // COUNT(*) so it stops at the cap instead of counting every row, and
+    // INCIDENT_RETENTION keeps the table small enough for the scan to be cheap.
+    db.prepare('DELETE FROM health_incidents WHERE id IN (SELECT id FROM health_incidents WHERE resolved_at IS NOT NULL ORDER BY last_seen LIMIT 32) AND EXISTS(SELECT 1 FROM health_incidents LIMIT 1 OFFSET 254)'),
     observation,
     db.prepare(`INSERT INTO health_incidents(id,component,subject,code,first_seen,last_seen) SELECT ?,?,?,?,?,?
     WHERE ((SELECT COUNT(*) FROM health_incidents)<255 OR EXISTS(SELECT 1 FROM health_incidents WHERE component=? AND subject=?)) AND EXISTS(SELECT 1 FROM health_observations WHERE component=? AND subject=? AND ok=0 AND last_attempt=? AND code=?)
@@ -147,11 +158,11 @@ export function createWatchdog(env,{now=Date.now,clientFactory=createAlpacaClien
   const initial=await db.batch([
    db.prepare('INSERT INTO health_monitoring(singleton,started_at) VALUES(1,?) ON CONFLICT(singleton) DO NOTHING').bind(at),
    db.prepare('UPDATE health_monitoring SET protection_started_at=? WHERE singleton=1 AND protection_started_at IS NULL AND ?=1').bind(at,env.LIVE_TRADING_ENABLED==='true'?1:0),
-   db.prepare('DELETE FROM health_incidents WHERE resolved_at<? AND lease_until<=?').bind(at-30*DAY,at),
+   db.prepare('DELETE FROM health_incidents WHERE resolved_at<? AND lease_until<=?').bind(at-INCIDENT_RETENTION,at),
    db.prepare('DELETE FROM health_incidents WHERE id IN (SELECT id FROM health_incidents WHERE resolved_at IS NOT NULL ORDER BY last_seen LIMIT 32) AND (SELECT COUNT(*) FROM health_incidents)>=255'),
    db.prepare("INSERT INTO health_incidents(id,component,subject,code,first_seen,last_seen) SELECT ?,o.component,o.subject,o.code,o.last_attempt,o.last_attempt FROM health_observations o WHERE o.ok=0 AND (SELECT COUNT(*) FROM health_incidents)<255 AND NOT EXISTS(SELECT 1 FROM health_incidents i WHERE i.component=o.component AND i.subject=o.subject) ORDER BY o.last_attempt LIMIT 1").bind(crypto.randomUUID()),
    db.prepare("UPDATE health_incidents SET resolved_at=?,last_seen=?,generation=generation+1 WHERE component='requests' AND subject='monitor.capacity' AND resolved_at IS NULL AND (SELECT COUNT(*) FROM health_incidents WHERE resolved_at IS NULL AND subject!='monitor.capacity')<255 AND NOT EXISTS(SELECT 1 FROM health_observations o WHERE o.ok=0 AND NOT EXISTS(SELECT 1 FROM health_incidents i WHERE i.component=o.component AND i.subject=o.subject))").bind(at,at),
-   db.prepare("DELETE FROM health_observations WHERE ok=1 AND last_attempt<? AND subject!='' AND NOT EXISTS(SELECT 1 FROM health_incidents WHERE health_incidents.component=health_observations.component AND health_incidents.subject=health_observations.subject AND resolved_at IS NULL)").bind(at-30*DAY),
+   db.prepare("DELETE FROM health_observations WHERE ok=1 AND last_attempt<? AND subject!='' AND NOT EXISTS(SELECT 1 FROM health_incidents WHERE health_incidents.component=health_observations.component AND health_incidents.subject=health_observations.subject AND resolved_at IS NULL)").bind(at-OBSERVATION_RETENTION),
    db.prepare("UPDATE health_observations SET code='UNVERIFIED' WHERE component='requests' AND ok=0 AND last_attempt<? AND code!='UNVERIFIED'").bind(at-DAY),
    db.prepare("UPDATE health_incidents SET code='UNVERIFIED' WHERE component='requests' AND subject!='monitor.capacity' AND resolved_at IS NULL AND last_seen<? AND code!='UNVERIFIED'").bind(at-DAY),
    db.prepare("INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES('cron','',1,'OK',?,NULL,0) ON CONFLICT(component,subject) DO UPDATE SET last_attempt=excluded.last_attempt WHERE last_attempt<=excluded.last_attempt").bind(at),
@@ -242,7 +253,7 @@ export function createWatchdog(env,{now=Date.now,clientFactory=createAlpacaClien
    db.prepare("SELECT * FROM health_observations WHERE component='cron' AND subject=''"),
    db.prepare('SELECT started_at FROM health_monitoring WHERE singleton=1'),
    db.prepare('SELECT component FROM health_observations WHERE ok=0 LIMIT 1'),
-   db.prepare("SELECT * FROM research_runs WHERE owner='owner' AND started_at>=? ORDER BY started_at DESC LIMIT 100").bind(at-30*DAY),
+   db.prepare("SELECT * FROM research_runs WHERE owner='owner' AND started_at>=? ORDER BY started_at DESC LIMIT 100").bind(at-RESEARCH_WINDOW),
    db.prepare('SELECT checked_at,payload FROM operational_readiness WHERE singleton=1'),
    db.prepare('SELECT * FROM backup_readiness WHERE singleton=1')
   ]);

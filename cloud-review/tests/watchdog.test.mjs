@@ -384,3 +384,43 @@ test('the health page reports truncation without counting the whole table',async
   assert.equal(status.observationCount,status.observations.length);
  }finally{h.close();}
 });
+
+test('stale successful checks are pruned, because retention is what reads cost',async()=>{
+ // 470 observation rows, 97% of them passing history nothing displays, were
+ // scanned ~1,200 times a day: 1.5M D1 rows read, a third of the free tier.
+ // The page shows the newest row per component, so week-old successes are
+ // pure read cost. Failures and anything with an open incident must survive.
+ const h=fixture();try{
+  const old=h.state.now-9*86400000,recent=h.state.now-2*86400000;
+  const add=async(component,subject,ok,at)=>h.db.prepare('INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES(?,?,?,?,?,?,0)')
+   .bind(component,subject,ok,ok?'OK':'REQUEST_FAILED',at,ok?at:null).run();
+  await add('research','stale-pass',1,old);
+  await add('research','recent-pass',1,recent);
+  // A failure whose incident was already resolved. Note the honest limit of
+  // this case: the tick reopens that incident, so the row ends up protected by
+  // the open-incident clause rather than by `ok=1`. Removing `ok=1` therefore
+  // survives mutation -- no constructible case distinguishes them. The clause
+  // is kept as intent (failures are never aged out) and is NOT covered here.
+  await add('requests','stale-fail',0,old);
+  await h.db.prepare("INSERT INTO health_incidents(id,component,subject,code,first_seen,last_seen,resolved_at) VALUES('closed-1','requests','stale-fail','REQUEST_FAILED',?,?,?)").bind(old,old,old).run();
+  await add('requests','stale-pass-with-incident',1,old);
+  await h.db.prepare("INSERT INTO health_incidents(id,component,subject,code,first_seen,last_seen) VALUES('open-1','requests','stale-pass-with-incident','REQUEST_FAILED',?,?)").bind(old,old).run();
+  await h.watchdog().runChecks();
+  const left=new Set((await h.db.prepare('SELECT subject FROM health_observations').all()).results.map(row=>row.subject));
+  assert.equal(left.has('stale-pass'),false,'a week-old passing check is dropped');
+  assert.equal(left.has('recent-pass'),true,'a recent one is kept');
+  assert.equal(left.has('stale-fail'),true,'a failure is never pruned by age, even once its incident closed');
+  assert.equal(left.has('stale-pass-with-incident'),true,'nor one an open incident still refers to');
+ }finally{h.close();}
+});
+
+test('the health page reads a bounded window of research runs, not the whole table',async()=>{
+ const h=fixture();try{
+  const row=async(key,at)=>h.db.prepare("INSERT INTO research_runs(owner,run_key,status,outcome,report_id,started_at,finished_at,kind,slot_at,coverage,public_report_id) VALUES('owner',?,'COMPLETED','report_created','r',?,?,'scheduled',?,'{\"sources\":[]}','r')").bind(key,at,at,at).run();
+  await row('research-recent',h.state.now-3*86400000);
+  await row('research-ancient',h.state.now-25*86400000);
+  const keys=(await h.watchdog().status()).researchRuns.map(entry=>entry.runKey);
+  assert.ok(keys.includes('research-recent'));
+  assert.equal(keys.includes('research-ancient'),false,'a month-old run is outside the window the grid shows');
+ }finally{h.close();}
+});

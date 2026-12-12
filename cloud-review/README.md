@@ -66,6 +66,26 @@ Two fixes, both measured against the numbers above rather than guessed at:
 
 Together about **1.6M rows/day**, taking the desk to roughly 3.8M against the 5M cap.
 
+### Round two: retention is the read cost
+
+The first pass took ~1.6M off and left ~3.8M, which is still absurd for a desk holding eight positions. The remaining spend had one cause, and it was not the queries — it was **how many rows those tables hold**.
+
+`health_observations` held **470 rows, and 457 of them were stale passing history**: 232 `research`, 155 `requests`, 70 `quotes`, every one of them `ok=1`, retained 30 days. The health page displays **one row per component — about eleven**. So the desk was scanning 470 rows roughly 1,200 times a day to render eleven. Those sorts are on expressions no index can cover (`ORDER BY ok,last_attempt DESC,…`, `ORDER BY code='MONITOR_CAPACITY' DESC,…`), so there is no index that fixes it. **Retention is the read cost**, and that is now stated as such in the code:
+
+```js
+const OBSERVATION_RETENTION=7*DAY,INCIDENT_RETENTION=7*DAY,RESEARCH_WINDOW=16*DAY;
+```
+
+- **Successful, subject-scoped observations: 30 days → 7.** Failures are never aged out, and nor is anything an open incident still refers to. Projected ~470 → ~120 rows.
+- **Resolved incidents: 30 days → 7.** This also makes the cap prune cheap, since that query's cost is just the size of the table it scans.
+- **Research runs read: 30 days → 16**, with a covering index (`0027`). Sixteen days still spans the nine weekdays the grid shows even across two long weekends. Without the index, narrowing the window saves nothing — the scan happens either way.
+
+**One change was reverted during the work, and the test is why.** Removing the cap prune from the per-observation path looked like free money: 2,053 runs a day, 346 rows each, **zero rows written**. It is not free. `resolved history cannot prevent a fresh critical incident or hide its diagnostic` failed immediately: with the table full of resolved rows and no prune, a genuinely new critical failure is silently refused a record. The prune stays; its guard is now an `OFFSET` probe rather than `COUNT(*)`, and shrinking the table is what makes it cheap.
+
+**An honest gap in the new tests.** Mutating `ok=1` out of the retention delete **survives**. The reason is real rather than a missing assertion: a tick reopens the incident attached to a stale failing observation, so every failing row ends up protected by the open-incident clause regardless. No constructible case separates the two. The clause is kept as a statement of intent — failures are never aged out — and is explicitly not claimed as covered.
+
+**These are projections, not measurements.** D1's counter is a rolling 24-hour total and the account spent the day over its cap, so the real figure cannot be read until a full day has passed on the new code.
+
 **What is still outstanding, honestly.** The cap prune is the worst query left per unit of value — 2,027 executions a day, 351 rows read each, **zero rows written**, because `health_incidents` holds 100 rows and the guard only fires at 255. It cannot be fixed by an index: the `(SELECT COUNT(*) …)` guard is re-evaluated per statement, and the statement is appended to every failing observation rather than once per tick. Removing it there would let the table exceed its cap between ticks, so it needs a cheap capacity probe rather than a deletion. That is a measured change, and measuring it needs a read budget — which the account did not have when this was written.
 
 **Pending deploy — a holding you already own can be given a stop:** **1084 unit tests** and the four native runtime checks pass locally. Not yet deployed.
