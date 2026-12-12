@@ -84,6 +84,17 @@ const OBSERVATION_RETENTION=7*DAY,INCIDENT_RETENTION=7*DAY,RESEARCH_WINDOW=16*DA
 
 **An honest gap in the new tests.** Mutating `ok=1` out of the retention delete **survives**. The reason is real rather than a missing assertion: a tick reopens the incident attached to a stale failing observation, so every failing row ends up protected by the open-incident clause regardless. No constructible case separates the two. The clause is kept as a statement of intent — failures are never aged out — and is explicitly not claimed as covered.
 
+### Round three: measured, then the index that was unusable
+
+Round two was deployed and **measured**, which corrected the model. `health_incidents` fell 100 → **21 rows**, as projected. `health_observations` fell 470 → **370**, not the ~120 projected — because most of those rows are *actively refreshed*, so a retention window never reaches them. The 30-days-of-history model was wrong.
+
+What the data actually showed:
+
+- **`research` mints two permanent observation subjects per hourly slot** — `research-20261211T20` and `research-20261211T20.start` — 14 new rows a day, never reused, 232 of the 370 rows. They keep a fresh `last_attempt` while their slot is inside the watchdog's look-back, so retention only bites once a subject goes quiet. `OBSERVATION_RETENTION` is therefore **2 days**, not 7: the page shows a component's newest row and every live component refreshes every tick, so a longer window buys nothing and is paid for on every read.
+- **The existing index could not serve the page's sort.** `health_observations_failure` is `(ok,last_attempt)` ascending; the query is `ORDER BY ok,last_attempt DESC,component,subject`. Mixed directions make it unusable, so SQLite scanned the table and then sorted it — which is why it read ~900 rows to return 470, nearly double the table. `0028` adds an index matching the ORDER BY exactly and removes the sorter pass. **This is the one change whose benefit grows rather than decaying:** the read now tracks the table size instead of doubling it.
+
+**One change deliberately not made.** Dropping the page's `LIMIT 513` to ~64 looks like the obvious next step once the sort is indexed, since the client only ever renders one observation per component. It would break the page. Every row refreshed in the same tick shares an identical `last_attempt`, so ties are broken by `component` alphabetically — and `research` sorts **last** of the eleven components while holding the most rows. A small limit would truncate exactly the research row the page needs. Fixing that means changing what the endpoint returns, not just how much.
+
 **These are projections, not measurements.** D1's counter is a rolling 24-hour total and the account spent the day over its cap, so the real figure cannot be read until a full day has passed on the new code.
 
 **What is still outstanding, honestly.** The cap prune is the worst query left per unit of value — 2,027 executions a day, 351 rows read each, **zero rows written**, because `health_incidents` holds 100 rows and the guard only fires at 255. It cannot be fixed by an index: the `(SELECT COUNT(*) …)` guard is re-evaluated per statement, and the statement is appended to every failing observation rather than once per tick. Removing it there would let the table exceed its cap between ticks, so it needs a cheap capacity probe rather than a deletion. That is a measured change, and measuring it needs a read budget — which the account did not have when this was written.

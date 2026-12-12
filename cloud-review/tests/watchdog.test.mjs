@@ -391,11 +391,14 @@ test('stale successful checks are pruned, because retention is what reads cost',
  // The page shows the newest row per component, so week-old successes are
  // pure read cost. Failures and anything with an open incident must survive.
  const h=fixture();try{
-  const old=h.state.now-9*86400000,recent=h.state.now-2*86400000;
+  const old=h.state.now-9*86400000,recent=h.state.now-6*3600000;
   const add=async(component,subject,ok,at)=>h.db.prepare('INSERT INTO health_observations(component,subject,ok,code,last_attempt,last_success,failures) VALUES(?,?,?,?,?,?,0)')
    .bind(component,subject,ok,ok?'OK':'REQUEST_FAILED',at,ok?at:null).run();
   await add('research','stale-pass',1,old);
   await add('research','recent-pass',1,recent);
+  // Sits between the old 7-day window and the current 2-day one, so it is what
+  // pins the boundary: a 9-day-old row is pruned by either and proves nothing.
+  await add('research','quiet-4d-pass',1,h.state.now-4*86400000);
   // A failure whose incident was already resolved. Note the honest limit of
   // this case: the tick reopens that incident, so the row ends up protected by
   // the open-incident clause rather than by `ok=1`. Removing `ok=1` therefore
@@ -408,7 +411,8 @@ test('stale successful checks are pruned, because retention is what reads cost',
   await h.watchdog().runChecks();
   const left=new Set((await h.db.prepare('SELECT subject FROM health_observations').all()).results.map(row=>row.subject));
   assert.equal(left.has('stale-pass'),false,'a week-old passing check is dropped');
-  assert.equal(left.has('recent-pass'),true,'a recent one is kept');
+  assert.equal(left.has('quiet-4d-pass'),false,'and so is one that went quiet four days ago');
+  assert.equal(left.has('recent-pass'),true,'a still-refreshed one is kept');
   assert.equal(left.has('stale-fail'),true,'a failure is never pruned by age, even once its incident closed');
   assert.equal(left.has('stale-pass-with-incident'),true,'nor one an open incident still refers to');
  }finally{h.close();}

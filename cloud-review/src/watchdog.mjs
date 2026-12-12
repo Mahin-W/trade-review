@@ -10,7 +10,14 @@ const MINUTE=60000,DAY=86400000;
 // but the dominant D1 rows-read cost: 470 observations, 97% of them stale
 // successful history, were being scanned ~1,200 times a day to display the
 // newest row per component. Shortening retention is what makes reads cheap.
-const OBSERVATION_RETENTION=7*DAY,INCIDENT_RETENTION=7*DAY,RESEARCH_WINDOW=16*DAY;
+// Research alone mints two permanent observation subjects per hourly slot
+// (research-20261211T20 and .start) -- 14 new rows a day that are never
+// reused. Those rows keep being refreshed while their slot is still inside the
+// watchdog's look-back, so retention only bites once a subject goes quiet;
+// two days after that is long enough, since the page shows a component's
+// newest row and every live component refreshes every tick. The cost of a
+// longer window is paid on every read, roughly 1,200 times a day.
+const OBSERVATION_RETENTION=2*DAY,INCIDENT_RETENTION=7*DAY,RESEARCH_WINDOW=16*DAY;
 const COMPONENTS=new Set(['cron','broker','quotes','calendar','research','order','reconciliation','requests','push','backup','protection']);
 const CODES=new Set(['OK','UNSPECIFIED','CRON_FAILED','BROKER_UNAVAILABLE','ACCOUNT_BLOCKED','MARKET_CLOSED','STALE_CLOCK','STALE_QUOTE','QUOTE_PROVIDER_UNAVAILABLE','CALENDAR_UNAVAILABLE','RESEARCH_NOT_STARTED','RESEARCH_MISSING','RESEARCH_FAILED','ORDER_UNCERTAIN','ORDER_SUBMITTING_STUCK','RECONCILIATION_FAILED','REQUEST_FAILED','CONNECTOR_INPUT_REJECTED','PUSH_FAILED','PUSH_UNAVAILABLE','NO_SUBSCRIPTIONS','BACKUP_MISSING','MONITOR_CAPACITY','BACKUP_NOT_READY','READINESS_BLOCKED','UNVERIFIED','PROTECTION_UNRESOLVED','PROTECTION_UNAVAILABLE']);
 const iso=value=>value==null?null:new Date(value).toISOString();
