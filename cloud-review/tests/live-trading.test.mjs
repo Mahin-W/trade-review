@@ -1570,6 +1570,37 @@ test('with protection off an uncovered holding no longer blocks every buy',async
  assert.equal(saved.intent.state,'PENDING');
 });
 
+test('a quote refusal records the numbers it was decided on, not just its code',async t=>{
+ // Card 9a3d91de was refused WIDE_QUOTE on 2026-12-14 and the quote behind it is
+ // not recoverable: a crossed IEX book and a genuinely wide market left the same
+ // record. The code says which rule refused; the detail says on what numbers.
+ const {validateLiveOrderQuote,validateLiveQuote}=await import('../src/live-risk.mjs');
+ const now=Date.parse('2026-12-14T15:27:59.000Z'),at=new Date(now).toISOString();
+
+ // Crossed: ask below bid.
+ const crossed=t=>{try{validateLiveQuote({bp:'174.05',ap:'172.10',t:at},now);return null;}catch(e){return e;}};
+ const c=crossed();
+ assert.equal(c.code,'WIDE_QUOTE');
+ assert.equal(c.detail,'bid 174.05 ask 172.10','a crossed book reports both sides');
+
+ // Wide but not crossed: the spread exceeds the 1% buy allowance.
+ let wide=null;
+ try{validateLiveQuote({bp:'170.00',ap:'175.00',t:at},now);}catch(e){wide=e;}
+ assert.equal(wide.code,'WIDE_QUOTE');
+ assert.equal(wide.detail,'bid 170.00 ask 175.00');
+
+ // PRICE_MOVED reports the approved limit against the side that broke it, which
+ // is what says how far out of reach the market actually went.
+ const payload={order:{symbol:'PG',side:'buy',qty:'1',limitPrice:'173.15',timeInForce:'day'}};
+ let moved=null;
+ try{validateLiveOrderQuote(payload,{bp:'174.00',ap:'174.02',t:at},now);}catch(e){moved=e;}
+ assert.equal(moved.code,'PRICE_MOVED');
+ assert.equal(moved.detail,'limit 173.15 ask 174.02');
+
+ // A quote that passes carries no detail: this is for refusals only.
+ assert.deepEqual(validateLiveQuote({bp:'173.14',ap:'173.16',t:at},now),{bid:173.14,ask:173.16});
+});
+
 test('status tells the client whether stops are mandated, not just whether coverage resolved',async()=>{
  // The browser mirrors the buy gate so the owner is not sent into a refusal.
  // It can only mirror it correctly if this flag ships beside protectionReady:

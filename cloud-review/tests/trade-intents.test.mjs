@@ -676,3 +676,39 @@ test('the phone alert for a protect card names the holding it protects',async()=
     assert.deepEqual(JSON.parse(buyRow.payload),{tradeIntentId:buy.id,tradeSymbol:'DEMO',tradeSide:'buy',tradeQty:'10'});
   }finally{db.close();}
 });
+
+test('the journal takes refusal numbers in one fixed shape and refuses free text', async () => {
+  // This column exists so a WIDE_QUOTE refusal says WHAT it was decided on, and
+  // the numbers deliberately do not go into `reason`, which the browser reads as
+  // a bare code and matches exactly. The shape is pinned here so nothing a feed
+  // or a future caller returns can turn it into arbitrary text on the card.
+  const db = database();
+  try {
+    const store = createTradeIntentStore(db, scope), item = await approved(store);
+    assert.equal(await claim(store, item), true);
+    for (const reasonDetail of ['<script>alert(1)</script>', "'; DROP TABLE trade_intents;--",
+        'bid one ask two', 'bid 174.05 ask 172.10 plus prose', 'anything at all']) {
+      await assert.rejects(
+        store.finishIntent(item.id, patch('REJECTED', 3, { reservedCash: 0, remainingQty: 0, reason: 'WIDE_QUOTE', reasonDetail })),
+        /Invalid refusal detail/, `the journal must refuse ${JSON.stringify(reasonDetail)}`);
+    }
+    // Both accepted shapes round-trip, and the code stays a bare code.
+    const done = await store.finishIntent(item.id, patch('REJECTED', 3,
+      { reservedCash: 0, remainingQty: 0, reason: 'WIDE_QUOTE', reasonDetail: 'bid 174.05 ask 172.10' }));
+    assert.equal(done.state, 'REJECTED');
+    assert.equal(done.reason, 'WIDE_QUOTE');
+    assert.equal(done.reasonDetail, 'bid 174.05 ask 172.10');
+  } finally { db.close(); }
+});
+
+test('a refusal without observed numbers stores none rather than inventing one', async () => {
+  const db = database();
+  try {
+    const store = createTradeIntentStore(db, scope), item = await approved(store);
+    assert.equal(await claim(store, item), true);
+    const done = await store.finishIntent(item.id, patch('REJECTED', 3,
+      { reservedCash: 0, remainingQty: 0, reason: 'STALE_DATA' }));
+    assert.equal(done.reason, 'STALE_DATA');
+    assert.equal(done.reasonDetail, null);
+  } finally { db.close(); }
+});

@@ -904,6 +904,49 @@ test('UNKNOWN and APPROVED orders remain visible but cannot be submitted again b
   }
 });
 
+test('a rejection shows the market numbers it was decided on',async()=>{
+  // Card 9a3d91de was refused WIDE_QUOTE and left no trace of the quote behind
+  // it, so a crossed IEX book and a genuinely wide market read identically after
+  // the fact. The numbers ride in their own field, never folded into `reason`.
+  const now=Date.now(),approvedAt=new Date(now-2000).toISOString();
+  const intent=tradeIntent({state:'REJECTED',reason:'WIDE_QUOTE',reasonDetail:'bid 174.05 ask 172.10',
+    clientOrderId:'allocated-before-validation',dispatchStartedAt:null,brokerOrderId:null,brokerStatus:null,filledQty:0,
+    createdAt:new Date(now-10000).toISOString(),updatedAt:new Date(now-1000).toISOString(),
+    approval:{decision:'approve',payloadHash:'b'.repeat(64),reviewerId:'owner',approvedAt}});
+  const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus(),intents:[intent]});
+  assert.equal(h.run('state.intents.length'),1,'the card is still shown');
+  assert.match(h.text(),/Observed at the refusal: bid 174\.05 ask 172\.10\./);
+});
+
+test('a malformed refusal detail is dropped from the display and never hides the card',async()=>{
+  // This is the whole reason the numbers are validated at the display site and
+  // not in validTradeIntent. Raising a server limit and letting the value fail
+  // client validation is how every proposal once vanished from the browser. A
+  // detail that fails its check must cost one line, not the card.
+  const now=Date.now(),approvedAt=new Date(now-2000).toISOString();
+  for(const reasonDetail of ['<script>alert(1)</script>','bid one ask two','bid 174.05',
+      'bid 174.05 ask 172.10 and some trailing prose',"'; DROP TABLE trade_intents;--",'']){
+    const intent=tradeIntent({state:'REJECTED',reason:'WIDE_QUOTE',reasonDetail,
+      clientOrderId:'allocated-before-validation',dispatchStartedAt:null,brokerOrderId:null,brokerStatus:null,filledQty:0,
+      createdAt:new Date(now-10000).toISOString(),updatedAt:new Date(now-1000).toISOString(),
+      approval:{decision:'approve',payloadHash:'b'.repeat(64),reviewerId:'owner',approvedAt}});
+    const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus(),intents:[intent]});
+    assert.equal(h.run('state.intents.length'),1,`a ${JSON.stringify(reasonDetail)} detail must not hide the card`);
+    assert.match(h.text(),/SUBMISSION BLOCKED/,'and the rejection still explains itself');
+    assert.doesNotMatch(h.text(),/Observed at the refusal/,`${JSON.stringify(reasonDetail)} must not be displayed`);
+  }
+});
+
+test('a PRICE_MOVED rejection shows the approved limit against the side that broke it',async()=>{
+  const now=Date.now(),approvedAt=new Date(now-2000).toISOString();
+  const intent=tradeIntent({state:'REJECTED',reason:'PRICE_MOVED',reasonDetail:'limit 173.15 ask 174.02',
+    clientOrderId:'allocated-before-validation',dispatchStartedAt:null,brokerOrderId:null,brokerStatus:null,filledQty:0,
+    createdAt:new Date(now-10000).toISOString(),updatedAt:new Date(now-1000).toISOString(),
+    approval:{decision:'approve',payloadHash:'b'.repeat(64),reviewerId:'owner',approvedAt}});
+  const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus(),intents:[intent]});
+  assert.match(h.text(),/Observed at the refusal: limit 173\.15 ask 174\.02\./);
+});
+
 test('a confirmed pre-dispatch WIDE_QUOTE rejection explains the block and never reuses the closed approval',async()=>{
   const now=Date.now(),approvedAt=new Date(now-2000).toISOString();
   const intent=tradeIntent({state:'REJECTED',reason:'WIDE_QUOTE',clientOrderId:'allocated-before-validation',dispatchStartedAt:null,brokerOrderId:null,brokerStatus:null,filledQty:0,
@@ -919,7 +962,8 @@ test('a confirmed pre-dispatch WIDE_QUOTE rejection explains the block and never
   const explanation=tradeNodes(h).find(el=>el.textContent.startsWith('The IEX quote failed the spread check:'));
   assert.ok(explanation);
   assert.doesNotMatch(explanation.textContent,/\b(?:0\.3|1\.0|1)%/,'A saved rejection must not imply a historical or current numerical cap.');
-  assert.doesNotMatch(explanation.textContent,/[\d$%]/,'The saved rejection has no approval-time bid, ask or calculated spread to display.');
+  assert.doesNotMatch(explanation.textContent,/[\d$%]/,'The explanation sentence itself states no bid, ask or spread; recorded numbers get their own line.');
+  assert.doesNotMatch(h.text(),/Observed at the refusal/,'and this older rejection recorded none to show.');
   assert.equal(h.tradeButtons().length,0);
   await h.run("decideTrade(state.intents[0], 'approve')");
   await h.click('refresh'); h.windowEvents.get('online')(); await h.settle();

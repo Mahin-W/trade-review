@@ -132,8 +132,13 @@ export function createLiveExecutionEngine({ store, broker, accountId, policyVers
     return save(intent.id, { state: 'UNKNOWN', clientOrderId, reason,
       reservedCash: amounts.reservedCash, remainingQty: amounts.remainingQty });
   }
-  async function rejected(intent, clientOrderId, reason) {
-    try { return await save(intent.id, { state: 'REJECTED', clientOrderId, reason, reservedCash: 0, remainingQty: 0 }); }
+  async function rejected(intent, clientOrderId, reason, reasonDetail) {
+    // The code says what rule refused the order; the detail says on what numbers.
+    // It is journalled beside the code, never folded into it: the browser reads
+    // `reason` as a bare code and would hide every card if it stopped being one.
+    const patch = { state: 'REJECTED', clientOrderId, reason, reservedCash: 0, remainingQty: 0 };
+    if (typeof reasonDetail === 'string' && reasonDetail) patch.reasonDetail = reasonDetail;
+    try { return await save(intent.id, patch); }
     catch { return unknown(intent, clientOrderId, 'RESULT_SAVE_UNCERTAIN'); }
   }
 
@@ -173,7 +178,7 @@ export function createLiveExecutionEngine({ store, broker, accountId, policyVers
       } catch (error) {
         const current = await read(id);
         if (current.state !== 'SUBMITTING' || current.clientOrderId !== clientOrderId) return current;
-        return rejected(intent, clientOrderId, safeReason(error, stage));
+        return rejected(intent, clientOrderId, safeReason(error, stage), error?.detail);
       }
       const order = intent.payload.order;
       let response;

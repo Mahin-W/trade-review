@@ -1,0 +1,12 @@
+-- A WIDE_QUOTE or PRICE_MOVED refusal recorded only the bare code, so after the
+-- fact there was no way to tell a crossed IEX book from a genuinely wide one,
+-- or to see how far outside the approved limit the market had moved. Card
+-- 9a3d91de was refused WIDE_QUOTE on 2026-12-14 and the quote it was refused on
+-- is simply not recoverable.
+--
+-- The numbers go in their own column rather than into `reason`, which the
+-- browser validates as a bare code (/^[A-Z][A-Z0-9_]{0,63}$/) and compares
+-- exactly. Widening `reason` would have failed that validation and hidden every
+-- proposal in the browser -- the same contract drift that has bitten this repo
+-- before.
+ALTER TABLE trade_intents ADD COLUMN reason_detail TEXT;

@@ -1958,6 +1958,16 @@ function approveBlockReason(intent){
  }
  return null;
 }
+// The market numbers a quote refusal was decided on. Deliberately NOT part of
+// validTradeIntent: a value that fails this check is dropped from the display,
+// never allowed to fail the card. Raising a server limit and letting it fail
+// client validation is how every proposal got hidden in the browser before.
+const REFUSAL_DETAIL = /^(?:bid \d{1,9}\.\d{2} ask \d{1,9}\.\d{2}|limit \d{1,9}\.\d{2} (?:bid|ask) \d{1,9}\.\d{2})$/;
+function appendRefusalNumbers(main, intent) {
+  if (typeof intent.reasonDetail === 'string' && REFUSAL_DETAIL.test(intent.reasonDetail))
+    main.append(element('p', 'tiny-note', `Observed at the refusal: ${intent.reasonDetail}.`));
+}
+
 function validTradeIntent(intent) {
   return intent && typeof intent.id === 'string' && uuid.test(intent.id) && intent.mode === 'live' && tradeStates.has(intent.state)
     && (intent.resting === undefined || intent.resting === restingIntent(intent))
@@ -2567,13 +2577,17 @@ function tradeCard(intent) {
       RESTING_EXPIRED:'The approved resting expiry had already passed when the order was about to be sent.'
     }[intent.reason];
     main.append(element('p', 'tiny-note', explanation));
+    appendRefusalNumbers(main, intent);
     main.append(element('p', 'tiny-note', intent.reason === 'WIDE_QUOTE'
       ? 'This saved result does not show whether a fresh quote would pass current checks.'
       : 'This saved result does not show whether fresh quote and account data would pass current checks.'));
     main.append(element('p', 'tiny-note', localQuoteRejection(intent)
       ? 'This card is closed. If you still want to consider this trade, request a new review with fresh quote data. It requires a separate approval and may still be blocked.'
       : 'Check the saved order status with Alpaca before taking another action.'));
-  } else if (typeof intent.reason === 'string' && /^[A-Z_]{1,80}$/.test(intent.reason)) main.append(element('p', 'tiny-note', `Status reason: ${intent.reason.toLowerCase().replaceAll('_', ' ')}.`));
+  } else if (typeof intent.reason === 'string' && /^[A-Z_]{1,80}$/.test(intent.reason)) {
+    main.append(element('p', 'tiny-note', `Status reason: ${intent.reason.toLowerCase().replaceAll('_', ' ')}.`));
+    appendRefusalNumbers(main, intent);
+  }
   main.append(element('p', 'tiny-note', `Status checked ${readableTime(intent.updatedAt)}${!state.ready || state.offline || state.tradeError ? ' · May be stale' : ''}`));
   if (tradeStatus(intent) === 'PENDING') {
     const expiry = element('div', 'proposal-expiry');

@@ -322,7 +322,7 @@ function present(row) {
     reservedCash: row.reserved_cash, remainingQty: row.remaining_qty, filledQty: row.filled_qty,
     resting: row.resting === 1, restUntil: row.rest_until ?? null, filledAt: row.filled_at ?? null,
     dispatchStartedAt: row.dispatch_started_at ?? null, filledAveragePrice: row.filled_average_price ?? null, filledNotionalCents: row.filled_notional_cents ?? null,
-    brokerOrderId: row.broker_order_id, brokerStatus: row.broker_status, reason: row.reason, updatedAt: row.updated_at };
+    brokerOrderId: row.broker_order_id, brokerStatus: row.broker_status, reason: row.reason, reasonDetail: row.reason_detail ?? null, updatedAt: row.updated_at };
 }
 
 function hash(value) {
@@ -482,7 +482,7 @@ export function createTradeIntentStore(db, binding) {
     },
 
     async finishIntent(id, input) {
-      shape(input, ['state', 'reservedCash', 'remainingQty', 'updatedAt'], ['filledQty', 'filledAveragePrice', 'clientOrderId', 'brokerOrderId', 'brokerStatus', 'reason']);
+      shape(input, ['state', 'reservedCash', 'remainingQty', 'updatedAt'], ['filledQty', 'filledAveragePrice', 'clientOrderId', 'brokerOrderId', 'brokerStatus', 'reason', 'reasonDetail']);
       const { state, reservedCash, remainingQty, updatedAt } = input;
       timestamp(updatedAt);
       if (![...ACTIVE, ...TERMINAL].includes(state) || !Number.isFinite(reservedCash) || reservedCash < 0 ||
@@ -491,6 +491,12 @@ export function createTradeIntentStore(db, binding) {
       if (filled !== null && (!Number.isFinite(filled) || filled < 0)) bad('Invalid filled quantity.');
       if (TERMINAL.includes(state) && (reservedCash !== 0 || remainingQty !== 0)) bad('A confirmed terminal observation must release its reservation.');
       for (const key of ['clientOrderId', 'brokerOrderId', 'brokerStatus', 'reason']) if (own(input, key)) text(input[key], key === 'reason' ? 1000 : 128, key);
+      // Observed market numbers behind a refusal, never free text: a fixed shape
+      // so nothing a feed returns can widen what this column may hold.
+      if (own(input, 'reasonDetail') && input.reasonDetail !== null) {
+        text(input.reasonDetail, 64, 'reasonDetail');
+        if (!/^(?:bid [\d.]{1,12} ask [\d.]{1,12}|limit [\d.]{1,12} (?:bid|ask) [\d.]{1,12})$/.test(input.reasonDetail)) bad('Invalid refusal detail.');
+      }
       const item = await integrity(await read(id));
       if (!item || !ACTIVE.includes(item.state)) return item;
       const amounts = tradeOrderAmounts(item.payload.order), { qty, notional } = amounts;
@@ -516,7 +522,7 @@ export function createTradeIntentStore(db, binding) {
         filled_at=CASE WHEN filled_at IS NULL AND COALESCE(?,filled_qty)>0 THEN ? ELSE filled_at END,
         filled_notional_cents=CASE WHEN ? IS NULL THEN filled_notional_cents ELSE CAST(MAX(COALESCE(CAST(filled_notional_cents AS INTEGER),0),CAST(? AS INTEGER)) AS TEXT) END,
         broker_order_id=COALESCE(?,broker_order_id),
-        broker_status=COALESCE(?,broker_status),reason=?,updated_at=?
+        broker_status=COALESCE(?,broker_status),reason=?,reason_detail=COALESCE(?,reason_detail),updated_at=?
         WHERE owner=? AND account_id=? AND mode=? AND id=?
         AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED') AND updated_at<=?
         AND (? IS NULL OR filled_qty<=?) AND (? IS NULL OR client_order_id=?)
@@ -524,7 +530,7 @@ export function createTradeIntentStore(db, binding) {
         AND (?!='SUBMITTING' OR state='SUBMITTING')
         AND (?!='ACKNOWLEDGED' OR (state!='PARTIALLY_FILLED' AND COALESCE(?,filled_qty)=0)) RETURNING *`)
         .bind(state, state, reservedCash, reservedCash, state, remainingQty, remainingQty, filled,
-          input.filledAveragePrice ?? null, filled, updatedAt, observedNotional, observedNotional, input.brokerOrderId ?? null, input.brokerStatus ?? null, input.reason ?? null, updatedAt,
+          input.filledAveragePrice ?? null, filled, updatedAt, observedNotional, observedNotional, input.brokerOrderId ?? null, input.brokerStatus ?? null, input.reason ?? null, input.reasonDetail ?? null, updatedAt,
           ...scope, id, updatedAt, filled, filled, input.clientOrderId ?? null, input.clientOrderId ?? null,
           input.brokerOrderId ?? null, input.brokerOrderId ?? null, state, state, filled).first();
       return row ? present(row) : read(id);

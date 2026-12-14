@@ -413,6 +413,33 @@ test('missing attempted or legacy-uncertain rejection and unknown reservations r
  }
 });
 
+test('a local quote refusal journals the numbers it was decided on, beside the code',async()=>{
+ // The code alone left card 9a3d91de unanswerable after the fact. The engine has
+ // to carry the validator's observed numbers into the journal -- a mutation that
+ // drops them here is silent everywhere else.
+ const f=await fixture();try{
+  const engine=createLiveExecutionEngine({...f.options,validateSnapshot:async()=>{
+    throw Object.assign(Error('Synthetic local quote refusal'),{code:'WIDE_QUOTE',detail:'bid 174.05 ask 172.10'});}});
+  const rejected=await engine.execute(f.item.id);
+  assert.equal(rejected.state,'REJECTED');
+  assert.equal(rejected.reason,'WIDE_QUOTE','the code stays a bare code the browser can match');
+  assert.equal(rejected.reasonDetail,'bid 174.05 ask 172.10','and the numbers ride beside it');
+  assert.equal(f.posts.length,0,'nothing was sent to the broker');
+ }finally{f.db.close();}
+});
+
+test('a refusal with no observed numbers journals none, and is not an error',async t=>{
+ // Not every refusal has a quote behind it: a stale snapshot or an unavailable
+ // account has nothing to report, and must not be made to invent a value.
+ const f=await fixture();try{
+  const engine=createLiveExecutionEngine({...f.options,validateSnapshot:async()=>{
+    throw Object.assign(Error('Synthetic stale refusal'),{code:'STALE_DATA'});}});
+  const rejected=await engine.execute(f.item.id);
+  assert.equal(rejected.state,'REJECTED');assert.equal(rejected.reason,'STALE_DATA');
+  assert.equal(rejected.reasonDetail,null);
+ }finally{f.db.close();}
+});
+
 test('a real broker response contradicts a provable pre-dispatch rejection even when the broker reports rejected with zero fills',async()=>{
  const f=await fixture();try{
   const engine=createLiveExecutionEngine({...f.options,validateSnapshot:async()=>{throw Object.assign(Error('Synthetic local quote refusal'),{code:'WIDE_QUOTE'});}});

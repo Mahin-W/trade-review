@@ -106,8 +106,14 @@ export const WORKING_ORDER_STATES=Object.freeze(['new','accepted','partially_fil
 export const nativeProtectiveStop=order=>order?.side==='sell'
   &&['stop','stop_limit','trailing_stop'].includes(order.type)
   &&WORKING_ORDER_STATES.includes(order.status);
-const fail=(code,message)=>{const error=new ReviewError(409,message);error.code=code;throw error;};
-const check=(v,code,message)=>{if(!v)fail(code,message);};
+const fail=(code,message,detail)=>{const error=new ReviewError(409,message);error.code=code;if(detail)error.detail=detail;throw error;};
+const check=(v,code,message,detail)=>{if(!v)fail(code,message,detail);};
+// The numbers a quote refusal was actually decided on. Without them a refusal
+// records only its code, and a crossed IEX book is indistinguishable after the
+// fact from a genuinely wide market -- which is exactly what card 9a3d91de left
+// unanswerable. Fixed decimals so the shape the journal accepts stays narrow.
+const money=v=>Number(v).toFixed(2);
+const quoteDetail=(bid,ask)=>`bid ${money(bid)} ask ${money(ask)}`;
 function n(value,label,{positive=false,signed=false}={}){
  check((typeof value==='string'&&/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value))||typeof value==='number','INVALID_DATA',`${label} is unavailable.`);
  const num=Number(value);check(Number.isFinite(num)&&Math.abs(num)<=1e12&&(signed|| (positive?num>0:num>=0)),'INVALID_DATA',`${label} is invalid.`);return num;
@@ -137,11 +143,11 @@ function spreadLimitFor(sellQty,bid,ask,policy=LIVE_POLICY){
 function quoteNumbers(quote,now){
  fresh(quote?.t,now,'IEX quote',LIVE_POLICY.quoteMaxAgeMilliseconds);
  const bid=n(quote.bp,'Bid',{positive:true}),ask=n(quote.ap,'Ask',{positive:true});
- check(ask>=bid,'WIDE_QUOTE','The IEX quote is crossed.');
+ check(ask>=bid,'WIDE_QUOTE','The IEX quote is crossed.',quoteDetail(bid,ask));
  return {bid,ask};
 }
 function spreadCheck({bid,ask},maxPercent){
- check((ask-bid)/((ask+bid)/2)<=maxPercent/100,'WIDE_QUOTE',`The IEX quote is crossed or its spread exceeds ${maxPercent}%.`);
+ check((ask-bid)/((ask+bid)/2)<=maxPercent/100,'WIDE_QUOTE',`The IEX quote is crossed or its spread exceeds ${maxPercent}%.`,quoteDetail(bid,ask));
 }
 // The reviewed limit is a maximum buy price or minimum sell price. A favorable
 // move does not change that authorization; the current quote must still make
@@ -174,7 +180,7 @@ export function validateLiveOrderQuote(payload,quote,now,{policy=LIVE_POLICY}={}
  // meant to pay today, which is what a same-session card is for.
  if(isRestingOrder(payload)){
   check(order.side==='buy'?price<bid:price>ask,'RESTING_MARKETABLE','A resting limit must sit away from the current quote; use a same-session order to trade at the current price.');
- }else check(order.side==='buy'?ask<=price:bid>=price,'PRICE_MOVED','The current quote is outside the reviewed price limit.');
+ }else check(order.side==='buy'?ask<=price:bid>=price,'PRICE_MOVED','The current quote is outside the reviewed price limit.',`limit ${money(price)} ${order.side==='buy'?'ask':'bid'} ${money(order.side==='buy'?ask:bid)}`);
  if(order.side==='buy'){
   // A stop that IS offered is still checked exactly as before, whether or not
   // policy demands one: an unhedged account is the owner's choice, a stop

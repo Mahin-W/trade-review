@@ -76,6 +76,18 @@ A wide or crossed book now earns the same reread, with a 250 ms pause between at
 
 This replaces a test that had pinned the old single-read behaviour. That test was not wrong about ownership — the spread verdict does belong to the caller, and still does — it was wrong that one read is enough to establish the fact the caller judges.
 
+### A refusal now records what it was decided on
+
+`reason` held only `WIDE_QUOTE`, so after the fact a crossed IEX book and a genuinely wide market left identical records, and the quote behind card `9a3d91de` is simply not recoverable. `PRICE_MOVED` was equally mute about how far out of reach the market had gone.
+
+The numbers are now journalled in `reason_detail` (migration `0029`) as `bid 174.05 ask 172.10`, or `limit 173.15 ask 174.02` for a price move — the approved limit against whichever side broke it.
+
+**They are not folded into `reason`, and that is the whole design.** The browser validates `reason` as a bare code (`/^[A-Z][A-Z0-9_]{0,63}$/`) and compares it exactly in several places; a `reason` carrying digits and a slash would fail that validation and hide **every** proposal in the browser. That is the third-instance bug this repo already has a scar from.
+
+For the same reason the detail is validated **at the display site, not in `validTradeIntent`**. A value that fails its check costs one line of text, never the card. Both layers pin a fixed shape — the journal refuses free text outright, so nothing a feed or a future caller returns can become arbitrary text on a card.
+
+Eight planted regressions hold it: dropping the numbers at the validator, at the engine, and at the column; reporting the wrong side of the book; folding the detail into `reason`; displaying it unvalidated; never displaying it; and letting the journal accept free text.
+
 **This is the third time the same shape of bug has been found in four days,** and it is worth naming. A policy switch has to reach *every* reader of the policy, and they are not all gates: the server gate, the browser's mirror of that gate, and the instructions given to the model are three separate implementations of one rule. Grepping for the flag found the first. Grepping for the user-facing sentence found the second. Only watching what the desk actually *did* found the third.
 
 ## D1 free-tier reads ran out every day
