@@ -62,6 +62,20 @@ This was a wrong call on 2026-12-10, made deliberately and documented as *"a sto
 
 **Why this one is worth reading twice:** the first fix was tested, mutation-tested, documented and deployed, and it was still only half a fix. What found the rest was not a test — it was watching what the desk actually proposed, two hours later, with real money behind it.
 
+## An approved buy died on one bad quote tick
+
+Card `9a3d91de` was approved at `2026-12-14T15:27:59.308Z` and refused half a second later with `WIDE_QUOTE`. No order reached the broker.
+
+The owner's first guess was that the gate had compared against the quote from when the card was drafted, 18 minutes earlier. It had not: `snapshot()` fetches a live quote at approval, and a max-age check would have raised staleness rather than `WIDE_QUOTE`. The quote it refused was freshly fetched. It refused **because** that fresh quote was bad.
+
+For a buy the limit is 1% of the midpoint, about $1.73 on PG at $173 — a spread PG does not trade at. What the desk saw was a crossed or degraded **IEX** book. The free Alpaca feed is one venue carrying a few percent of US volume, and its own book can momentarily cross or gap on a name trading normally everywhere else.
+
+`readCurrentQuotes` already had a three-attempt reread. A stale quote used it; a wide one was explicitly excluded and passed straight through on a single read, and `REJECTED` is terminal — so one unlucky tick permanently killed an approved card and the owner waited for the next research slot.
+
+A wide or crossed book now earns the same reread, with a 250 ms pause between attempts, because an immediate refetch tends to return the identical tick. **The guard is not loosened:** 1% is still 1%, and a book that is still wide on the third read is returned unchanged for the caller to refuse exactly as before. The pause is charged against `SYSTEM_MAX_AGE_MS` (10s), which starts before the account reads, so it is deliberately small. Five planted regressions hold it, including removing the reread, removing the pause, and stealing the spread verdict from the caller.
+
+This replaces a test that had pinned the old single-read behaviour. That test was not wrong about ownership — the spread verdict does belong to the caller, and still does — it was wrong that one read is enough to establish the fact the caller judges.
+
 **This is the third time the same shape of bug has been found in four days,** and it is worth naming. A policy switch has to reach *every* reader of the policy, and they are not all gates: the server gate, the browser's mirror of that gate, and the instructions given to the model are three separate implementations of one rule. Grepping for the flag found the first. Grepping for the user-facing sentence found the second. Only watching what the desk actually *did* found the third.
 
 ## D1 free-tier reads ran out every day
