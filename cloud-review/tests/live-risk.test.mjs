@@ -11,15 +11,25 @@ function fixture(){return {intent:{id:'intent',accountId:'account',mode:'live',p
  pacing:{referenceEquity:10000,spent:0,lastApprovalAt:null}},now};}
 test('live risk validator exists',()=>assert.equal(typeof risk.validateLiveSnapshot,'function'));
 test('eligible protected whole-share DAY limit passes actual numeric cash checks',()=>assert.doesNotThrow(()=>risk.validateLiveSnapshot(fixture())));
-test('shared quote eligibility allows one percent, rejects 1.01 percent, and preserves freshness boundaries',()=>{
+test('shared quote eligibility refuses a crossed book, not a merely wide one, and preserves freshness boundaries',()=>{
  assert.equal(typeof risk.validateLiveQuote,'function');
- assert.equal(risk.LIVE_POLICY.maxQuoteSpreadPercent,1);
- for(const [bp,ap,eligible] of [[99.5,100.5,true],[99.495,100.505,false]]){
-  const quote={bp,ap,t:iso(now)},f=fixture();f.snapshot.quote=quote;f.intent.payload.order.limitPrice='100.51';
-  if(eligible){assert.doesNotThrow(()=>risk.validateLiveQuote(quote,now));assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));}
-  else{assert.throws(()=>risk.validateLiveQuote(quote,now),error=>error.code==='WIDE_QUOTE');assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='WIDE_QUOTE');}
- }
- for(const quote of [{bp:100,ap:99,t:iso(now)},{bp:99,ap:100,t:iso(now)}])assert.throws(()=>risk.validateLiveQuote(quote,now),error=>error.code==='WIDE_QUOTE');
+ // A limit order cannot fill outside its limit, so a wide-but-ordered book no
+ // longer refuses: the approved limit bounds the fill and marketability
+ // enforces it (buy ask<=limit, sell bid>=limit). Card 9a3d91de was refused on
+ // a spread over $1.73 on PG, which PG does not trade at. What the percentage
+ // was really doing on a single venue was guessing at data quality.
+ for(const [bp,ap] of [[99.5,100.5],[99.495,100.505],[99.5,105],[50,150]])
+  assert.doesNotThrow(()=>risk.validateLiveQuote({bp,ap,t:iso(now)},now),`bid ${bp} ask ${ap} is wide, not broken`);
+ // Through the whole snapshot too, so drafting and execution agree.
+ {const f=fixture();f.snapshot.quote={bp:99.5,ap:105,t:iso(now)};f.intent.payload.order.limitPrice='105.01';
+  assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));}
+ // Crossed is data corruption rather than a wide market, and still refuses --
+ // for every caller, because the check lives in quoteNumbers.
+ for(const quote of [{bp:100,ap:99,t:iso(now)},{bp:100.01,ap:100,t:iso(now)}])
+  assert.throws(()=>risk.validateLiveQuote(quote,now),error=>error.code==='WIDE_QUOTE');
+ {const f=fixture();f.snapshot.quote={bp:100,ap:99,t:iso(now)};
+  assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='WIDE_QUOTE');}
+ // Freshness is untouched by any of this.
  assert.doesNotThrow(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-10000)},now));
  assert.doesNotThrow(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-600000)},now));
  assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-900001)},now),error=>error.code==='STALE_DATA');
@@ -233,7 +243,11 @@ test('quote freshness is minutes while account and clock freshness stay seconds'
  assert.throws(()=>risk.validateLiveSnapshot(staleClock),error=>error.code==='STALE_DATA');
 });
 
-test('a small full exit may cross a wider spread, but a large one may not, and a low limit cannot fake one',()=>{
+test('a wide book no longer bounds an exit by size; the approved limit does',()=>{
+ // This replaces a size-and-percentage allowance on the ORDER path. It is gone
+ // because it was never what protected the fill: a sell fills at or above its
+ // limit or not at all, whatever the spread, so refusing a 10-share exit on a
+ // 4% book withheld an exit the limit had already made safe.
  const wide=f=>{f.snapshot.quote.bp=96;f.snapshot.quote.ap=100;return f;};  // 4.08% spread
  const sell=(qty,limit)=>{
   const f=wide(fixture());
@@ -242,67 +256,67 @@ test('a small full exit may cross a wider spread, but a large one may not, and a
   f.snapshot.positions=[{symbol:'AAPL',qty:'50',qty_available:'50',market_value:'4800'}];
   return f;
  };
- // 0.2 shares at a 96 bid is about 19 dollars: dust, so the wider cap applies.
+ // Dust and a large exit alike, now that size is not the question.
  assert.doesNotThrow(()=>risk.validateLiveSnapshot(sell('0.2','90.00')));
- // 10 shares is about 960 dollars: the standard 1% guard still refuses it.
- assert.throws(()=>risk.validateLiveSnapshot(sell('10','90.00')),e=>e.code==='WIDE_QUOTE');
- // A deliberately low limit does not shrink the exit: it is valued at the live
- // bid, so 10 shares stays large however the limit is written.
- assert.throws(()=>risk.validateLiveSnapshot(sell('10','1.00')),e=>e.code==='WIDE_QUOTE');
- // The allowance is for exits only; a buy of the same size keeps the 1% guard.
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(sell('10','90.00')));
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(sell('10','1.00')));
+ // A buy on the same wide book, equally.
  const buy=wide(fixture());buy.intent.payload.order={...buy.intent.payload.order,qty:'1',limitPrice:'100.00'};
- assert.throws(()=>risk.validateLiveSnapshot(buy),e=>e.code==='WIDE_QUOTE');
- // The allowance is bounded twice and must satisfy both bounds.
- // Percentage: a book wider than the ceiling is refused however tiny the stub,
- // because at that width the quote is not evidence of a price at all.
- const broken=sell('0.2','70.00');broken.snapshot.quote.bp=70;broken.snapshot.quote.ap=100;
- assert.equal(((100-70)/85*100>risk.LIVE_POLICY.dustExitSpreadPercent),true,'fixture must exceed the percentage ceiling');
+ buy.intent.payload.protection.stopPrice='90.00';
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(buy));
+ // What still bounds it is the limit. A sell wanting more than the bid is
+ // refused, and the refusal names the price, not the spread.
+ assert.throws(()=>risk.validateLiveSnapshot(sell('10','96.01')),e=>e.code==='PRICE_MOVED');
+ // And a crossed book refuses whatever the size or the limit.
+ const broken=sell('0.2','70.00');broken.snapshot.quote.bp=100;broken.snapshot.quote.ap=99;
  assert.throws(()=>risk.validateLiveSnapshot(broken),e=>e.code==='WIDE_QUOTE');
- // Dollars: inside both the value cap and the percentage ceiling, what binds
- // is what crossing actually costs against the midpoint.
- const costly=sell('0.6','100.00');costly.snapshot.quote.bp=100;costly.snapshot.quote.ap=125;
- assert.equal(0.6*100<=risk.LIVE_POLICY.dustExitMaxValue,true,'fixture must stay inside the value cap');
- assert.equal((125-100)/112.5*100<risk.LIVE_POLICY.dustExitSpreadPercent,true,'fixture must stay inside the percentage ceiling');
- assert.equal(0.6*(125-100)/2>risk.LIVE_POLICY.dustExitMaxSpreadCost,true,'fixture must exceed the cost ceiling');
- assert.throws(()=>risk.validateLiveSnapshot(costly),e=>e.code==='WIDE_QUOTE');
- // Halve the size on the same book and the cost falls inside the ceiling.
- const affordable=sell('0.3','100.00');affordable.snapshot.quote.bp=100;affordable.snapshot.quote.ap=125;
- assert.equal(0.3*(125-100)/2<=risk.LIVE_POLICY.dustExitMaxSpreadCost,true);
- assert.doesNotThrow(()=>risk.validateLiveSnapshot(affordable));
 });
 
-test('drafting eligibility grants a dust exit the same wider spread execution does',()=>{
- // Real ILMN numbers from 2026-11-25: bid 199.73 / ask 212.76 is a 6.32%
- // IEX spread, and the whole position is 0.174741332 shares, about $34.90 at
- // the bid. Execution would have allowed that exit under the dust cap, but
- // drafting applied the flat 1% guard, so eligibility reported the shares as
- // unsellable and three sell cards in one day were drafted against a position
- // the server had already decided could not be sold.
+test('the dust allowance survives where it still means something: a stop with no limit to bound it',()=>{
+ // A triggered stop becomes a MARKET order, so nothing caps its fill and the
+ // spread is the whole exposure. That is why the percentage and its dollar
+ // ceiling stay on this path and only this path.
+ const card=(change={})=>({protect:{symbol:'AAPL',qty:'6',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false,...change},
+  rationale:'x',risk:'y',sources:[{title:'Fixture',url:'https://www.sec.gov/'}]});
+ // A protect card is whole-shares only, so dust here is a cheap single share,
+ // never a fraction -- worth pinning, since the fractional stubs this allowance
+ // was originally written for cannot reach this path at all.
+ assert.throws(()=>risk.validateLiveProtectQuote(card({qty:'0.2'}),{bp:99.99,ap:100,t:iso(now)},now),
+  e=>e.status===400&&/whole shares/.test(e.message));
+ // 4.08% over 6 shares worth ~576 dollars: not dust, so 1% refuses it.
+ const wide={bp:96,ap:100,t:iso(now)};
+ assert.throws(()=>risk.validateLiveProtectQuote(card(),wide,now),e=>e.code==='WIDE_QUOTE');
+ // The same book over one share worth 96 dollars is dust: the wider cap applies
+ // and the concession is 2 dollars.
+ assert.doesNotThrow(()=>risk.validateLiveProtectQuote(card({qty:'1'}),wide,now));
+ // Bounded twice. At bid 70 / ask 100 the single share is still under the value
+ // ceiling, but the 15-dollar concession breaks the cost ceiling, so it loses
+ // the wider cap and 1% refuses it again.
+ assert.throws(()=>risk.validateLiveProtectQuote(card({qty:'1'}),{bp:70,ap:100,t:iso(now)},now),
+  e=>e.code==='WIDE_QUOTE');
+});
+test('the real ILMN book that once blocked three exits now blocks nothing',()=>{
+ // Real numbers from 2026-11-25: bid 199.73 / ask 212.76, a 6.32% IEX spread,
+ // against a 0.174741332-share position worth about $34.90 at the bid. That
+ // book once needed a size-and-dollar allowance to be sellable at all, and
+ // three sell cards in one day were drafted against a position the server had
+ // already decided could not be sold.
+ //
+ // Under the limit-bounds-the-fill rule the whole question dissolves: the book
+ // is wide, not crossed, so it refuses no one -- any size, any side, with or
+ // without a quantity to describe. The sellQty argument is gone, and passing
+ // one is simply ignored rather than changing the answer.
  const now=Date.parse('2026-11-25T20:51:11.000Z');
  const quote={bp:199.73,ap:212.76,t:new Date(now).toISOString()};
- assert.doesNotThrow(()=>risk.validateLiveQuote(quote,now,{sellQty:'0.174741332'}));
- // Without the quantity the caller is not describing an exit, so the flat
- // guard still applies: that is what every buy-side and generic check wants.
- assert.throws(()=>risk.validateLiveQuote(quote,now),e=>e.code==='WIDE_QUOTE');
- // A position too large to be dust keeps the standard guard on this path too.
- assert.throws(()=>risk.validateLiveQuote(quote,now,{sellQty:'5'}),e=>e.code==='WIDE_QUOTE');
- // Nothing to sell is not a dust exit.
- assert.throws(()=>risk.validateLiveQuote(quote,now,{sellQty:'0'}),e=>e.code==='WIDE_QUOTE');
- assert.throws(()=>risk.validateLiveQuote(quote,now,{sellQty:undefined}),e=>e.code==='WIDE_QUOTE');
- // The dust cap is still a cap: a 10% spread is refused at any size.
- // A book this broken is refused even for a stub: it exceeds the percentage
- // ceiling and the dollar cost of crossing it at once.
- const broken={bp:150,ap:210,t:new Date(now).toISOString()};
- assert.throws(()=>risk.validateLiveQuote(broken,now,{sellQty:'0.17'}),e=>e.code==='WIDE_QUOTE');
- // The real blocker on 2026-11-25 was never the percentage. By the close the
- // same stub quoted 191.79/212.76, a 10.4% spread the old 8% cap refused,
- // although crossing it costs $1.83 on a $33 position.
- const atClose={bp:191.79,ap:212.76,t:new Date(now).toISOString()};
- assert.equal(((212.76-191.79)/((212.76+191.79)/2)*100)>10,true);
- assert.doesNotThrow(()=>risk.validateLiveQuote(atClose,now,{sellQty:'0.174741332'}));
- assert.throws(()=>risk.validateLiveQuote(atClose,now),e=>e.code==='WIDE_QUOTE');
+ assert.doesNotThrow(()=>risk.validateLiveQuote(quote,now));
+ for(const sellQty of ['0.174741332','5','0',undefined])
+  assert.doesNotThrow(()=>risk.validateLiveQuote(quote,now,{sellQty}),`sellQty ${sellQty} must not change the answer`);
+ // Even a book far wider than any allowance ever granted.
+ assert.doesNotThrow(()=>risk.validateLiveQuote({bp:150,ap:212.76,t:new Date(now).toISOString()},now));
+ // Crossing it is what still refuses.
+ assert.throws(()=>risk.validateLiveQuote({bp:212.76,ap:199.73,t:new Date(now).toISOString()},now),
+  e=>e.code==='WIDE_QUOTE');
 });
-
 test('a stop inside the minimum distance is refused, however the quote looks',()=>{
  // Every real stop-out so far triggered within 24 hours, one after 1.4 hours on
  // a 1.2% stop. A stop that close is inside ordinary intraday movement.

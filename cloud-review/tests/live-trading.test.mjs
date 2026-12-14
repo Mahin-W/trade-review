@@ -196,14 +196,26 @@ test('human creation binds fresh context automatically and stale context cannot 
  }finally{h.close();}
 });
 
-test('fresh context exposes a wide-spread blocker only for the affected symbol',async()=>{
- const h=harness({quoteValues:{AAPL:{bp:99,ap:100}}});try{
-  await h.service().activate();const context=await h.service().context(['AAPL','MSFT']);
-  const wide=context.drafting.symbols.find(row=>row.symbol==='AAPL'),narrow=context.drafting.symbols.find(row=>row.symbol==='MSFT');
-  assert.ok(wide.blockers.includes('WIDE_QUOTE'));assert.equal(wide.buyMaximumNotional,'0.00');
-  assert.ok(!narrow.blockers.includes('WIDE_QUOTE'));assert.ok(Number(narrow.buyMaximumNotional)>0);
-  assert.deepEqual(context.contextReceipt.symbols,['AAPL','MSFT']);assert.equal(context.canExecute,false);
- }finally{h.close();}
+test('a wide book is no longer a per-symbol blocker, and a crossed one takes the whole context',async()=>{
+ // There is no per-symbol quote blocker left. A wide-but-ordered book does not
+ // block, because an order's approved limit bounds its fill. A crossed book
+ // never reaches per-symbol eligibility at all: the context receipt cannot
+ // represent ask < bid, so the whole context is refused -- which is stricter
+ // than the blocker this replaces, not weaker.
+ {const h=harness({quoteValues:{AAPL:{bp:95,ap:105}}});try{   // 10% spread
+   await h.service().activate();const context=await h.service().context(['AAPL','MSFT']);
+   for(const symbol of ['AAPL','MSFT']){
+    const row=context.drafting.symbols.find(r=>r.symbol===symbol);
+    assert.ok(!row.blockers.includes('WIDE_QUOTE'),`${symbol} must carry no quote blocker`);
+    assert.ok(Number(row.buyMaximumNotional)>0,`${symbol} keeps its buy headroom`);
+   }
+   assert.deepEqual(context.contextReceipt.symbols,['AAPL','MSFT']);assert.equal(context.canExecute,false);
+  }finally{h.close();}}
+ // One crossed symbol refuses the context outright, for every symbol in it.
+ {const h=harness({quoteValues:{AAPL:{bp:100,ap:99}}});try{
+   await h.service().activate();
+   await assert.rejects(h.service().context(['AAPL','MSFT']),error=>error.code==='CONTEXT_UNAVAILABLE');
+  }finally{h.close();}}
 });
 
 test('the wider approved spread cap is shared by HPE context, new card creation and final execution',async()=>{
@@ -218,10 +230,29 @@ test('the wider approved spread cap is shared by HPE context, new card creation 
  }finally{h.close();}
 });
 
-test('manual drafting refuses a known-wide quote before storing a card or notification',async()=>{
- const h=harness({quoteValues:{AAPL:{bp:99,ap:100}}});try{
+test('manual drafting refuses a crossed quote before storing a card or notification',async()=>{
+ // On this path a crossed book is caught by the context mint, which cannot
+ // represent ask < bid, so it surfaces as CONTEXT_UNAVAILABLE rather than
+ // WIDE_QUOTE. WIDE_QUOTE is still what the APPROVAL path reports, where no
+ // context is minted -- covered separately below.
+ // A wide book is accepted now; a crossed one is still refused, and still
+ // before anything is written or any notification is raised.
+ // bid 98 / ask 100 is a 2.02% spread -- twice the cap that used to refuse it --
+ // and the default card's 100.00 limit still covers the ask, so the limit, not
+ // the spread, is what decides.
+ {const h=harness({quoteValues:{AAPL:{bp:98,ap:100}}});try{
+   await h.service().activate();
+   assert.equal((await h.service().create(payload())).created,true,'a wide book no longer refuses a draft');
+  }finally{h.close();}}
+ // And when the ask runs past that limit it is refused by PRICE_MOVED, naming
+ // the price rather than the spread.
+ {const h=harness({quoteValues:{AAPL:{bp:95,ap:105}}});try{
+   await h.service().activate();
+   await assert.rejects(h.service().create(payload()),error=>error.code==='PRICE_MOVED');
+  }finally{h.close();}}
+ const h=harness({quoteValues:{AAPL:{bp:100,ap:99}}});try{
   await h.service().activate();
-  await assert.rejects(h.service().create(payload()),error=>error.code==='WIDE_QUOTE');
+  await assert.rejects(h.service().create(payload()),error=>error.code==='CONTEXT_UNAVAILABLE');
   assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n,0);
   assert.equal((await h.db.prepare("SELECT COUNT(*) AS n FROM notification_events WHERE kind='trade'").first()).n,0);
   h.state.quoteValues.AAPL={bp:99.99,ap:100};assert.equal((await h.service().create(payload())).created,true);
@@ -283,14 +314,14 @@ test('machine creation rechecks a widened quote, saves no failed receipt, and im
  const h=harness();try{
   await h.service().activate();const context=await h.service().context(['AAPL']),input=payload();
   const contextReceiptId=context.contextReceipt.contextReceiptId,options={requestKey:'quote-eligibility',contextReceiptId,requestHash:await hashTradeProposalPayload(input,contextReceiptId)};
-  h.state.quoteValues={AAPL:{bp:99,ap:100}};
+  h.state.quoteValues={AAPL:{bp:100,ap:99}};
   await assert.rejects(h.service().create(input,options),error=>error.code==='WIDE_QUOTE');
   for(const table of ['trade_intents','claude_trade_receipts','notification_events'])assert.equal((await h.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first()).n,0);
   h.state.quoteValues.AAPL={bp:99.99,ap:100};h.state.quoteTimestamp=new Date(NOW-900001).toISOString();
   await assert.rejects(h.service().create(input,options),error=>error.code==='STALE_DATA');
   assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n,0);
   h.state.quoteTimestamp=new Date(NOW).toISOString();const saved=await h.service().create(input,options);assert.equal(saved.created,true);
-  h.state.quoteValues.AAPL={bp:99,ap:100};const beforeQuotes=h.calls.filter(row=>row.method==='quotes').length;
+  h.state.quoteValues.AAPL={bp:100,ap:99};const beforeQuotes=h.calls.filter(row=>row.method==='quotes').length;
   const replay=await h.service().create(input,options);assert.equal(replay.created,false);assert.equal(replay.intent.id,saved.intent.id);assert.equal(replay.intent.payloadHash,saved.intent.payloadHash);assert.equal(replay.intent.expiresAt,saved.intent.expiresAt);
   assert.equal(h.calls.filter(row=>row.method==='quotes').length,beforeQuotes);
   const rejected=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
@@ -299,10 +330,14 @@ test('machine creation rechecks a widened quote, saves no failed receipt, and im
  }finally{h.close();}
 });
 
-test('a previously wide context can create a card only after the new broker quote has narrowed',async()=>{
- const h=harness({quoteValues:{AAPL:{bp:99,ap:100}}});try{
+test('a context minted on a wide book still creates a card against a fresh broker quote',async()=>{
+ // This used to start from a context the spread guard had blocked. There is no
+ // such context any more -- a wide book mints normally, and a crossed one mints
+ // not at all -- so what it now pins is that creation still rechecks the live
+ // quote rather than trusting the receipt it was handed.
+ const h=harness({quoteValues:{AAPL:{bp:98,ap:100}}});try{
   await h.service().activate();const context=await h.service().context(['AAPL']),input=payload(),contextReceiptId=context.contextReceipt.contextReceiptId;
-  assert.ok(context.drafting.symbols[0].blockers.includes('WIDE_QUOTE'));
+  assert.equal(context.drafting.symbols[0].blockers.includes('WIDE_QUOTE'),false);
   h.state.quoteValues.AAPL={bp:99.99,ap:100};const saved=await h.service().create(input,{requestKey:'narrowed-quote',contextReceiptId,requestHash:await hashTradeProposalPayload(input,contextReceiptId)});
   assert.equal(saved.created,true);assert.equal((await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash})).intent.state,'ACKNOWLEDGED');
   assert.equal(h.writes().filter(row=>row.method==='POST').length,1);
@@ -729,7 +764,7 @@ test('historical discrepancy stays visible and can be acknowledged after broker 
 
 test('checking a local quote rejection does not block trading or change its reviewed card',async()=>{
  const h=harness();try{
-  await h.service().activate();const saved=await h.service().create(payload());h.state.quoteValues={AAPL:{bp:99,ap:100}};
+  await h.service().activate();const saved=await h.service().create(payload());h.state.quoteValues={AAPL:{bp:100,ap:99}};
   const rejected=(await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash})).intent;
   assert.equal(rejected.reason,'WIDE_QUOTE');assert.equal(rejected.dispatchStartedAt,null);
   const checked=await h.service().reconcile(saved.intent.id,{payloadHash:saved.intent.payloadHash});
@@ -741,7 +776,7 @@ test('checking a local quote rejection does not block trading or change its revi
 
 test('owner can additively acknowledge an old false missing-order audit only after fresh proof of local non-dispatch',async()=>{
  const h=harness();try{
-  await h.service().activate();const saved=await h.service().create(payload());h.state.quoteValues={AAPL:{bp:99,ap:100}};
+  await h.service().activate();const saved=await h.service().create(payload());h.state.quoteValues={AAPL:{bp:100,ap:99}};
   const rejected=(await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash})).intent;
   const journal=createTradeIntentStore(h.db,{owner:'owner',accountId:'live-account',mode:'live',policyVersion:LIVE_POLICY.version});
   const old=await journal.recordExecutionAudit(saved.intent.id,{observation:{kind:'missing',code:'ORDER_NOT_FOUND'},discrepancy:true,now:NOW});
@@ -760,7 +795,7 @@ test('owner can additively acknowledge an old false missing-order audit only aft
 test('local non-dispatch proof cannot acknowledge a different or malformed historical contradiction',async()=>{
  for(const observation of [{kind:'invalid',code:'BROKER_MISMATCH'},{kind:'missing',code:'OTHER'},{kind:'missing',code:'ORDER_NOT_FOUND',extra:true}]){
   const h=harness();try{
-   await h.service().activate();const saved=await h.service().create(payload());h.state.quoteValues={AAPL:{bp:99,ap:100}};await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+   await h.service().activate();const saved=await h.service().create(payload());h.state.quoteValues={AAPL:{bp:100,ap:99}};await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
    const journal=createTradeIntentStore(h.db,{owner:'owner',accountId:'live-account',mode:'live',policyVersion:LIVE_POLICY.version}),old=await journal.recordExecutionAudit(saved.intent.id,{observation,discrepancy:true,now:NOW});
    await assert.rejects(h.service().recover(saved.intent.id,{action:'acknowledge_discrepancy',payloadHash:saved.intent.payloadHash,auditId:old.id,note:'This must not hide a different discrepancy.'}),error=>error.code==='UNRESOLVED_DISCREPANCY');
    assert.equal((await h.service().status()).executionDiscrepancy,true);assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_operator_actions WHERE id=?').bind('audit:'+old.id).first()).n,0);assert.equal(h.writes().filter(row=>row.method==='POST').length,0);
@@ -948,21 +983,29 @@ test('an owner ticket never consumes the allowance Claude is paced by',async()=>
  }finally{h.close();}
 });
 
-test('a wide quote zeroes the sellable quantity, not just the buy headroom',async()=>{
+test('a wide quote no longer zeroes the sellable quantity, because the limit bounds the exit',async()=>{
+ // The inverse of what this used to assert. Zeroing the exit on a wide book
+ // withheld sells the approved limit had already made safe: a sell fills at or
+ // above its limit or not at all, whatever the spread. On a thin single venue
+ // that meant a holding could read as unsellable while the market was fine.
  const h=harness();try{
   await h.service().activate();
   h.state.positions=[{symbol:'AAPL',qty:'3',qty_available:'3',market_value:'300'}];
-  // A healthy spread leaves the exit available.
   const fine=(await h.service().context(['AAPL'])).drafting.symbols[0];
   assert.equal(fine.sellAvailableQty,'3');
   assert.equal(fine.blockers.includes('WIDE_QUOTE'),false);
-  // A spread past the guard blocks BOTH sides: a sell drafted here could never
-  // pass its approval-time check.
-  h.state.quoteValues={AAPL:{bp:90,ap:100}};
+  // A 10% book: both sides stay open, and no quote blocker is reported.
+  h.state.quoteValues={AAPL:{bp:95,ap:105}};
   const wide=(await h.service().context(['AAPL'])).drafting.symbols[0];
-  assert.ok(wide.blockers.includes('WIDE_QUOTE'));
-  assert.equal(wide.buyMaximumNotional,'0.00');
-  assert.equal(wide.sellAvailableQty,'0');
+  assert.equal(wide.blockers.includes('WIDE_QUOTE'),false);
+  assert.ok(Number(wide.buyMaximumNotional)>0);
+  assert.equal(wide.sellAvailableQty,'3','the exit stays available on a wide book');
+  // Freshness is untouched. It is enforced at the quote SOURCE, by
+  // readCurrentQuotes, not in the eligibility summary -- the context's own check
+  // validates the timestamp's format, not its age. STALE_DATA specifically, so
+  // a stale quote can never be published as eligibility.
+  h.state.quoteTimestamp=new Date(NOW-900001).toISOString();
+  await assert.rejects(h.service().context(['AAPL']),error=>error.code==='STALE_DATA');
  }finally{h.close();}
 });
 
@@ -1572,8 +1615,9 @@ test('with protection off an uncovered holding no longer blocks every buy',async
 
 test('a quote refusal records the numbers it was decided on, not just its code',async t=>{
  // Card 9a3d91de was refused WIDE_QUOTE on 2026-12-14 and the quote behind it is
- // not recoverable: a crossed IEX book and a genuinely wide market left the same
- // record. The code says which rule refused; the detail says on what numbers.
+ // not recoverable. The code says which rule refused; the detail says on what
+ // numbers. Only a crossed book now carries a WIDE_QUOTE detail, since a wide
+ // one is no longer refused.
  const {validateLiveOrderQuote,validateLiveQuote}=await import('../src/live-risk.mjs');
  const now=Date.parse('2026-12-14T15:27:59.000Z'),at=new Date(now).toISOString();
 
@@ -1583,11 +1627,9 @@ test('a quote refusal records the numbers it was decided on, not just its code',
  assert.equal(c.code,'WIDE_QUOTE');
  assert.equal(c.detail,'bid 174.05 ask 172.10','a crossed book reports both sides');
 
- // Wide but not crossed: the spread exceeds the 1% buy allowance.
- let wide=null;
- try{validateLiveQuote({bp:'170.00',ap:'175.00',t:at},now);}catch(e){wide=e;}
- assert.equal(wide.code,'WIDE_QUOTE');
- assert.equal(wide.detail,'bid 170.00 ask 175.00');
+ // Wide but not crossed is no longer a refusal at all: an order's approved limit
+ // bounds its fill, so there is nothing here to record.
+ assert.doesNotThrow(()=>validateLiveQuote({bp:'170.00',ap:'175.00',t:at},now));
 
  // PRICE_MOVED reports the approved limit against the side that broke it, which
  // is what says how far out of reach the market actually went.

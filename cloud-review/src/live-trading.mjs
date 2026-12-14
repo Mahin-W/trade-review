@@ -2,7 +2,7 @@ import { createAlpacaClient } from './alpaca.mjs';
 import { ReviewError } from './errors.mjs';
 import { createTradeIntentStore, tradeOrderAmounts, normalizeTradePayload, validateProtectivePlan, validateProtectHolding, isProtectCard, intentSymbol, isRestingOrder, RESTING_POOL_LIMIT } from './trade-intents.mjs';
 import { createLiveExecutionEngine } from './live-execution.mjs';
-import { LIVE_POLICY, nativeProtectiveStop, CASH_ONLY_ACTIVATION_VERSION, cashOnlyConfiguration, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveQuote, validateLiveOrderQuote, validateLiveProtectQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
+import { LIVE_POLICY, nativeProtectiveStop, CASH_ONLY_ACTIVATION_VERSION, cashOnlyConfiguration, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveOrderQuote, validateLiveProtectQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
 import { activationFailure } from './activation-diagnostics.mjs';
 import { createContextProofStore } from './context-proof.mjs';
 import {createProtectionStore,protectedParentQty} from './protection-store.mjs';
@@ -571,18 +571,14 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    // is in flight. An open resting order is reported under resting.open.
    blockers,activeOrder:active.some(intent=>!intent.resting),assetPolicy:Object.entries(selected.allowedAssets).map(([symbol,meta])=>({symbol,sector:meta.sector,kind:meta.kind})),
    symbols:symbols.map(symbol=>{const meta=selected.allowedAssets[symbol],position=positions.find(p=>p.symbol===symbol),reasons=[...blockers],sellBlockers=[];
-    // The spread guard applies to sells as much as buys, so a wide quote must
-    // zero the sellable quantity too. Reporting shares as sellable here made
-    // Claude draft exits that could never pass their approval-time check.
-    // A wide quote still blocks buys, but a full exit small enough to be dust
-    // gets the same allowance execution grants it, re-checked against the live
-    // bid rather than assumed from market value.
-    let quoteBlocked=false,sellQuoteBlocked=false;
-    try{validateLiveQuote(quotes[symbol],at);}catch(error){if(error.code==='WIDE_QUOTE'){reasons.push('WIDE_QUOTE');quoteBlocked=sellQuoteBlocked=true;}else throw error;}
-    if(sellQuoteBlocked){
-     try{validateLiveQuote(quotes[symbol],at,{sellQty:position?.qty_available});sellQuoteBlocked=false;}
-     catch(error){if(error.code!=='WIDE_QUOTE')throw error;}
-    }
+    // No per-symbol quote blocker is computed here any more, and nothing is
+    // re-validated either. A wide-but-ordered book no longer blocks either side,
+    // because an order's approved limit bounds its fill and a percentage never
+    // did. Every remaining quote failure is already enforced upstream, at the
+    // source: readCurrentQuotes rereads and then throws on a stale quote, and a
+    // crossed book additionally fails the context mint, whose receipt cannot
+    // represent ask < bid. Re-checking here caught nothing a mutation could
+    // tell apart, which is how it was found to be redundant.
     // A buy never joins an open order on the name. A sell may, but only beside a
     // native protective stop: that reserves its own shares and leaves the rest
     // as qty_available, which is what sellAvailableQty reports and what the
@@ -600,8 +596,8 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     // A resting buy draws on its own allowance instead of the same-session one,
     // so its headroom shares every exposure limit but not the intraday pacing.
     const restingHeadroom=Math.max(0,Math.min(exposure,rest.remaining));
-    return {symbol,sector:meta.sector,kind:meta.kind,buyMaximumNotional:money(reasons.length?0:headroom),sellAvailableQty:sellBlockers.length||sellQuoteBlocked?'0':decimal(position?.qty_available??'0'),blockers:reasons,
-     restingBuyMaximumNotional:money(reasons.length||restingPoolFull?0:restingHeadroom),restingSellAvailableQty:sellBlockers.length||sellQuoteBlocked||restingPoolFull?'0':decimal(position?.qty_available??'0'),
+    return {symbol,sector:meta.sector,kind:meta.kind,buyMaximumNotional:money(reasons.length?0:headroom),sellAvailableQty:sellBlockers.length?'0':decimal(position?.qty_available??'0'),blockers:reasons,
+     restingBuyMaximumNotional:money(reasons.length||restingPoolFull?0:restingHeadroom),restingSellAvailableQty:sellBlockers.length||restingPoolFull?'0':decimal(position?.qty_available??'0'),
       sellBlockers};})};
  }
  async function context(symbols=[]){

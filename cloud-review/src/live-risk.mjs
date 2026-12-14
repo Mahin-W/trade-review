@@ -121,15 +121,33 @@ function n(value,label,{positive=false,signed=false}={}){
 function fresh(value,now,label,maxAge=SYSTEM_MAX_AGE_MS){const t=Date.parse(value);const limit=Math.min(maxAge,ABSOLUTE_MAX_AGE_MS);check(typeof value==='string'&&Number.isFinite(t)&&t<=now+FUTURE_SKEW_MS&&t>=now-limit,'STALE_DATA',`${label} is stale or unavailable.`);}
 // Draft eligibility and execution must agree on the same current IEX quote.
 // This is a preflight check, never a substitute for a fresh execution snapshot.
-export function validateLiveQuote(quote,now,{sellQty}={}){
- const {bid,ask}=quoteNumbers(quote,now);spreadCheck({bid,ask},spreadLimitFor(sellQty,bid,ask));
- return {bid,ask};
+// A LIMIT order cannot fill outside its limit, so for an order the spread is
+// not what protects the fill price -- the owner-approved limit is, and
+// marketability below already enforces it (buy: ask <= limit, sell: bid >=
+// limit). The repo makes exactly this argument about quote AGE in
+// freshness.mjs; it was never followed through to the spread.
+//
+// What a percentage spread check actually was here is a data-quality heuristic
+// on a single venue, and IEX carries a few percent of US volume, so it fired on
+// books that were not broken at all. Card 9a3d91de was refused on a spread over
+// $1.73 on PG, which PG does not trade at. The cost was real refusals; the
+// protection it offered a limit order was already provided by the limit.
+//
+// A CROSSED book (ask < bid) is different: that is data corruption, not a wide
+// market, and it still refuses -- in quoteNumbers, for every caller.
+//
+// The percentage check is kept for protect-a-holding cards, and only there: a
+// stop becomes a MARKET order when it triggers, so nothing bounds its fill.
+// That is the whole line -- a limit order is bounded by its limit, a stop is not.
+export function validateLiveQuote(quote,now){
+ return quoteNumbers(quote,now);
 }
-// One rule for drafting and execution alike. A sell small enough to be dust,
-// valued at the live bid, may cross a wider spread so a tiny position is not
-// permanently unsellable on a thin IEX book. Drafting used to apply the flat
-// guard, so eligibility reported those shares as unsellable and Claude kept
-// redrafting exits that execution would in fact have allowed.
+// Now reached only by protect-a-holding cards, where a triggered stop becomes a
+// market order and the spread is the whole exposure. A holding small enough to
+// be dust, valued at the live bid, may cross a wider spread so a tiny position
+// is not permanently unprotectable on a thin IEX book; the dollar ceiling is
+// what keeps that leniency honest. Orders no longer come through here at all --
+// their approved limit bounds the fill, which a percentage never did.
 function spreadLimitFor(sellQty,bid,ask,policy=LIVE_POLICY){
  const quantity=Number(sellQty),proceeds=quantity*bid;
  if(!(Number.isFinite(proceeds)&&proceeds>0&&proceeds<=policy.dustExitMaxValue))return policy.maxQuoteSpreadPercent;
@@ -172,7 +190,6 @@ export function validateLiveProtectQuote(payload,quote,now){
 export function validateLiveOrderQuote(payload,quote,now,{policy=LIVE_POLICY}={}){
  const order=payload?.order,{price,qty}=tradeOrderAmounts(order);
  const {bid,ask}=quoteNumbers(quote,now);
- spreadCheck({bid,ask},spreadLimitFor(order.side==='sell'?qty:0,bid,ask));
  // A same-session order must be marketable right now. A resting order is the
  // opposite instrument: it exists to wait for a price the market is not at, so
  // its limit must sit strictly away from the current quote. A resting buy

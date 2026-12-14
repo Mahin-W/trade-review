@@ -955,11 +955,11 @@ test('a confirmed pre-dispatch WIDE_QUOTE rejection explains the block and never
   assert.match(h.text(),/You approved · Submission blocked\. Trade Review blocked this order before submission\. No order was sent to Alpaca\./);
   assert.match(h.text(),/SUBMISSION BLOCKED/);
   assert.ok(tradeNodes(h).some(el=>el.textContent.startsWith('You approved ')&&el.textContent.includes(`(${approvedAt}).`)));
-  assert.match(h.text(),/The IEX quote failed the spread check: the bid and ask were too far apart, or the bid was above the ask\./);
+  assert.match(h.text(),/The IEX quote was crossed, with the bid above the ask\. That is a broken quote rather than a wide market, so the order was not sent\./);
   assert.match(h.text(),/Blocked by the quote checks in effect when you approved\./);
   assert.match(h.text(),/This saved result does not show whether a fresh quote would pass current checks\./);
   assert.match(h.text(),/This card is closed\..*request a new review with fresh quote data\..*separate approval and may still be blocked/);
-  const explanation=tradeNodes(h).find(el=>el.textContent.startsWith('The IEX quote failed the spread check:'));
+  const explanation=tradeNodes(h).find(el=>el.textContent.startsWith('The IEX quote was crossed,'));
   assert.ok(explanation);
   assert.doesNotMatch(explanation.textContent,/\b(?:0\.3|1\.0|1)%/,'A saved rejection must not imply a historical or current numerical cap.');
   assert.doesNotMatch(explanation.textContent,/[\d$%]/,'The explanation sentence itself states no bid, ask or spread; recorded numbers get their own line.');
@@ -985,7 +985,7 @@ test('WIDE_QUOTE alone never proves no submission when dispatch or broker eviden
     const intent=tradeIntent({state:'REJECTED',reason:'WIDE_QUOTE',clientOrderId:'allocated-before-validation',...patch});
     const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus(),intents:[intent]});
     assert.doesNotMatch(h.text(),/blocked.*before submission|No order was sent to Alpaca/i);
-    assert.match(h.text(),/The IEX quote failed the spread check/);
+    assert.match(h.text(),/The IEX quote was crossed, with the bid above the ask/);
     assert.match(h.text(),/This saved result does not show whether a fresh quote would pass current checks\./);
     assert.match(h.text(),/Check the saved order status with Alpaca before taking another action\./);
     assert.equal(h.tradeButtons().length,0);

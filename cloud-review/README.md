@@ -88,6 +88,26 @@ For the same reason the detail is validated **at the display site, not in `valid
 
 Eight planted regressions hold it: dropping the numbers at the validator, at the engine, and at the column; reporting the wrong side of the book; folding the detail into `reason`; displaying it unvalidated; never displaying it; and letting the journal accept free text.
 
+## The spread check was not protecting the fill price
+
+Buying the SIP feed would fix IEX, at $99/month. Before spending it, the guard itself was worth re-reading — and it had never been followed through.
+
+A reviewed order is a **limit** order, and `freshness.mjs` already makes this argument about quote *age*: *"the owner-approved limit price, not the quote's age, is what caps the execution price."* The same is true of the spread, and nobody had said so. Marketability runs right beside the spread check and enforces `ask <= limit` for a buy, `bid >= limit` for a sell. **A buy that passes it cannot pay more than the owner approved.** A wide spread then means the *bid* is low, which costs a buyer nothing.
+
+So on the order path the percentage spread check was never protecting the fill — the limit was. What it actually was is a data-quality guess about one venue carrying a few percent of US volume, and it fired on books that were not broken: card `9a3d91de` was refused over a $1.73 spread on PG.
+
+**What changed.** The percentage check is gone from the order and drafting paths. The **crossed-book** check (`ask < bid`) stays for everyone, in `quoteNumbers` — that is data corruption, not a wide market. The percentage survives on exactly one path: **protect-a-holding cards**, because a triggered stop becomes a *market* order and nothing bounds its fill. That is the whole line — **a limit order is bounded by its limit; a stop is not** — and `dustExitMaxSpreadCost` still bounds the leniency there in dollars.
+
+Three things fell out of it that are worth recording:
+
+- **The per-symbol `WIDE_QUOTE` eligibility blocker became unreachable.** A crossed book never reaches `draftingSummary`: the context mint refuses it first, because the receipt cannot represent `ask < bid`. Removed rather than left as an untestable branch.
+- **A re-validation in `draftingSummary` was pure redundancy.** `readCurrentQuotes` already rereads and throws on the same conditions at the quote source. It was found because *no mutation could tell it apart* — a surviving mutant as evidence of dead code rather than missing coverage.
+- **The browser's explanation described the old rule.** It read "the bid and ask were too far apart, or the bid was above the ask." Only the second half is still true, and user-facing text that outlives its rule is the same drift class as the `reason` field.
+
+The dust allowance also turned out to be partly vestigial: it was written for fractional stubs, and a protect card is whole-shares-only, so the fractional positions it was designed for can never reach it. Pinned in a test rather than quietly left misleading.
+
+Eight planted regressions hold it, including removing the crossed check, restoring the percentage on the order path, dropping marketability so nothing bounds the fill at all, stripping the spread guard from the protect path, letting the context accept a crossed quote, and bounding a sell by the ask instead of the bid.
+
 **This is the third time the same shape of bug has been found in four days,** and it is worth naming. A policy switch has to reach *every* reader of the policy, and they are not all gates: the server gate, the browser's mirror of that gate, and the instructions given to the model are three separate implementations of one rule. Grepping for the flag found the first. Grepping for the user-facing sentence found the second. Only watching what the desk actually *did* found the third.
 
 ## D1 free-tier reads ran out every day

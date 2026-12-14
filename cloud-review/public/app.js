@@ -2570,7 +2570,7 @@ function tradeCard(intent) {
       ? 'Blocked by the quote or account-data checks in effect when you approved.'
       : 'Blocked by the quote checks in effect when you approved.'));
     const explanation = {
-      WIDE_QUOTE:'The IEX quote failed the spread check: the bid and ask were too far apart, or the bid was above the ask.',
+      WIDE_QUOTE:'The IEX quote was crossed, with the bid above the ask. That is a broken quote rather than a wide market, so the order was not sent.',
       PRICE_MOVED:'The available quote was outside the approved price bounds.',
       STALE_DATA:'The quote or account data was too old to pass the approval-time checks.',
       RESTING_MARKETABLE:'A resting limit must sit away from the current quote. This one would have filled immediately, which needs a same-session order instead.',
