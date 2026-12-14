@@ -43,6 +43,21 @@ The general lesson, twice over now: **a client-side mirror of a server rule is a
 
 **Two honest gaps.** The native runtime smoke builds its own bindings and does not set the flag, so it still exercises the *hedged* path; unhedged behaviour is covered by unit tests and planted regressions only — which is why the missed client mirror above reached the owner's screen rather than a test. And the stops already live are not cancelled by this change — they stay reserved, and therefore unsellable, until the owner cancels each from its holding.
 
+## The desk kept proposing the stops the owner had switched off
+
+**Deployed 2026-12-14.** Going unhedged removed the *gates*, and left the *proposer* untouched. This tool description still said, in full:
+
+> Instead of an order, send protect to put a stop on shares ALREADY HELD, for a holding `protection.positions` reports as coverage none or partial … it is accepted even while `protectionReady` is false, because it is the remedy for that.
+
+That was right while stops were mandatory. Under an unhedged policy it is a standing instruction to undo the owner's decision, and the model followed it correctly. On 2026-12-11 a protect card for **KO — the largest holding, about 27% of equity — was proposed, approved, and armed a 7-share GTC stop**. A standing stop makes Alpaca report `qty_available: 0`, so all seven KO shares became unsellable, which is the precise complaint the unhedged switch was meant to end. The loop closed on itself: coverage reads unresolved *because* the account is unhedged, the bot reads that as a fault, and proposes the stop that re-creates the block.
+
+- **The payload is refused** when `AUTOMATIC_PROTECTION_ENABLED` is `false`, with a reason that names the consequence rather than a code. The capability is not deleted: it still works for the owner by hand, and returns in full if the mandate is switched back on.
+- **The description retracts the instruction too.** Refusing the payload alone would burn a research slot on a card that cannot be created, and the slot is the scarce thing — there are seven a day. The unhedged text also tells the model not to read coverage `none`, or an unresolved protection check, as a problem to fix.
+
+Four planted regressions hold it: removing the refusal, inverting it, and freezing the description both ways.
+
+**This is the third time the same shape of bug has been found in four days,** and it is worth naming. A policy switch has to reach *every* reader of the policy, and they are not all gates: the server gate, the browser's mirror of that gate, and the instructions given to the model are three separate implementations of one rule. Grepping for the flag found the first. Grepping for the user-facing sentence found the second. Only watching what the desk actually *did* found the third.
+
 ## D1 free-tier reads ran out every day
 
 **Deployed.** The desk read **5,399,765 D1 rows in 24 hours** against the free tier's **5,000,000/day**, so reads started failing account-wide every afternoon — `code: 7500`, and with them the app, not just tooling. Writes (27,538/100,000) and storage (7.29 MB/5 GB) were never close. It was reads, and it was not the trading path.

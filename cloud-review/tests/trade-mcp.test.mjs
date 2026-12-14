@@ -43,7 +43,7 @@ function fixture(t, options = {}) {
   let queue = Promise.resolve();
   const db = { ...original, batch(statements) { const result = queue.then(() => original.batch(statements)); queue = result.catch(() => {}); return result; } };
   const env = { DB: db, APP_ORIGIN: origin, RESEARCH_TOKEN_HASH: createHash('sha256').update(token).digest('hex'),
-    ALPACA_EXPECTED_ACCOUNT_ID: scope.accountId, ALPACA_READ_MODE: 'live' };
+    ALPACA_EXPECTED_ACCOUNT_ID: scope.accountId, ALPACA_READ_MODE: 'live', ...(options.env ?? {}) };
   let factoryCalls = 0, creates = 0, pushes = 0;
   const store = createTradeIntentStore(db, scope);
   const proofs=new Map();
@@ -354,6 +354,47 @@ test('default trade drafting guard refuses omitted leases before any account rea
  const registered=new Map();await registerTradeTools({registerTool(name,meta,callback){registered.set(name,{meta,callback});}},{env:{DB:db,ALPACA_READ_MODE:'live',ALPACA_EXPECTED_ACCOUNT_ID:scope.accountId},now:()=>NOW,tradingFactory:()=>assert.fail('Unleased access read private data')});
  const response=await registered.get('get_trade_context').callback({symbols:['AAPL']});
  assert.equal(response.isError,true);assert.equal(response.structuredContent.status,400);
+});
+
+test('a protect card is refused, and unadvertised, while the account runs unhedged',async t=>{
+ // The owner chose unhedged on 2026-12-10. The research bot kept proposing
+ // protect cards anyway, because this tool's own description told it to -- and
+ // each approved one armed a GTC stop, which makes the broker report
+ // qty_available 0 and leaves the holding unsellable. KO was reserved that way
+ // on 2026-12-11. Proposing a new stop now contradicts a standing decision and
+ // creates the exact block the owner asked to be rid of.
+ const f=fixture(t,{env:{AUTOMATIC_PROTECTION_ENABLED:'false'}});await f.enable();
+ const created=await f.invoke('create_trade_proposal',{requestKey:'protect-unhedged-1',payload:{
+   protect:{symbol:'AAPL',qty:'6',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false},
+   rationale:'The holding carries no stop.',risk:'A stop is not a guaranteed fill.',
+   sources:[{title:'Source fixture',url:'https://www.sec.gov/newsroom'}]}});
+ assert.equal(created.result.isError,true,JSON.stringify(created));
+ assert.equal(f.creates,0,'nothing reaches the journal');
+ assert.match(JSON.stringify(created),/not accepted/,'and the refusal says why');
+
+ // A buy is unaffected: this gates the protect shape only, not trading.
+ const buy=await f.invoke('create_trade_proposal',{requestKey:'buy-unhedged-1',payload:payload()});
+ assert.equal(buy.result.isError,false,JSON.stringify(buy));
+ assert.equal(f.creates,1,'the buy still goes through');
+});
+
+test('the tool stops advertising protect cards when protection is off',async t=>{
+ // The description is what the model reads. Refusing the payload without
+ // retracting the instruction burns a research slot on a card that cannot be
+ // created, and the slot is the scarce thing.
+ const seen=new Map();
+ for(const flag of ['true','false']){
+  const db=database();t.after(()=>db.close());
+  // Registration is skipped entirely unless the owner has enabled drafts.
+  await db.prepare('INSERT INTO claude_trade_access(owner,enabled,updated_at) VALUES(?,?,?)').bind('owner',1,NOW).run();
+  await registerTradeTools({registerTool(name,meta){seen.set(`${name}:${flag}`,meta.description);}},
+   {env:{DB:db,ALPACA_READ_MODE:'live',ALPACA_EXPECTED_ACCOUNT_ID:scope.accountId,AUTOMATIC_PROTECTION_ENABLED:flag},
+    now:()=>NOW,tradingFactory:()=>assert.fail('registration must not read private data')});
+ }
+ assert.match(seen.get('create_trade_proposal:true'),/send protect to put a stop on shares ALREADY HELD/);
+ assert.doesNotMatch(seen.get('create_trade_proposal:false'),/send protect to put a stop on shares ALREADY HELD/);
+ assert.match(seen.get('create_trade_proposal:false'),/NOT accepted on this account/);
+ assert.match(seen.get('create_trade_proposal:false'),/do not treat coverage none .* as a problem to fix/);
 });
 
 test('Claude can draft a protect-a-holding card, and only in the exact accepted shape',async t=>{

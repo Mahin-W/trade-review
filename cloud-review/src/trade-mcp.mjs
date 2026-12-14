@@ -5,6 +5,7 @@ import { TRADE_INTENT_LIMITS, hashTradeProposalPayload } from './trade-intents.m
 import { createResearchRunGuard } from './research-runs.mjs';
 import { registerMarketDataTool } from './market-data-mcp.mjs';
 import {createPortfolioReview} from './portfolio-review.mjs';
+import {protectionRequiredFrom} from './live-risk.mjs';
 
 const OWNER = 'owner';
 const symbol = z.string().regex(/^[A-Z][A-Z0-9.-]{0,14}$/);
@@ -143,11 +144,19 @@ export async function registerTradeTools(server, { env, now = Date.now, tradingF
     } catch (error) { return failed(contextSubject,error); }
   });
   server.registerTool('create_trade_proposal', {
-    description: 'Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. Supply protection.takeProfitPrice to attach a one-cancels-other exit pair instead of a bare stop: the broker then sells at the target or the stop, whichever comes first, with no further run or approval. timeInForce day is a same-session order and must be marketable against the current quote. timeInForce gtc is a resting order the broker holds across sessions until it fills or its expiry: supply restUntil, a UTC instant within drafting.resting.maxDays, and price a resting buy strictly below the bid or a resting sell strictly above the ask. The owner may edit restUntil before approving. Instead of an order, send protect to put a stop on shares ALREADY HELD, for a holding protection.positions reports as coverage none or partial: give the symbol, whole shares no greater than its unprotectedQty, and a stopPrice at least 2% below the current bid, optionally with takeProfitPrice above the ask to make it an exit pair. A protect card buys nothing, spends no cash and consumes no turnover allowance, and it is accepted even while protectionReady is false, because it is the remedy for that. Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.',
+    description: `Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. Supply protection.takeProfitPrice to attach a one-cancels-other exit pair instead of a bare stop: the broker then sells at the target or the stop, whichever comes first, with no further run or approval. timeInForce day is a same-session order and must be marketable against the current quote. timeInForce gtc is a resting order the broker holds across sessions until it fills or its expiry: supply restUntil, a UTC instant within drafting.resting.maxDays, and price a resting buy strictly below the bid or a resting sell strictly above the ask. The owner may edit restUntil before approving. ${protectionRequiredFrom(env)?`Instead of an order, send protect to put a stop on shares ALREADY HELD, for a holding protection.positions reports as coverage none or partial: give the symbol, whole shares no greater than its unprotectedQty, and a stopPrice at least 2% below the current bid, optionally with takeProfitPrice above the ask to make it an exit pair. A protect card buys nothing, spends no cash and consumes no turnover allowance, and it is accepted even while protectionReady is false, because it is the remedy for that.`:"Protect-a-holding cards are NOT accepted on this account: it is run unhedged by the owner's decision, and a new stop would reserve the shares at the broker and leave the holding unsellable. Do not propose one, and do not treat coverage none or an unresolved protection check as a problem to fix."} Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.`,
     inputSchema: z.strictObject({ ...runFields, requestKey: key, contextReceiptId:z.string().uuid().optional(), payload: payloadSchema }), annotations: annotations(false)
   }, async input => {
     try {
       await requireAccess();
+      // The owner runs this account unhedged by explicit decision. A stop over
+      // shares already held contradicts it and, because a standing stop makes
+      // the broker report qty_available 0, is precisely what leaves a holding
+      // unsellable. The capability stays for the owner by hand and for a
+      // mandate being turned back on; it is simply not proposed while off.
+      if(input.payload?.protect!==undefined&&!protectionRequiredFrom(env)){
+        throw new ReviewError(409,'Automatic protection is off for this account, so a protect-a-holding card is not accepted: a new stop reserves the shares at the broker and blocks selling them. Propose a buy or a sell instead.');
+      }
       // This invokes the same strict canonical validation as journal storage,
       // including URLs, timestamps, decimal precision and forbidden extra fields.
       const requestHash = await hashTradeProposalPayload(input.payload,input.contextReceiptId), existing = await stored(input.requestKey);
