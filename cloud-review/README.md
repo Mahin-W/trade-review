@@ -56,6 +56,12 @@ That was right while stops were mandatory. Under an unhedged policy it is a stan
 
 Four planted regressions hold it: removing the refusal, inverting it, and freezing the description both ways.
 
+**The same morning, the other half of the door was found open — live.** Gating the `protect` shape stopped protect-a-holding cards and nothing else. A *buy* may carry its own `protection`, and arming that reserves the shares it just bought. Two hours after the first fix deployed, card `9a3d91de` arrived: **BUY 1 PG at 173.15 with a 168.20/181.50 exit pair**, over a PG share an older stop had already reserved. Approving it would have left two PG shares unsellable. The owner declined it.
+
+This was a wrong call on 2026-12-10, made deliberately and documented as *"a stop that is offered anyway is still checked in full."* The reasoning was that an offered stop is the owner's risk choice — but the owner's decision was to cancel stops **and stop creating them**, and it is not the owner offering it, it is the proposer. A buy wearing a stop rebuilds the block one share at a time. `create_trade_proposal` now refuses `protection` on an order while unhedged, and the description's exit-pair instruction is retracted on the same flag. The refusal keys off the flag, not the field: under a mandate a buy is *required* to carry one, so a blanket ban would block all buying — a planted regression covers exactly that.
+
+**Why this one is worth reading twice:** the first fix was tested, mutation-tested, documented and deployed, and it was still only half a fix. What found the rest was not a test — it was watching what the desk actually proposed, two hours later, with real money behind it.
+
 **This is the third time the same shape of bug has been found in four days,** and it is worth naming. A policy switch has to reach *every* reader of the policy, and they are not all gates: the server gate, the browser's mirror of that gate, and the instructions given to the model are three separate implementations of one rule. Grepping for the flag found the first. Grepping for the user-facing sentence found the second. Only watching what the desk actually *did* found the third.
 
 ## D1 free-tier reads ran out every day

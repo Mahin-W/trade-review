@@ -378,6 +378,45 @@ test('a protect card is refused, and unadvertised, while the account runs unhedg
  assert.equal(f.creates,1,'the buy still goes through');
 });
 
+test('a buy carrying its own stop is refused while the account runs unhedged',async t=>{
+ // Gating the protect shape alone left this open, and it showed up live within
+ // two hours: card 9a3d91de, BUY 1 PG at 173.15 with a 168.20/181.50 exit pair,
+ // over a PG share an older stop had already reserved. Approving it would have
+ // left two PG shares unsellable. The owner's decision was to cancel stops AND
+ // stop creating them; a buy that arrives wearing one rebuilds the block one
+ // share at a time.
+ const f=fixture(t,{env:{AUTOMATIC_PROTECTION_ENABLED:'false'}});await f.enable();
+ const withStop={...payload(),protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}};
+ const blocked=await f.invoke('create_trade_proposal',{requestKey:'buy-with-stop-1',payload:withStop});
+ assert.equal(blocked.result.isError,true,JSON.stringify(blocked));
+ assert.equal(f.creates,0,'nothing reaches the journal');
+ assert.match(JSON.stringify(blocked),/must not carry a stop or exit pair/);
+
+ // An exit pair is the same refusal, not a loophole.
+ const pair={...payload(),protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false,takeProfitPrice:'120.00'}};
+ const blockedPair=await f.invoke('create_trade_proposal',{requestKey:'buy-with-pair-1',payload:pair});
+ assert.equal(blockedPair.result.isError,true,JSON.stringify(blockedPair));
+ assert.equal(f.creates,0);
+
+ // The same order without protection is accepted: this gates the stop, not the trade.
+ const bare=await f.invoke('create_trade_proposal',{requestKey:'buy-bare-1',payload:payload()});
+ assert.equal(bare.result.isError,false,JSON.stringify(bare));
+ assert.equal(f.creates,1,'the unprotected buy goes through');
+});
+
+test('a buy may still carry a stop while protection is mandated',async t=>{
+ // The refusal must key off the flag, not the field: with a mandate in force a
+ // buy is REQUIRED to carry one, so a blanket ban would block all buying.
+ const f=fixture(t,{env:{AUTOMATIC_PROTECTION_ENABLED:'true'}});await f.enable();
+ // Whole shares: a protected buy cannot be fractional, since the protective
+ // journal counts coverage in integer ranges.
+ const withStop=payload({order:{symbol:'AAPL',side:'buy',qty:'2',limitPrice:'100.00',timeInForce:'day'},
+   protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}});
+ const created=await f.invoke('create_trade_proposal',{requestKey:'buy-with-stop-mandated',payload:withStop});
+ assert.equal(created.result.isError,false,JSON.stringify(created));
+ assert.equal(f.creates,1);
+});
+
 test('the tool stops advertising protect cards when protection is off',async t=>{
  // The description is what the model reads. Refusing the payload without
  // retracting the instruction burns a research slot on a card that cannot be
@@ -395,6 +434,10 @@ test('the tool stops advertising protect cards when protection is off',async t=>
  assert.doesNotMatch(seen.get('create_trade_proposal:false'),/send protect to put a stop on shares ALREADY HELD/);
  assert.match(seen.get('create_trade_proposal:false'),/NOT accepted on this account/);
  assert.match(seen.get('create_trade_proposal:false'),/do not treat coverage none .* as a problem to fix/);
+ // The exit-pair instruction is retracted on the same flag, for the same reason.
+ assert.match(seen.get('create_trade_proposal:true'),/Supply protection.takeProfitPrice to attach a one-cancels-other exit pair/);
+ assert.doesNotMatch(seen.get('create_trade_proposal:false'),/Supply protection.takeProfitPrice/);
+ assert.match(seen.get('create_trade_proposal:false'),/Do NOT send protection with an order/);
 });
 
 test('Claude can draft a protect-a-holding card, and only in the exact accepted shape',async t=>{
