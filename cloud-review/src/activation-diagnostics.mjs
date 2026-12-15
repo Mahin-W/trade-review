@@ -1,7 +1,7 @@
 import {ReviewError} from './errors.mjs';
 import {AlpacaError} from './alpaca.mjs';
 const stages=new Set(['PREFLIGHT','CONFIGURATION_WRITE','VERIFY','PERSIST','STATUS']);
-const codes=new Set(['BROKER_REJECTED','INVALID_RESPONSE','TIMEOUT','TRANSPORT_ERROR','REDIRECT_BLOCKED','ACCOUNT_MISMATCH','DEPLOYMENT_GATE','ACCOUNT_INELIGIBLE','CASH_ONLY_NOT_CONFIRMED','NOT_CONFIGURED','CLOCK_UNAVAILABLE','UNAVAILABLE']);
+const codes=new Set(['BROKER_REJECTED','INVALID_RESPONSE','TIMEOUT','TRANSPORT_ERROR','REDIRECT_BLOCKED','ACCOUNT_MISMATCH','DEPLOYMENT_GATE','ACCOUNT_INELIGIBLE','CASH_ONLY_NOT_CONFIRMED','SHORTING_NOT_CONFIRMED','SHORT_EQUITY','ACTIVATION_REQUIRED','NOT_CONFIGURED','CLOCK_UNAVAILABLE','UNAVAILABLE']);
 // Never expose an exception message, broker body, request, account or credential.
 export function sanitizeActivationDiagnostic(value){
  if(!value||!stages.has(value.stage)||!codes.has(value.code))return null;

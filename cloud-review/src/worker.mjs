@@ -188,6 +188,12 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
         const result=await withTradeAccess(await trading.activate(),env,user.id);
         await observe(env,{component:'requests',subject:'api.settings',ok:true});return json(result);
       }
+      if(url.pathname==='/api/trading/enable-shorting'){
+        method(request,'POST');if(user.id!=='owner')throw new ReviewError(403,'Owner access is required.');empty(body);
+        const trading=await tradingFactory(env,{now,owner:user.id});
+        const result=await withTradeAccess(await trading.enableShorting(),env,user.id);
+        await observe(env,{component:'requests',subject:'api.settings',ok:true});return json(result);
+      }
       if(url.pathname==='/api/trading/pause'){
         method(request,'POST');if(user.id!=='owner')throw new ReviewError(403,'Owner access is required.');
         if(Object.keys(body).sort().join(',')!=='paused,reason'||typeof body.paused!=='boolean'||typeof body.reason!=='string'||body.reason.length<1||body.reason.length>512)throw new ReviewError(400,'Choose whether to pause new orders and give a brief reason.');
@@ -299,7 +305,7 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
         const subject=url.pathname==='/api/broker'?'api.broker':url.pathname.startsWith('/api/portfolio/')?'api.portfolio':url.pathname.startsWith('/api/holdings/')?'api.holdings':url.pathname.startsWith('/api/trade-intents')?'api.trades':url.pathname.startsWith('/api/trading/')?'api.settings':'api.other';
         await observe(env,{component:'requests',subject,ok:false,code:'REQUEST_FAILED'});
       }
-      if(url.pathname==='/api/trading/activate'){
+      if(url.pathname==='/api/trading/activate'||url.pathname==='/api/trading/enable-shorting'){
         const diagnostic=sanitizeActivationDiagnostic(error.activationDiagnostic);
         return json({error:'Account setting changes could not be confirmed. Refresh before trying again.',...(diagnostic?{activationDiagnostic:diagnostic}:{})},status);
       }

@@ -257,7 +257,9 @@ test('a trade alert names the side, quantity and symbol, and rejects anything el
   await outbox.enqueue({id:'ok',owner:'owner',kind:'trade',payload:good,createdAt:NOW,expiresAt:NOW+3600000});
   // Only the three reviewed fields are accepted alongside the id; a price or
   // account figure must never ride along in a push payload.
-  for(const bad of [{...good,tradePrice:'148.80'},{...good,tradeSymbol:'nvda'},{...good,tradeSide:'short'},{...good,tradeQty:'0'},{...good,tradeQty:'-3'}]){
+  // Short and cover are real card sides since 2026-12-15; anything else is not.
+  for(const side of ['short','cover'])await outbox.enqueue({id:'ok-'+side,owner:'owner',kind:'trade',payload:{...good,tradeSide:side},createdAt:NOW,expiresAt:NOW+3600000});
+  for(const bad of [{...good,tradePrice:'148.80'},{...good,tradeSymbol:'nvda'},{...good,tradeSide:'sell_short'},{...good,tradeSide:'Short'},{...good,tradeQty:'0'},{...good,tradeQty:'-3'}]){
    await assert.rejects(outbox.enqueue({id:crypto.randomUUID(),owner:'owner',kind:'trade',payload:bad,createdAt:NOW,expiresAt:NOW+3600000}),error=>error.status===503);
   }
  }finally{db.close();}

@@ -166,3 +166,24 @@ test('private snapshot storage stops at1200 recent rows instead of exhausting th
  await assert.rejects(f.create(),e=>e.status===409);
  assert.equal((await f.db.prepare('SELECT COUNT(*) AS n FROM portfolio_reviews').first()).n,1200);
 });
+
+// An open short is a NEGATIVE quantity at Alpaca. The review used to reject any
+// quantity at or below zero, so one open short would have failed the whole
+// research pass. It is reviewed like any holding, and cites as a COVER source.
+test('an open short is reviewed, and its snapshot supports a cover but not a sell',async t=>{
+ const f=await fixture(t,['AAPL','MSFT']);
+ f.context.positions[1]={...f.context.positions[1],qty:'-3',qtyAvailable:'-1',marketValue:'-297'};
+ const saved=await f.create();
+ assert.deepEqual(saved.positions.map(p=>p.symbol),['AAPL','MSFT']);
+ const base={...f.lease,url:saved.source.url};
+ await assert.doesNotReject(api.assertPortfolioReviewSource(f.env,{...base,symbol:'MSFT',side:'cover'},{now:f.now}));
+ await assert.rejects(api.assertPortfolioReviewSource(f.env,{...base,symbol:'MSFT',side:'sell'},{now:f.now}),e=>e.status===409);
+ await assert.rejects(api.assertPortfolioReviewSource(f.env,{...base,symbol:'AAPL',side:'cover'},{now:f.now}),e=>e.status===409,'a long cannot be covered');
+ await assert.rejects(api.assertPortfolioReviewSource(f.env,{...base,symbol:'MSFT',side:'short'},{now:f.now}),e=>e.status===409,'opening a short is new risk, not an exit');
+});
+test('a holding whose available shares contradict its sign is still refused',async t=>{
+ for(const change of [{qty:'-3',qtyAvailable:'1'},{qty:'3',qtyAvailable:'-1'},{qty:'-3',qtyAvailable:'-4'},{qty:'0',qtyAvailable:'0'}]){
+  const f=await fixture(t,['AAPL']);f.context.positions[0]={...f.context.positions[0],...change};
+  await assert.rejects(f.create(),e=>e.status===503,JSON.stringify(change));
+ }
+});

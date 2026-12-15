@@ -1,8 +1,8 @@
 import { createAlpacaClient } from './alpaca.mjs';
 import { ReviewError } from './errors.mjs';
-import { createTradeIntentStore, tradeOrderAmounts, normalizeTradePayload, validateProtectivePlan, validateProtectHolding, isProtectCard, intentSymbol, isRestingOrder, RESTING_POOL_LIMIT } from './trade-intents.mjs';
+import { createTradeIntentStore, buysShares, tradeOrderAmounts, normalizeTradePayload, validateProtectivePlan, validateProtectHolding, isProtectCard, intentSymbol, isRestingOrder, RESTING_POOL_LIMIT } from './trade-intents.mjs';
 import { createLiveExecutionEngine } from './live-execution.mjs';
-import { LIVE_POLICY, nativeProtectiveStop, CASH_ONLY_ACTIVATION_VERSION, cashOnlyConfiguration, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveOrderQuote, validateLiveProtectQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
+import { LIVE_POLICY, nativeProtectiveStop, nativeCoverStop, shortableAsset, CASH_ONLY_ACTIVATION_VERSION, SHORTING_ACTIVATION_VERSION, cashOnlyConfiguration, shortingConfiguration, accountSetupAccepted, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveOrderQuote, validateLiveProtectQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
 import { activationFailure } from './activation-diagnostics.mjs';
 import { createContextProofStore } from './context-proof.mjs';
 import {createProtectionStore,protectedParentQty} from './protection-store.mjs';
@@ -84,7 +84,12 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
  const store=(selected=policy())=>{if(!configured())fail('NOT_CONFIGURED',503);return createTradeIntentStore(env.DB,{owner:OWNER,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,mode:'live',policyVersion:selected.version});};
  const activation=()=>env.DB.prepare('SELECT activated_at FROM live_trading_activation WHERE account_id=? AND policy_version=?').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,CASH_ONLY_ACTIVATION_VERSION).first();
  const activeRow=(row,at)=>row&&instant(row.activated_at)&&Date.parse(row.activated_at)<=at;
- function safeAccount(account){return account?.id===env.ALPACA_EXPECTED_ACCOUNT_ID&&eligibleLiveAccount(account);}
+ // Shorting is recorded beside the cash-only activation, never instead of it.
+ // The row only says the OWNER switched it on here; whether shorts can open at
+ // all is decided each time from the broker's own configuration as well.
+ const shortingRow=()=>env.DB.prepare('SELECT activated_at FROM live_trading_activation WHERE account_id=? AND policy_version=?').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,SHORTING_ACTIVATION_VERSION).first();
+ const shortingActive=async()=>Boolean(activeRow(await shortingRow(),time()));
+ function safeAccount(account,active=false){return account?.id===env.ALPACA_EXPECTED_ACCOUNT_ID&&eligibleLiveAccount(account,{shortingActive:active});}
 
  async function criticalState(at){
   // One atomic D1 read preserves all three gates and reserves request budget for
@@ -108,7 +113,12 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   const {health,parents,children}=await protectionStore().coverageSnapshot();
   const coverage=reviewedProtectionCoverage(parents,children,orders),at=time();
   const fresh=health?.ok===1&&Number.isSafeInteger(health.last_success)&&health.last_success<=at&&at-health.last_success<=PROTECTION_MONITOR_MAX_AGE_MS&&health.last_attempt===health.last_success;
-  return {...coverage,protectionReady:fresh&&coverage.coverageReady};
+  // A short's stop is judged on its own. Legacy long ranges left unresolved by
+  // the owner's unhedged choice must not block shorts, and an unprotected short
+  // must block new shorts whatever the longs look like.
+  const shortParents=parents.filter(p=>p?.payload?.order?.side==='short');
+  const shortCoverage=reviewedProtectionCoverage(shortParents,children,orders);
+  return {...coverage,protectionReady:fresh&&coverage.coverageReady,shortProtectionReady:fresh&&shortCoverage.coverageReady};
  }
  function protectionCoordinator(){
   const transport=client(true);
@@ -119,6 +129,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    return {...after,configuration,clock,asset,capturedAt:new Date(started).toISOString(),mode:'live',coherent:true};
   }};
   return createProtectionCoordinator({db:env.DB,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,owner:OWNER,broker,now,claimNewProtection:stopsRequired(),
+   async acceptAccount(account,configuration){const active=await shortingActive();return eligibleLiveAccount(account,{shortingActive:active})&&accountSetupAccepted(configuration,{shortingActive:active});},
    async canSubmit(child){requireGates();if(!activeRow(await activation(),time()))fail('ACTIVATION_REQUIRED');const issue=await env.DB.prepare("SELECT a.id FROM trade_execution_audits a WHERE a.intent_id=? AND a.discrepancy=1 AND NOT EXISTS(SELECT 1 FROM trade_operator_actions o WHERE o.id='audit:'||a.id) LIMIT 1").bind(child.parentId).first();if(issue)fail('EXECUTION_DISCREPANCY');}});
  }
  async function maintainProtection(){if(!configured())return {processed:false,protection:null,healthy:false,unresolvedProtection:1};return protectionCoordinator().maintain();}
@@ -130,7 +141,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
  // best-effort by construction: the durable approval result must never depend
  // on it, so every outcome is swallowed.
  async function attachExitNow(intent){
-  if(intent?.payload?.order?.side!=='buy'||!(intent.filledQty>0))return;
+  if(!['buy','short'].includes(intent?.payload?.order?.side)||!(intent.filledQty>0))return;
   try{await maintainProtection();}catch{/* The cron reattempts on its own schedule. */}
  }
  async function cancelProtection(id,input){
@@ -210,40 +221,76 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   return {cleared,held,trading:await status()};
  }
  async function status(){
-  const at=time(),blockReasons=gates(at);let requiresCashOnlyActivation=true,critical={monitoringReady:false,paused:false,executionDiscrepancy:false},protection={protectionReady:false,unresolvedProtection:0};
+  const at=time(),blockReasons=gates(at);let shorting={activated:false,brokerEnabled:false,configured:false,enabled:false},requiresCashOnlyActivation=true,critical={monitoringReady:false,paused:false,executionDiscrepancy:false},protection={protectionReady:false,unresolvedProtection:0};
   if(configured()){
    try{
     critical=await criticalState(at);protection=await protectionState();
     if(critical.paused)blockReasons.push('The owner paused new live submissions.');
     if(!critical.monitoringReady)blockReasons.push('Fresh successful broker reconciliation is required.');
     if(critical.executionDiscrepancy)blockReasons.push('An execution discrepancy requires explicit review.');
-    const read=client(),[account,configuration,row]=await Promise.all([read.getAccount(),read.getAccountConfiguration(),activation()]);
-    if(!safeAccount(account))blockReasons.push('The live account is ineligible or its identity could not be verified.');
-    requiresCashOnlyActivation=!activeRow(row,at)||!cashOnlyConfiguration(configuration);
+    const read=client(),[account,configuration,row,shortRow]=await Promise.all([read.getAccount(),read.getAccountConfiguration(),activation(),shortingRow()]);
+    const active=Boolean(activeRow(shortRow,at));
+    if(!safeAccount(account,active))blockReasons.push('The live account is ineligible or its identity could not be verified.');
+    requiresCashOnlyActivation=!activeRow(row,at)||!accountSetupAccepted(configuration,{shortingActive:active});
+    shorting={activated:active,brokerEnabled:account?.shorting_enabled===true,configured:shortingConfiguration(configuration)};
+    shorting.enabled=shorting.activated&&shorting.brokerEnabled&&shorting.configured;
     if(requiresCashOnlyActivation)blockReasons.push('Explicit cash-only activation is required for this policy.');
    }catch{blockReasons.push('Fresh broker settings or activation evidence are unavailable.');}
   }
   const selected=policy(),transition=publicTransition(selected);
-  return {...critical,...protection,protectionRequired:stopsRequired(),configured:configured(),enabled:blockReasons.length===0,mode:'live',accountLabel:'Existing Alpaca live account',policyVersion:selected.version,blockReasons,requiresCashOnlyActivation,
+  return {...critical,...protection,protectionRequired:stopsRequired(),configured:configured(),enabled:blockReasons.length===0,mode:'live',accountLabel:'Existing Alpaca live account',policyVersion:selected.version,blockReasons,requiresCashOnlyActivation,shorting:{...shorting,grossPercent:selected.shortGrossPercent,minimumEquity:selected.shortMinimumEquity},
    limits:Object.fromEntries(['grossPercent','namePercent','sectorPercent','dailyTurnoverPercent','slicePercent','minIntervalMinutes'].map(key=>[key,selected[key]])),...(transition?{transition}:{}),checkedAt:new Date(time()).toISOString()};
  }
  async function requireEnabled(){const trading=await status();if(!trading.enabled)fail('ACTIVATION_REQUIRED');return trading;}
  async function activate(){
   let stage='PREFLIGHT';
   try{
-  requireGates();const read=client(),[account,configuration,row]=await Promise.all([read.getAccount(),read.getAccountConfiguration(),activation()]);
-  if(!safeAccount(account))fail('ACCOUNT_INELIGIBLE');
+  requireGates();const read=client(),[account,configuration,row,shortRow]=await Promise.all([read.getAccount(),read.getAccountConfiguration(),activation(),shortingRow()]);
+  // Open shorts stay eligible once shorting was activated: this tap is also
+  // how the owner turns shorting OFF, and that must work with shorts still open.
+  const active=Boolean(activeRow(shortRow,time()));
+  if(!safeAccount(account,active))fail('ACCOUNT_INELIGIBLE');
   if(activeRow(row,time())&&cashOnlyConfiguration(configuration)){await reconcileAll();stage='STATUS';return {trading:await status()};}
   requireGates();
   // Only this explicit human action can obtain the fixed configuration writer.
   stage='CONFIGURATION_WRITE';await client(true).setCashOnlyConfiguration();
   stage='VERIFY';
   const [verified,config]=await Promise.all([read.getAccount(),read.getAccountConfiguration()]);
-  if(!safeAccount(verified)||!cashOnlyConfiguration(config))fail('CASH_ONLY_NOT_CONFIRMED');
+  if(!safeAccount(verified,active)||!cashOnlyConfiguration(config))fail('CASH_ONLY_NOT_CONFIRMED');
   requireGates();const at=new Date(time()).toISOString();
   stage='PERSIST';
   await env.DB.prepare('INSERT INTO live_trading_activation(account_id,policy_version,activated_at) VALUES(?,?,?) ON CONFLICT(account_id,policy_version) DO UPDATE SET activated_at=excluded.activated_at').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,CASH_ONLY_ACTIVATION_VERSION,at).run();
   await reconcileAll();stage='STATUS';return {trading:await status()};
+  }catch(error){throw activationFailure(stage,error);}
+ }
+ // The owner's "Enable shorting" tap. Requires the cash-only activation first,
+ // writes the one fixed shorting configuration, then requires Alpaca to report
+ // shorting_enabled. If it does not, the account is put straight back to
+ // cash-only: a 2x multiplier with no shorting to show for it is margin with no
+ // purpose, and leaving it would also block every trade here until undone.
+ // Turning shorting OFF is the existing cash-only activation, which writes 1x
+ // and no_shorting back; the row below then admits nothing, because shorts
+ // also require the shorting configuration itself.
+ async function enableShorting(){
+  let stage='PREFLIGHT';
+  try{
+   requireGates();const read=client(),[account,configuration,row,shortRow]=await Promise.all([read.getAccount(),read.getAccountConfiguration(),activation(),shortingRow()]);
+   const at=time(),active=Boolean(activeRow(shortRow,at));
+   if(!safeAccount(account,active)||!activeRow(row,at))fail('ACTIVATION_REQUIRED');
+   if(!accountSetupAccepted(configuration,{shortingActive:active}))fail('ACTIVATION_REQUIRED');
+   // Alpaca's own floor; new shorts additionally need shortMinimumEquity.
+   if(!(Number(decimal(account.equity))>=2000))fail('SHORT_EQUITY');
+   if(active&&shortingConfiguration(configuration)&&account.shorting_enabled===true){stage='STATUS';return {trading:await status()};}
+   stage='CONFIGURATION_WRITE';await client(true).setShortingConfiguration();
+   stage='VERIFY';
+   const [verified,config]=await Promise.all([read.getAccount(),read.getAccountConfiguration()]);
+   if(!(shortingConfiguration(config)&&verified?.shorting_enabled===true&&verified.id===env.ALPACA_EXPECTED_ACCOUNT_ID)){
+    try{await client(true).setCashOnlyConfiguration();}catch{/* Status will show the account needs its cash-only tap. */}
+    fail('SHORTING_NOT_CONFIRMED');
+   }
+   requireGates();stage='PERSIST';
+   await env.DB.prepare('INSERT INTO live_trading_activation(account_id,policy_version,activated_at) VALUES(?,?,?) ON CONFLICT(account_id,policy_version) DO UPDATE SET activated_at=excluded.activated_at').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,SHORTING_ACTIVATION_VERSION,new Date(time()).toISOString()).run();
+   stage='STATUS';return {trading:await status()};
   }catch(error){throw activationFailure(stage,error);}
  }
  async function pacing(intent,snapshot,at){
@@ -345,7 +392,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     return {...after,asset,quote:quotes[symbol],clock,configuration,mode:'live',capturedAt:new Date(started).toISOString(),coherent:true,writerVerified:true};
    }};
   return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,protectionRequired:selected.protectionRequired!==false,now,
-   async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.protectiveExitClientOrderIds=await protectiveExitIds();if(input.intent.payload.order.side==='buy')input.snapshot.protectionReady=(await protectionState(input.snapshot.orders)).protectionReady;requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
+   async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.protectiveExitClientOrderIds=await protectiveExitIds();input.snapshot.shortingActive=await shortingActive();if(['buy','short'].includes(input.intent.payload.order.side)){const state=await protectionState(input.snapshot.orders);input.snapshot.protectionReady=state.protectionReady;input.snapshot.shortProtectionReady=state.shortProtectionReady;}requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
  }
  async function recoveryJournal(intent){
   if(intent.accountId!==env.ALPACA_EXPECTED_ACCOUNT_ID||intent.mode!=='live')fail('WRONG_ACCOUNT');
@@ -556,20 +603,27 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    // reports as a child of an order whose own type is 'limit'. Counting only
    // top-level stop types would report a bracketed position as uncovered.
    const exits=orders.flatMap(o=>o.side==='sell'&&o.order_class==='oco'&&Array.isArray(o.legs)?o.legs.filter(leg=>leg&&leg.stop_price!=null):[]);
-   try{heldUnits=units(p.qty);for(const order of [...orders,...exits].filter(o=>o.symbol===p.symbol&&o.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(o.type))){
+   // A short is protected by BUY stops; Alpaca reports its quantity negative.
+   const short=typeof p.qty==='string'&&p.qty.startsWith('-'),stopSide=short?'buy':'sell';
+   try{heldUnits=units(short?p.qty.slice(1):p.qty);for(const order of [...orders,...exits].filter(o=>o.symbol===p.symbol&&o.side===stopSide&&['stop','stop_limit','trailing_stop'].includes(o.type))){
     if(!['new','accepted','partially_filled','pending_new'].includes(order.status)){unknown=true;continue;}
     const total=units(order.qty),filled=units(order.filled_qty);if(filled>total)throw Error('quantity');protectedUnits+=total-filled;types.add(order.type);
    }if(protectedUnits>heldUnits)unknown=true;}catch{unknown=true;}
    return {symbol:p.symbol,heldQty:p.qty,protectedQty:unknown?null:quantity(protectedUnits),unprotectedQty:unknown?null:quantity(heldUnits-protectedUnits),coverage:unknown?'unknown':protectedUnits===0n?'none':protectedUnits<heldUnits?'partial':'full',orderTypes:[...types].sort(),guaranteedFill:false};
   })};
  }
- async function draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,protectiveExits=[]},at,selected){
+ async function draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,protectiveExits=[],assets={},shortProtectionReady=true},at,selected){
+  const shorting=trading.shorting??{activated:false,enabled:false};
+  const heldShort=new Set(positions.filter(p=>Number(decimal(p.qty))<0).map(p=>p.symbol));
+  let shortExposure=0;for(const p of positions)if(heldShort.has(p.symbol))shortExposure+=Math.abs(Number(decimal(p.market_value)));
   const current=await pacing({id:''},{account,capturedAt:new Date(at).toISOString()},at),equity=Number(decimal(account.equity));
   const {referenceEquity:reference,inWindow,released,remaining,sliceMaximum}=livePacingAllowance({equity,referenceEquity:current.referenceEquity,spent:current.spent,clock,now:at,policy:selected}),buffer=Math.max(5,equity*.005);
   const rest=liveRestingAllowance({referenceEquity:reference,spent:current.restingSpent,committed:current.restingCommitted,policy:selected});
   const restingOpen=active.filter(intent=>intent.resting),restingIds=new Set(restingOpen.map(intent=>intent.clientOrderId));
   const restingPoolFull=restingOpen.length>=selected.restingPoolLimit;
-  const cash=Math.max(0,Math.floor(Math.min(Number(decimal(account.cash)),Number(decimal(account.non_marginable_buying_power)))*100)/100-buffer);
+  // Short-sale proceeds sit in cash but are owed back; a buy may not spend them.
+  const cash=Math.max(0,Math.floor(Math.min(Number(decimal(account.cash))-shortExposure,Number(decimal(account.non_marginable_buying_power)))*100)/100-buffer);
+  const coverCash=Math.max(0,Math.floor(Number(decimal(account.cash))*100)/100-buffer);
   const money=value=>(Math.floor(Math.max(0,value)*100+1e-7)/100).toFixed(2);
   const spacing=liveApprovalSpacingMinutes(selected);
   const next=spacing>0&&current.lastApprovalAt?new Date(Date.parse(current.lastApprovalAt)+spacing*60000).toISOString():null;
@@ -580,13 +634,14 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   // It still blocks its own symbol, which the per-symbol reasons below cover.
   if(active.some(intent=>!intent.resting))blockers.push('ACTIVE_ORDER');
   if(stopsRequired()&&!trading.protectionReady)blockers.push('PROTECTION_UNRESOLVED');
-  if(configuration.suspend_trade===true)blockers.push('TRADING_SUSPENDED');if(!eligibleLiveAccount(account)||!cashOnlyConfiguration(configuration))blockers.push('ACCOUNT_BLOCKED');
+  if(configuration.suspend_trade===true)blockers.push('TRADING_SUSPENDED');if(!eligibleLiveAccount(account,{shortingActive:shorting.activated})||!accountSetupAccepted(configuration,{shortingActive:shorting.activated}))blockers.push('ACCOUNT_BLOCKED');
   const exitIds=new Set(protectiveExits),working=['new','accepted','partially_filled','pending_new'];
   const expected=o=>(o.type==='limit'&&restingIds.has(o.client_order_id)&&working.includes(o.status))
    ||(o.side==='sell'&&o.order_class==='oco'&&exitIds.has(o.client_order_id)&&[...working,'held'].includes(o.status))
-   ||(o.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(o.type)&&working.includes(o.status));
+   ||(o.side==='sell'&&['stop','stop_limit','trailing_stop'].includes(o.type)&&working.includes(o.status))
+   ||(shorting.activated&&heldShort.has(o.symbol)&&nativeCoverStop(o));
   if(orders.some(o=>!expected(o)))blockers.push('EXTERNAL_ORDER');
-  let gross=0,unknown=0;const sectors=new Map();for(const p of positions){const value=Number(decimal(p.market_value));gross+=value;const sector=selected.allowedAssets[p.symbol]?.sector;if(sector)sectors.set(sector,(sectors.get(sector)||0)+value);else unknown+=value;}
+  let gross=0,unknown=0;const sectors=new Map();for(const p of positions){if(heldShort.has(p.symbol))continue;const value=Number(decimal(p.market_value));gross+=value;const sector=selected.allowedAssets[p.symbol]?.sector;if(sector)sectors.set(sector,(sectors.get(sector)||0)+value);else unknown+=value;}
   return {indicative:true,pendingDraftsReserveFunds:false,checkedAt:new Date(at).toISOString(),cashBuffer:money(buffer),cashAvailableAfterBuffer:money(cash),
    turnover:{referenceEquity:money(reference),spent:money(current.spent),protectiveExcluded:money(current.protectiveSpent),released:money(released),remaining:money(remaining),sliceMaximum:money(sliceMaximum),nextSubmissionAt:next},
    resting:{maxDays:selected.restingMaxDays,poolLimit:selected.restingPoolLimit,open:restingOpen.length,poolFull:restingPoolFull,
@@ -613,6 +668,27 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
      reasons.push('PROTECTED_POSITION');
      if(openOnSymbol.some(o=>!nativeProtectiveStop(o)))sellBlockers.push('PROTECTED_POSITION');
     }
+    const short=heldShort.has(symbol),long=Boolean(position)&&!short;
+    if(short)reasons.push('SHORT_POSITION');
+    // Short side. Same account-wide blockers, then its own: switched on, the
+    // equity floor, borrow, not long, nothing open on the name, every earlier
+    // short confirmed protected, and room left in the 20% short book.
+    const shortBlockers=[...blockers];
+    if(!shorting.enabled)shortBlockers.push('SHORTING_DISABLED');
+    if(equity<selected.shortMinimumEquity)shortBlockers.push('SHORT_EQUITY');
+    if(!shortableAsset(assets[symbol]))shortBlockers.push('NOT_SHORTABLE');
+    if(long)shortBlockers.push('LONG_POSITION');
+    if(openOnSymbol.length)shortBlockers.push('PROTECTED_POSITION');
+    if(configuration.closing_transactions_only===true)shortBlockers.push('CLOSING_ONLY');
+    if(!shortProtectionReady)shortBlockers.push('PROTECTION_UNRESOLVED');
+    const shortRoom=equity*selected.shortGrossPercent/100-shortExposure;
+    if(shortRoom<=0)shortBlockers.push('SHORT_LIMIT');
+    // Cover side: only a held short, only the shares its stop does not already
+    // reserve, and only with cash to buy them back.
+    const coverBlockers=[...blockers];
+    if(!short)coverBlockers.push('NO_SHORT_POSITION');
+    let coverReserved=0;for(const o of openOnSymbol)if(o.side==='buy'&&working.includes(o.status))coverReserved+=Math.max(0,Number(decimal(o.qty))-Number(decimal(o.filled_qty??'0')));
+    const coverQty=short?Math.max(0,Math.abs(Number(decimal(position.qty)))-coverReserved):0;
     if(configuration.closing_transactions_only===true)reasons.push('CLOSING_ONLY');
     if(selected.transition){const initial=selected.transition.inventory.find(row=>row.symbol===symbol);if(initial)reasons.push('TRANSITION_ORIGINAL_BUY');if(!transitionInventoryAllows(selected,symbol,position?.qty))sellBlockers.push('TRANSITION_INVENTORY');}
     const exposure=Math.min(cash,equity*selected.grossPercent/100-gross,equity*selected.namePercent/100-Number(position?.market_value??0),equity*selected.sectorPercent/100-(sectors.get(meta.sector)||0)-unknown);
@@ -620,9 +696,12 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     // A resting buy draws on its own allowance instead of the same-session one,
     // so its headroom shares every exposure limit but not the intraday pacing.
     const restingHeadroom=Math.max(0,Math.min(exposure,rest.remaining));
-    return {symbol,sector:meta.sector,kind:meta.kind,buyMaximumNotional:money(reasons.length?0:headroom),sellAvailableQty:sellBlockers.length?'0':decimal(position?.qty_available??'0'),blockers:reasons,
-     restingBuyMaximumNotional:money(reasons.length||restingPoolFull?0:restingHeadroom),restingSellAvailableQty:sellBlockers.length||restingPoolFull?'0':decimal(position?.qty_available??'0'),
-      sellBlockers};})};
+    const sellable=short?'0':decimal(position?.qty_available??'0');
+    return {symbol,sector:meta.sector,kind:meta.kind,buyMaximumNotional:money(reasons.length?0:headroom),sellAvailableQty:sellBlockers.length?'0':sellable,blockers:reasons,
+     restingBuyMaximumNotional:money(reasons.length||restingPoolFull?0:restingHeadroom),restingSellAvailableQty:sellBlockers.length||restingPoolFull?'0':sellable,
+      sellBlockers,
+      shortMaximumNotional:money(shortBlockers.length?0:Math.min(shortRoom,remaining,sliceMaximum)),shortBlockers,
+      coverAvailableQty:coverBlockers.length?'0':String(coverQty),coverMaximumNotional:money(coverBlockers.length?0:coverCash),coverBlockers};})};
  }
  async function context(symbols=[]){
   if(!Array.isArray(symbols)||symbols.length>5||new Set(symbols).size!==symbols.length||symbols.some(symbol=>typeof symbol!=='string'||!Object.hasOwn(LIVE_POLICY.allowedAssets,symbol)))fail('INVALID_CONTEXT_SYMBOLS',400);
@@ -643,8 +722,13 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    return {symbol,bid:quote.bp,ask:quote.ap,timestamp:quote.t,feed:'iex'};
   });
   const limits={};for(const key of ['grossPercent','namePercent','sectorPercent','dailyTurnoverPercent','slicePercent','minIntervalMinutes','openDelayMinutes','closeBufferMinutes'])limits[key]=selected[key];
+  // Borrow status is read only once shorting is switched on, and a failed read
+  // counts as not shortable: the gate re-reads it before any short is sent.
+  const assets={};
+  if(trading.shorting?.enabled)await Promise.all(symbols.map(symbol=>Promise.resolve().then(()=>read.getAsset(symbol)).then(asset=>{assets[symbol]=asset;},()=>{})));
+  const protectionNow=await protectionState(orders);
   const output={canExecute:false,trading,asOf:clock.timestamp,cash:decimal(account.cash),equity:decimal(account.equity),positions:holdings,limits,
-   protection:{...protectionSummary(positions,orders),...await protectionState(orders)},drafting:await draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,protectiveExits},time(),selected),
+   protection:{...protectionSummary(positions,orders),...protectionNow},drafting:await draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,protectiveExits,assets,shortProtectionReady:protectionNow.shortProtectionReady!==false},time(),selected),
    allowedSymbols:Object.keys(selected.allowedAssets).sort(),clock:{isOpen:clock.is_open,timestamp:clock.timestamp,nextOpen:clock.next_open,nextClose:clock.next_close},quotes:observations};
   requirePolicy(selected);
   const contextReceipt=await createContextProofStore(env.DB,{owner:OWNER,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,mode:'live',policyVersion:selected.version}).mint(output,{now:time(),startedAt});
@@ -662,5 +746,5 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   }catch{return intents.map(intent=>({...intent,origin:null}));}
  }
  const ownerResult=operation=>async(...args)=>{const result=await operation(...args);if(!result?.intent)return result;return {...result,intent:(await withOrigins([result.intent]))[0]};};
- return {status,activate,list,create:ownerResult(create),decide:ownerResult(decide),reconcileAll,reconcile:ownerResult(reconcile),recover:ownerResult(recover),cancel:ownerResult(cancel),cancelProtection:ownerResult(cancelProtection),cancelBrokerStop:ownerResult(cancelBrokerStop),overrideProtectionBlock:ownerResult(overrideProtectionBlock),maintainProtection,pause,context};
+ return {status,activate,list,create:ownerResult(create),decide:ownerResult(decide),reconcileAll,reconcile:ownerResult(reconcile),recover:ownerResult(recover),cancel:ownerResult(cancel),cancelProtection:ownerResult(cancelProtection),cancelBrokerStop:ownerResult(cancelBrokerStop),enableShorting,overrideProtectionBlock:ownerResult(overrideProtectionBlock),maintainProtection,pause,context};
 }

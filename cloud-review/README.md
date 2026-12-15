@@ -346,7 +346,7 @@ Expanded holdings also show per-share prices, bounded dividend activity, related
 
 - Only authenticated **Approve & send to Alpaca** with the exact saved hash may attempt that order. Fractional quantities retain their approved decimal precision. A resting card additionally sends the expiry shown in its own editable control, so an approval can never bind a life the owner was not looking at.
 - Claude receives sanitized cash, holdings and requested quotes after the separate owner opt-in. It can prepare pending review cards; it cannot activate, approve, submit, cancel or replace orders.
-- The 1× configuration does not convert the brokerage account to a cash account. The app bounds purchases by reported cash and non-margin buying capacity with a buffer, prohibits borrowing and shorts, and preserves applicable broker restrictions. Reported capacity is not independent proof of settlement.
+- The 1× configuration does not convert the brokerage account to a cash account. The app bounds purchases by reported cash and non-margin buying capacity with a buffer, prohibits borrowing, permits shorts only under the [owner-activated short rules](#short-selling-owner-activated-capped-and-always-stopped), and preserves applicable broker restrictions. Reported capacity is not independent proof of settlement.
 - Options, crypto and unclassified assets cannot be ordered through the app. Account/day-trading restrictions remain enforced; there is no bypass.
 - The durable account-wide claim allows one active discretionary **same-session** order, plus up to five open **resting** orders. UNKNOWN retains reservations and uses lookup-only reconciliation, without automatic POST retries. Reloading never resumes an approved trade. Acknowledgment is not a fill.
 - Dispatch stays serialized regardless: entering submission requires that no other order of either kind is in flight.
@@ -584,7 +584,7 @@ The fix is one guard: a `-32603` on a subscription method is the configured refu
 
 A day-trade counter was briefly added to this repo on November 25, 2026 and removed the same day. It was built on pre-change knowledge; the missing `daytrade_count` field was read as evidence of a cash account when it was actually evidence that Alpaca had deleted the field. The guard would have refused trades for a rule that no longer exists.
 
-What replaced it is an **intraday margin deficit**, which arises only from a debit balance or a short position. This profile permits neither: purchases are bounded by reported cash and non-margin buying capacity with a buffer, borrowing is prohibited, and `no_shorting` is enforced. The new rule is therefore satisfied by constraints that already existed, and nothing further was added for it.
+What replaced it is an **intraday margin deficit**, which arises only from a debit balance or a short position. Buys never create a debit, and since 2026-12-15 shorts are possible but [capped at 20% of equity](#short-selling-owner-activated-capped-and-always-stopped), far inside 2× margin. Before that, this profile permitted neither: purchases are bounded by reported cash and non-margin buying capacity with a buffer, borrowing is prohibited, and `no_shorting` is enforced. The new rule is therefore satisfied by constraints that already existed, and nothing further was added for it.
 
 The account is a **margin account held at 1×** — Alpaca reports `admin_configurations.max_margin_multiplier: "4"` with the user configuration pinned to `"1"`. It is not a cash account, so settlement and good-faith violations do not apply either; a margin account may trade with unsettled proceeds.
 
@@ -818,3 +818,34 @@ confirmation taken from the DELETE, the audit row not written, the route
 accepting extra fields, the stop never rendered, a malformed stop accepted, the
 cancel sent without asking, "could not check" shown as nothing, and a response
 without the field hiding the whole page.
+
+## Short selling: owner-activated, capped, and always stopped
+
+**Added 2026-12-15 at the owner's request.** Until now three separate places refused a short: the card format had only `buy` and `sell`, the review gate rejected any account with a short position, and the broker configuration was pinned to `no_shorting: true`. All three now admit a short, under four rules the owner chose:
+
+| Decision | Rule |
+|---|---|
+| Who switches it on | Only the owner's **Enable shorting** tap. It writes Alpaca's `max_margin_multiplier: "2"` and `no_shorting: false` (Alpaca allows shorting only on a margin account with at least $2,000 equity), then requires Alpaca to report `shorting_enabled: true`. If it does not, the account is put straight back to cash-only. A 2× account that nobody activated here is still refused. **Turn shorting off** is the existing cash-only tap. |
+| Short risk | **Every short must carry a buy-stop**, even though longs run unhedged. The stop is at least 2% above the entry and above the ask, GTC, no take-profit. The app places it as soon as the short fills. A short's worst case has no floor, which is why the owner's unhedged decision does not apply to it. |
+| Size | The **whole short book stays within 20% of equity**, and no new short opens below **$2,100** equity: a cushion over Alpaca's $2,000 floor, below which margin switches off with the short still open. |
+| Margin | **Buys still spend only cash.** Short-sale proceeds land in cash but are owed back, so a buy is bounded by cash minus the short book. The 2× multiplier exists to back shorts and nothing else. |
+
+**Other rules the gate enforces** (`src/live-risk.mjs`):
+- Shorts are **easy-to-borrow only** (`shortable && easy_to_borrow`). A hard-to-borrow name needs 100-share locates and a daily fee, and can be recalled.
+- They are **whole shares and same-session only**. A short must be marketable at the bid.
+- There is **no short against a long**, and **no buy of a symbol held short**. A **cover** closes a short.
+- A new short is refused while **any earlier short's stop is unconfirmed**. This is judged separately from the long coverage that the unhedged choice leaves unresolved.
+- A **cover** must be on a held short, for at most the shares its stop does not already reserve, and marketable at the ask. Covers are allowed on a closing-only account.
+- A working buy-stop counts as protection **only over a symbol held short, and only once shorting is active**. Anywhere else it would be an unreviewed order buying into strength, and it stays `EXTERNAL_ORDER`.
+
+**How it is wired:**
+- The two new card sides map to broker sides at the single dispatch point: `short` goes out as `sell` and `cover` as `buy`.
+- The short's stop reuses the existing protective journal. The child's side is **derived from its parent card**, never stored, so the two cannot disagree. Migration `0030` widens the database claim trigger to accept a `short` parent under the same exact-fill and exact-trigger rules.
+- In the app, a short holding shows **Cover** instead of Sell. Cards read "Short" and "Cover", and a short card states plainly that the loss has no ceiling.
+- The hourly research prompts gained a `SHORTS:` rule. Their protection line now starts with the unhedged rule, which fixes a contradiction found along the way: the tool told runs "no stops on buys" while the prompt still said every buy needed one.
+- The research portfolio review accepts a negative quantity. Before, one open short would have failed the whole review.
+
+**Found along the way:** the guard that keeps the pre-dispatch refusal list complete matched at most one comma before the code. So `INSUFFICIENT_CASH` (behind `Math.min(cash,…)`) and `TRANSITION_INVENTORY` had never been checked, and both were missing from `PREFLIGHT_REJECTIONS`. A buy refused for cash would have been audited as a missing broker order, the failure mode that once blocked every proposal. Production had no such row. Both codes and the guard are fixed.
+
+**Verified:** 39 planted regressions, one per rule above, each caught by a test. One was missed at first: skipping the cash-only prerequisite slipped through because the test account failed a different check first. That test now isolates the rule. The native runtime smoke does not exercise shorts; they are covered by unit tests and planted regressions only.
+

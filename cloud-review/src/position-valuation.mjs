@@ -1,5 +1,5 @@
 import {ReviewError} from './errors.mjs';
-import {LIVE_POLICY,nativeProtectiveStop} from './live-risk.mjs';
+import { LIVE_POLICY, nativeProtectiveStop, nativeCoverStop, WORKING_ORDER_STATES } from './live-risk.mjs';
 import {observeLiveOrder} from './live-execution.mjs';
 
 // Alpaca position cost/P&L describes the combined open holding, not the lot
@@ -34,13 +34,28 @@ export function ownerPositions(positions,{orders=[],account,checkedAt}={}){
   // payloads without the field behave as before.
   if(position.exchange!==undefined&&position.exchange!==null&&!LIVE_POLICY.listedExchanges.includes(position.exchange))blockers.push('UNSUPPORTED_EXCHANGE');
   if(account?.status!=='ACTIVE'||account.trading_blocked!==false||account.account_blocked!==false)blockers.push('ACCOUNT_BLOCKED');
+  // A short (negative quantity) is closed by a cover, never a sell. The cover
+  // may use only the short shares a working buy order does not already
+  // reserve -- its protective buy-stop included -- matching the review gate.
+  const short=Number(qty)<0;
+  const coverBlockers=blockers.filter(code=>code!=='NO_AVAILABLE_SHARES'&&code!=='OPEN_ORDER');
+  let coverQty=null;
+  if(short){
+   if(!blockers.includes('SHORT_POSITION'))blockers.push('SHORT_POSITION');
+   if(orders.some(order=>order?.symbol===position.symbol&&!nativeCoverStop(order)))coverBlockers.push('OPEN_ORDER');
+   let reserved=0;for(const order of orders)if(order?.symbol===position.symbol&&order.side==='buy'&&WORKING_ORDER_STATES.includes(order.status))reserved+=Math.max(0,Number(order.qty)-Number(order.filled_qty??0));
+   const free=Math.floor(Math.abs(Number(qty))-reserved);
+   coverQty=Number.isSafeInteger(free)&&free>0?String(free):'0';
+   if(coverQty==='0')coverBlockers.push('NO_AVAILABLE_SHARES');
+  }else coverBlockers.push('NO_SHORT_POSITION');
   const ratio=value(position.unrealized_plpc),dailyRatio=value(position.unrealized_intraday_plpc),priceRatio=value(position.change_today);
   return {symbol:position.symbol,qty,qtyAvailable,avgEntryPrice:value(position.avg_entry_price,{positive:true}),currentPrice:value(position.current_price,{positive:true}),
    marketValue:value(position.market_value),costBasis:value(position.cost_basis,{nonnegative:true}),unrealizedPl:value(position.unrealized_pl),unrealizedPlPercent:ratio===null?null:percentage(Number(ratio)*100),
    previousClosePrice:value(position.lastday_price,{positive:true}),dayPriceChangePercent:priceRatio===null?null:percentage(Number(priceRatio)*100),
    dayUnrealizedPl:value(position.unrealized_intraday_pl),dayUnrealizedPlPercent:dailyRatio===null?null:percentage(Number(dailyRatio)*100),
    acquiredAt:null,markSource:'alpaca_position',markObservedAt:new Date(checkedAt).toISOString(),markTimestamp:null,markIsExecutable:false,markFreshness:'unknown',
-   sellBlockers:blockers,canPrepareSell:blockers.length===0};
+   sellBlockers:blockers,canPrepareSell:blockers.length===0,
+   side:short?'short':'long',coverAvailableQty:coverQty,coverBlockers,canPrepareCover:coverBlockers.length===0};
  });
 }
 

@@ -373,9 +373,32 @@ test('reviewed protective transport preserves an exact whole-share GTC stop and 
  assert.equal(typeof broker.submitProtectiveStop,'function');
  assert.equal((await broker.submitProtectiveStop(input)).stop_price,'95.00');
  assert.deepEqual(JSON.parse(calls[0].init.body),input);assert.equal(calls[0].url,'https://api.alpaca.markets/v2/orders');
- for(const change of [{qty:'0.4'},{side:'buy'},{time_in_force:'day'},{extended_hours:true},{type:'stop_limit'},{stop_price:'95.001'},{limit_price:'94.00'},{order_class:'oto'}])await assert.rejects(broker.submitProtectiveStop({...input,...change}),failure('INVALID_ORDER','NOT_SUBMITTED'));
+ for(const change of [{qty:'0.4'},{side:'short'},{side:'cover'},{time_in_force:'day'},{extended_hours:true},{type:'stop_limit'},{stop_price:'95.001'},{limit_price:'94.00'},{order_class:'oto'}])await assert.rejects(broker.submitProtectiveStop({...input,...change}),failure('INVALID_ORDER','NOT_SUBMITTED'));
  assert.equal(calls.length,1);
  await assert.rejects(make(()=>assert.fail('no request'),{mode:'live'}).submitProtectiveStop(input),failure('LIVE_EXECUTION_DISABLED','NOT_SUBMITTED'));
  const changed=make(async()=>json({...input,id:'stop-2',filled_qty:'0',status:'new',stop_price:'94.00'}),{mode:'live',allowLiveSubmission:true});
  await assert.rejects(changed.submitProtectiveStop(input),failure('INVALID_RESPONSE','UNKNOWN'));
+});
+// A short's stop is the same order with side buy: it closes the short if the
+// price rises through it. It must go out as a buy, and a broker reply naming
+// the other side is an order nobody reviewed.
+test('a short\'s protective buy-stop is sent as a buy and a reply on the wrong side is refused',async()=>{
+ const calls=[],input={client_order_id:'trp-short',symbol:'AAPL',side:'buy',qty:'2',stop_price:'105.00',type:'stop',time_in_force:'gtc',extended_hours:false};
+ const broker=make(async(url,init)=>{calls.push({url,init});return json({...input,id:'stop-b',filled_qty:'0',limit_price:null,status:'new',order_class:'simple',asset_class:'us_equity'});},{mode:'live',allowLiveSubmission:true});
+ assert.equal((await broker.submitProtectiveStop(input)).side,'buy');
+ assert.equal(JSON.parse(calls[0].init.body).side,'buy');
+ const flipped=make(async()=>json({...input,side:'sell',id:'stop-c',filled_qty:'0',limit_price:null,status:'new',order_class:'simple',asset_class:'us_equity'}),{mode:'live',allowLiveSubmission:true});
+ await assert.rejects(flipped.submitProtectiveStop(input),failure('INVALID_RESPONSE','UNKNOWN'));
+});
+// The shorting writer has one fixed body and verifies the broker took it.
+test('the shorting configuration writer sends one fixed body and verifies the result',async()=>{
+ const calls=[];let config={no_shorting:true,max_margin_multiplier:'1',max_options_trading_level:0};
+ const broker=make(async(url,init)=>{calls.push({url,method:init?.method??'GET',body:init?.body?JSON.parse(init.body):null});if(init?.method==='PATCH')config={...config,...JSON.parse(init.body)};return json(config);},{mode:'live',allowLiveSubmission:true});
+ await assert.rejects(broker.setShortingConfiguration({max_margin_multiplier:'4'}),failure('INVALID_REQUEST'));
+ const result=await broker.setShortingConfiguration();
+ assert.equal(result.no_shorting,false);assert.equal(result.max_margin_multiplier,'2');
+ assert.deepEqual(calls.filter(c=>c.method==='PATCH').map(c=>c.body),[{max_margin_multiplier:'2',no_shorting:false}]);
+ await assert.rejects(make(()=>assert.fail('no request'),{mode:'live'}).setShortingConfiguration(),failure('LIVE_EXECUTION_DISABLED','NOT_SUBMITTED'));
+ const ignored=make(async(url,init)=>json({no_shorting:true,max_margin_multiplier:'1'}),{mode:'live',allowLiveSubmission:true});
+ await assert.rejects(ignored.setShortingConfiguration(),failure('INVALID_RESPONSE','UNKNOWN'));
 });

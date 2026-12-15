@@ -37,6 +37,9 @@ function child(row){
   if(!row)return null;
   return {id:row.id,parentId:row.parent_id,parentPayloadHash:row.parent_payload_hash,owner:row.owner,accountId:row.account_id,fromQty:row.from_qty,toQty:row.to_qty,qty:row.qty,
     symbol:row.symbol,stopPrice:row.stop_price,takeProfitPrice:row.take_profit_price??null,clientOrderId:row.client_order_id,state:row.state,dispatchStartedAt:row.dispatch_started_at,
+    // A short's stop BUYS the shares back; every other stop sells. Derived from
+    // the parent card, never stored, so the two cannot disagree.
+    side:row.parent_side==='short'?'buy':'sell',
     brokerOrderId:row.broker_order_id,brokerStatus:row.broker_status,reason:row.reason,filledQty:row.filled_qty,reservedQty:row.reserved_qty,
     filledAveragePrice:row.filled_average_price,filledNotionalCents:row.filled_notional_cents,lastFillAt:row.last_fill_at,
     createdAt:row.created_at,updatedAt:row.updated_at,lastCheckedAt:row.last_checked_at};
@@ -70,6 +73,18 @@ function protectedBuy(item){
     return target>limit&&(target<10000n||(p.takeProfitPrice.split('.')[1]?.length??0)<=2);
   }catch{return false;}
 }
+/** A short and its mandatory buy-stop: whole shares, a same-session entry, and
+ * the exact GTC stop ABOVE the entry limit. No take-profit in this version. */
+function protectedShort(item){
+  const o=item?.payload?.order,p=item?.payload?.protection;
+  if(item?.mode!=='live'||o?.side!=='short'||!p)return false;
+  if(!/^[1-9]\d{0,8}$/.test(o.qty)||!/^[A-Z][A-Z0-9.-]{0,14}$/.test(o.symbol)||o.timeInForce!=='day'
+    ||Object.keys(p).length!==4||p.type!=='stop'||p.timeInForce!=='gtc'||p.extendedHours!==false)return false;
+  try{
+    const stop=decimal(p.stopPrice,4),limit=decimal(o.limitPrice,4);
+    return stop>limit&&(stop<10000n||(p.stopPrice.split('.')[1]?.length??0)<=2);
+  }catch{return false;}
+}
 /** A protect-a-holding card: whole shares of one symbol and the exact stop,
  * with no order at all. The shares it protects are already owned, so there is
  * no entry to confirm and no cash to reserve; the preflight checks the broker's
@@ -92,7 +107,8 @@ function protectHolding(item){
   }catch{return false;}
 }
 /** Either kind of parent a reviewed protective child may hang from. */
-const protectedParent=item=>protectedBuy(item)||protectHolding(item);
+const protectedParent=item=>protectedBuy(item)||protectedShort(item)||protectHolding(item);
+const protectedEntry=item=>protectedBuy(item)||protectedShort(item);
 /** What a parent's protection must account for, exactly. A buy owes its whole
  * confirmed fill INCLUDING any fractional remainder -- a fraction that cannot
  * be claimed as a whole-share range is a real coverage gap and must stay
@@ -122,17 +138,17 @@ async function verifiedParent(item){
 export function createProtectionStore(db,{accountId,owner='owner',now=()=>Date.now()}={}){
   if(!field(accountId)||!field(owner,100)||typeof now!=='function')fail(400,'A valid protection account scope is required.');
   const scope=[owner,accountId];
-  const read=async id=>child(await db.prepare('SELECT *, (SELECT payload_hash FROM trade_intents WHERE id=c.parent_id) AS parent_payload_hash FROM trade_protective_orders c WHERE owner=? AND account_id=? AND id=?').bind(...scope,identifier(id)).first());
+  const read=async id=>child(await db.prepare("SELECT *, (SELECT payload_hash FROM trade_intents WHERE id=c.parent_id) AS parent_payload_hash, (SELECT json_extract(payload,'$.order.side') FROM trade_intents WHERE id=c.parent_id) AS parent_side FROM trade_protective_orders c WHERE owner=? AND account_id=? AND id=?").bind(...scope,identifier(id)).first());
   const readParent=async id=>parent(await db.prepare("SELECT * FROM trade_intents WHERE owner=? AND account_id=? AND mode='live' AND id=?").bind(...scope,identifier(id)).first());
   const bounded=rows=>{if(rows.length>LIMIT)fail(503,'The protective journal exceeds the bounded review capacity.');return rows;};
-  const childrenQuery=parentId=>db.prepare(`SELECT *, (SELECT payload_hash FROM trade_intents WHERE id=c.parent_id) AS parent_payload_hash FROM trade_protective_orders c WHERE owner=? AND account_id=?${parentId===undefined?' AND NOT EXISTS(SELECT 1 FROM trade_protection_retirements r WHERE r.parent_id=c.parent_id)':' AND parent_id=?'} ORDER BY created_at,id LIMIT 251`)
+  const childrenQuery=parentId=>db.prepare(`SELECT *, (SELECT payload_hash FROM trade_intents WHERE id=c.parent_id) AS parent_payload_hash, (SELECT json_extract(payload,'$.order.side') FROM trade_intents WHERE id=c.parent_id) AS parent_side FROM trade_protective_orders c WHERE owner=? AND account_id=?${parentId===undefined?' AND NOT EXISTS(SELECT 1 FROM trade_protection_retirements r WHERE r.parent_id=c.parent_id)':' AND parent_id=?'} ORDER BY created_at,id LIMIT 251`)
     .bind(...scope,...(parentId===undefined?[]:[identifier(parentId)]));
   // A protect card is authorized by its approval record, not by a fill, and it
   // stays a parent after its review window expires: the stop it placed is still
   // at the broker, so dropping it here would report the holding as uncovered.
   const parentsQuery=()=>db.prepare(`SELECT * FROM trade_intents t WHERE owner=? AND account_id=? AND mode='live'
     AND json_extract(approval,'$.decision')='approve'
-    AND ((filled_qty>0 AND json_extract(payload,'$.order.side')='buy' AND json_extract(payload,'$.protection.type')='stop')
+    AND ((filled_qty>0 AND json_extract(payload,'$.order.side') IN ('buy','short') AND json_extract(payload,'$.protection.type')='stop')
       OR (client_order_id IS NULL AND json_extract(payload,'$.protect.symbol') IS NOT NULL))
     AND NOT EXISTS(SELECT 1 FROM trade_protection_retirements r WHERE r.parent_id=t.id) ORDER BY created_at,id LIMIT 251`).bind(...scope);
   const verifiedParents=async result=>{const items=bounded(result.results).map(parent);
@@ -171,12 +187,12 @@ export function createProtectionStore(db,{accountId,owner='owner',now=()=>Date.n
           .bind(id,to,to,clientId,to,at,at,at,item.id,...scope,item.payloadHash,at,to).first();
         return row?child({...row,parent_payload_hash:item.payloadHash}):null;
       }
-      if(!protectedBuy(input))return null;
+      if(!protectedEntry(input))return null;
       await verifiedParent(input);
       const item=await readParent(input.id);
       if(!item)return null;
       await verifiedParent(item);
-      if(item.payloadHash!==input.payloadHash||!protectedBuy(item)||!item.clientOrderId||!['UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED',...TERMINAL].includes(item.state))return null;
+      if(item.payloadHash!==input.payloadHash||!protectedEntry(item)||!item.clientOrderId||!['UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED',...TERMINAL].includes(item.state))return null;
       const to=Math.floor(item.filledQty);
       if(!Number.isSafeInteger(to)||to<1||to>Number(item.payload.order.qty))return null;
       const range=await db.prepare('SELECT COALESCE(MAX(to_qty),0) AS covered FROM trade_protective_orders WHERE parent_id=?').bind(item.id).first();
@@ -192,10 +208,10 @@ export function createProtectionStore(db,{accountId,owner='owner',now=()=>Date.n
         AND COALESCE((SELECT MAX(to_qty) FROM trade_protective_orders WHERE parent_id=t.id),0)=?
         AND NOT EXISTS(SELECT 1 FROM trade_protection_retirements WHERE parent_id=t.id) RETURNING *`)
         .bind(id,from,to,to-from,clientId,to-from,at,at,at,item.id,...scope,item.payloadHash,to,from).first();
-      return row?child({...row,parent_payload_hash:item.payloadHash}):null;
+      return row?child({...row,parent_payload_hash:item.payloadHash,parent_side:item.payload.order.side}):null;
     },
     get:read,
-    async next(){return child(await db.prepare(`SELECT *, (SELECT payload_hash FROM trade_intents WHERE id=c.parent_id) AS parent_payload_hash FROM trade_protective_orders c WHERE owner=? AND account_id=?
+    async next(){return child(await db.prepare(`SELECT *, (SELECT payload_hash FROM trade_intents WHERE id=c.parent_id) AS parent_payload_hash, (SELECT json_extract(payload,'$.order.side') FROM trade_intents WHERE id=c.parent_id) AS parent_side FROM trade_protective_orders c WHERE owner=? AND account_id=?
       AND state IN ('CLAIMED','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED') ORDER BY last_checked_at,created_at,id LIMIT 1`).bind(...scope).first());},
     async list(parentId){
       const rows=await childrenQuery(parentId).all();
@@ -240,7 +256,7 @@ export function createProtectionStore(db,{accountId,owner='owner',now=()=>Date.n
         AND (?!='CLAIMED' OR state='CLAIMED') AND (?!='ACKNOWLEDGED' OR (state!='PARTIALLY_FILLED' AND filled_qty=0)) RETURNING *`)
         .bind(state,filled,state,input.reservedQty,input.reservedQty,input.brokerOrderId??null,input.brokerStatus??null,input.reason??null,input.filledAveragePrice??null,
           cents,filled,at,at,at,...scope,id,at,at,filled,cents,cents,input.brokerOrderId??null,input.brokerOrderId??null,state,state).first();
-      return row?child({...row,parent_payload_hash:item.parentPayloadHash}):read(id);
+      return row?child({...row,parent_payload_hash:item.parentPayloadHash,parent_side:item.side==='buy'?'short':'buy'}):read(id);
     },
     async retire(input,{reason='REVIEWED_RANGE_SOLD'}={}){
       // OWNER_CANCELLED_PROTECTION closes a range the owner deliberately left

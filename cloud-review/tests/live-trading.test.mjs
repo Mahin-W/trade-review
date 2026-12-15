@@ -22,10 +22,11 @@ function harness(changes={}){
   return {mode:options.mode,accountId:options.expectedAccountId,
    async getAccount(){record('account');state.accountReads++;state.onAccount?.();return copy(state.account);},
    async getAccountConfiguration(){record('configuration');state.onConfiguration?.();return copy(state.config);},
+   async setShortingConfiguration(){record('PATCH');record('PATCH-SHORTING');assert.equal(options.allowLiveSubmission,true);state.config={...state.config,max_margin_multiplier:'2',no_shorting:false,max_options_trading_level:0};state.account.multiplier='2';state.account.shorting_enabled=state.brokerAllowsShorting??true;return copy(state.config);},
    async setCashOnlyConfiguration(){record('PATCH');assert.equal(options.allowLiveSubmission,true);if(state.patchError)throw state.patchError;state.config={...state.config,max_margin_multiplier:'1',no_shorting:true,max_options_trading_level:0};state.account.multiplier='1';return copy(state.config);},
    async getPositions(){record('positions');return copy(state.positions);},
    async getOrders(options={}){if(options.status==='closed'){record('closed-orders');if(state.closedError)throw state.closedError;return copy(state.closedOrders??[]);}record('orders');state.onOrders?.();return copy(state.orders);},
-   async getAsset(symbol){record('asset');return {symbol,class:'us_equity',exchange:'NASDAQ',status:'active',tradable:true,fractionable:true};},
+   async getAsset(symbol){record('asset');return {symbol,class:'us_equity',exchange:'NASDAQ',status:'active',tradable:true,fractionable:true,shortable:true,easy_to_borrow:true,...state.assetChanges};},
    async getLatestQuotes(symbols){record('quotes');const quoteTime=state.quoteSequence?.length?state.quoteSequence.shift():state.quoteTimestamp??new Date(state.now-(state.quoteAgeMs??0)).toISOString();return Object.fromEntries(symbols.map(symbol=>{const price=state.quotePrice?.[symbol]??100;return [symbol,{bp:price-.01,ap:price,t:quoteTime,...state.quoteValues?.[symbol]}];}));},
    async getClock(){record('clock');return {is_open:state.isOpen??true,timestamp:state.clockTimestamp??new Date(state.now).toISOString(),next_close:state.nextClose??'2026-11-16T21:00:00.000Z',next_open:'2026-11-17T14:30:00.000Z'};},
    async submitLimitOrder(order){record('POST');assert.equal(options.allowLiveSubmission,true);const response={...order,id:'broker-'+state.sent.size,filled_qty:'0',status:'new',asset_class:'us_equity',order_class:'simple'};state.sent.set(order.client_order_id,response);if(state.submitError)throw state.submitError;return copy(response);},
@@ -1818,5 +1819,80 @@ test('a stop Trade Review placed cannot be cancelled through the broker-stop pat
   assert.ok(stop&&stop.type==='stop');
   await assert.rejects(h.service().cancelBrokerStop({symbol:'AAPL',brokerOrderId:stop.id}),e=>e.code==='REVIEWED_STOP');
   assert.equal(h.calls.filter(c=>c.method==='DELETE').length,0);
+ }finally{h.close();}
+});
+
+// ---- Short selling (2026-12-15) ----
+const shortCard=()=>({order:{symbol:'AAPL',side:'short',qty:'2',limitPrice:'99.99',timeInForce:'day'},protection:{type:'stop',stopPrice:'102.00',timeInForce:'gtc',extendedHours:false},
+ rationale:'Synthetic short thesis.',risk:'Unbounded upside risk.',sources:[{title:'SEC',url:'https://www.sec.gov/'}]});
+test('the owner\'s Enable shorting tap writes 2x, requires Alpaca to confirm, and is recorded',async()=>{
+ const h=harness();try{
+  await h.service().activate();
+  let status=await h.service().status();
+  assert.equal(status.shorting.enabled,false);assert.equal(status.shorting.grossPercent,20);assert.equal(status.shorting.minimumEquity,2100);
+  const result=await h.service().enableShorting();
+  assert.equal(result.trading.shorting.enabled,true);assert.equal(result.trading.enabled,true,'2x after the owner tap must not block trading');
+  assert.equal(h.calls.filter(c=>c.method==='PATCH-SHORTING').length,1);
+  assert.equal(h.state.config.max_margin_multiplier,'2');
+  // Idempotent: a second tap writes nothing.
+  await h.service().enableShorting();assert.equal(h.calls.filter(c=>c.method==='PATCH-SHORTING').length,1);
+  // Turning it off is the cash-only tap, and works with the shorting row present.
+  await h.service().activate();status=await h.service().status();
+  assert.equal(h.state.config.max_margin_multiplier,'1');assert.equal(status.shorting.enabled,false);assert.equal(status.enabled,true);
+ }finally{h.close();}
+});
+test('if Alpaca does not report shorting enabled, the account is put straight back to cash-only',async()=>{
+ const h=harness({brokerAllowsShorting:false});try{
+  await h.service().activate();
+  await assert.rejects(h.service().enableShorting(),error=>error.activationDiagnostic?.code==='SHORTING_NOT_CONFIRMED');
+  assert.equal(h.state.config.max_margin_multiplier,'1');assert.equal(h.state.config.no_shorting,true);
+  const status=await h.service().status();assert.equal(status.shorting.activated,false);assert.equal(status.enabled,true);
+ }finally{h.close();}
+});
+test('shorting cannot be switched on before cash-only activation or below Alpaca\'s $2,000 floor',async()=>{
+ const h=harness();try{
+  await assert.rejects(h.service().enableShorting(),error=>error.activationDiagnostic?.code==='ACTIVATION_REQUIRED');
+  // Even with the broker already at cash-only settings, the app's own
+  // cash-only activation must come first.
+  h.state.config={max_margin_multiplier:'1',no_shorting:true,max_options_trading_level:0};
+  await assert.rejects(h.service().enableShorting(),error=>error.activationDiagnostic?.code==='ACTIVATION_REQUIRED');
+  await h.service().activate();h.state.account.equity='1999.99';
+  await assert.rejects(h.service().enableShorting(),error=>error.activationDiagnostic?.code==='SHORT_EQUITY');
+  assert.equal(h.calls.filter(c=>c.method==='PATCH-SHORTING').length,0);
+ }finally{h.close();}
+});
+test('a 2x account nobody activated here is still refused: only the owner tap admits it',async()=>{
+ const h=harness();try{
+  await h.service().activate();
+  h.state.config={...h.state.config,max_margin_multiplier:'2',no_shorting:false};
+  const status=await h.service().status();assert.equal(status.enabled,false);assert.equal(status.requiresCashOnlyActivation,true);
+ }finally{h.close();}
+});
+test('an approved short goes to Alpaca as a SELL and its fill gets the approved BUY-stop at once',async()=>{
+ const h=harness();try{
+  await h.service().activate();await h.service().enableShorting();
+  const saved=await h.service().create(shortCard());
+  const submitted=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  const posts=h.calls.filter(c=>c.method==='POST');assert.equal(posts.length,1);
+  const sent=h.state.sent.get(submitted.intent.clientOrderId);assert.equal(sent.side,'sell');assert.equal(sent.qty,'2');assert.equal(sent.limit_price,'99.99');
+  Object.assign(sent,{status:'filled',filled_qty:'2',filled_avg_price:'99.99'});
+  h.state.positions=[{symbol:'AAPL',qty:'-2',qty_available:'-2',market_value:'-200'}];h.state.account.short_market_value='-200';
+  await h.service().reconcileAll();
+  const stops=[...h.state.sent.values()].filter(order=>order.type==='stop');
+  assert.equal(stops.length,1,'the short was left without its stop');
+  assert.equal(stops[0].side,'buy');assert.equal(stops[0].qty,'2');assert.equal(stops[0].stop_price,'102.00');assert.equal(stops[0].time_in_force,'gtc');
+  await h.service().maintainProtection();assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
+  // With the short open and protected, trading stays enabled and a cover of
+  // the shares the stop does not reserve is offered; here the stop holds all two.
+  const status=await h.service().status();assert.equal(status.enabled,true);
+ }finally{h.close();}
+});
+test('a short is refused at approval when the name is hard to borrow, and nothing is sent',async()=>{
+ const h=harness({assetChanges:{easy_to_borrow:false}});try{
+  await h.service().activate();await h.service().enableShorting();
+  const saved=await h.service().create(shortCard());
+  const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+  assert.equal(result.intent.state,'REJECTED');assert.equal(result.intent.reason,'NOT_SHORTABLE');
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
  }finally{h.close();}
 });

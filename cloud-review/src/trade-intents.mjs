@@ -110,6 +110,17 @@ function journalQuantity(units) {
 }
 
 const RESTING_TIF=['day','gtc'];
+/** The four sides a card may carry. `short` sells shares the account does not
+ * own and `cover` buys them back. Alpaca knows only buy and sell, so each maps
+ * to one of those at dispatch; everything that moves CASH or bounds a FILL
+ * PRICE follows that direction, while everything about OPENING exposure asks
+ * the specific side. Keeping the two questions separate is the whole design:
+ * a cover pays like a buy but opens nothing, and a short receives like a sell
+ * but opens a position with no loss ceiling. */
+export const ORDER_SIDES=Object.freeze(['buy','sell','short','cover']);
+export const buysShares=side=>side==='buy'||side==='cover';
+export const brokerSide=side=>buysShares(side)?'buy':'sell';
+export const isShortSide=side=>side==='short'||side==='cover';
 /** A GTC limit order the broker holds across sessions until it fills or this
  * app cancels it at the owner's approved expiry. Nothing else distinguishes it
  * from a same-session card: the same hashed envelope, review and approval. */
@@ -143,7 +154,7 @@ export function approvedRestUntil(payload, value, approvedAt) {
 export function tradeOrderAmounts(order, filledQty = '0') {
   shape(order, ['symbol', 'side', 'qty', 'limitPrice', 'timeInForce']);
   if (typeof order.symbol !== 'string' || !/^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol) ||
-      !['buy', 'sell'].includes(order.side) || !RESTING_TIF.includes(order.timeInForce)) bad('Only valid equity DAY or GTC limit orders are supported.');
+      !ORDER_SIDES.includes(order.side) || !RESTING_TIF.includes(order.timeInForce)) bad('Only valid equity DAY or GTC limit orders are supported.');
   const quantity = decimalUnits(order.qty, 9);
   if (quantity <= 0n || quantity > BigInt(TRADE_INTENT_LIMITS.maximumQuantity) * SHARE_SCALE) bad('Quantity is outside supported bounds.');
   const priceUnits = decimalUnits(order.limitPrice, 4);
@@ -156,7 +167,7 @@ export function tradeOrderAmounts(order, filledQty = '0') {
   if (notional > TRADE_INTENT_LIMITS.maximumNotional) bad('Order notional is outside supported bounds.');
   return { qty: journalQuantity(quantity), price: Number(order.limitPrice), notional,
     filledQty: journalQuantity(filled), remainingQty: journalQuantity(quantity - filled),
-    reservedCash: order.side === 'buy' ? cash(quantity - filled) : 0 };
+    reservedCash: buysShares(order.side) ? cash(quantity - filled) : 0 };
 }
 
 /** Ceiling in integer cents, including provider average prices up to 18 decimals. */
@@ -164,7 +175,7 @@ export function filledNotionalCents(order, filledQty, averagePrice) {
   const amount=tradeOrderAmounts(order,filledQty),qty=decimalUnits(filledQty,9);
   if(qty===0n){if(averagePrice!=null&&decimalUnits(averagePrice,18)!==0n)bad('Zero fill cannot carry an execution price.');return '0';}
   const average=decimalUnits(averagePrice,18),limit=decimalUnits(order.limitPrice,18);
-  if(average<=0n||(order.side==='buy'?average>limit:average<limit))bad('Fill price is outside the reviewed limit.');
+  if(average<=0n||(buysShares(order.side)?average>limit:average<limit))bad('Fill price is outside the reviewed limit.');
   const divisor=10n**25n, cents=(qty*average+divisor-1n)/divisor;
   if(cents>BigInt(Number.MAX_SAFE_INTEGER))bad('Execution notional exceeds journal bounds.');
   return String(cents);
@@ -188,7 +199,11 @@ export const MIN_TAKE_PROFIT_BASIS_POINTS=100;
 export function validateProtectivePlan(payload,{required=true}={}) {
   const order=payload?.order;tradeOrderAmounts(order);
   const plan=payload.protection;
-  if(order.side==='sell'){if(plan!==undefined)bad('A sell cannot attach a new protective stop.');return null;}
+  if(order.side==='sell'||order.side==='cover'){if(plan!==undefined)bad(`A ${order.side} cannot attach a new protective stop.`);return null;}
+  // A short's stop is a BUY stop above the entry, and it is never optional:
+  // the owner's unhedged choice covers longs, whose worst case is zero, and
+  // not a short, whose worst case has no floor. required is ignored here.
+  if(order.side==='short')return validateShortStop(order,plan);
   if(plan===undefined){if(required)bad('A buy requires an exact reviewed protective stop.');return null;}
   shape(plan,['type','stopPrice','timeInForce','extendedHours'],['takeProfitPrice']);
   if(plan.type!=='stop'||plan.timeInForce!=='gtc'||plan.extendedHours!==false)bad('Only a regular-session GTC stop-market is supported.');
@@ -209,6 +224,18 @@ export function validateProtectivePlan(payload,{required=true}={}) {
   if(target<=limit||(target>=10000n&&(plan.takeProfitPrice.split('.')[1]?.length??0)>2))bad('The exact take-profit must have supported precision and be above the buy limit.');
   if(target-limit<(limit*BigInt(MIN_TAKE_PROFIT_BASIS_POINTS))/10000n)bad(`The exact take-profit must sit at least ${MIN_TAKE_PROFIT_BASIS_POINTS/100}% above the buy limit.`);
   return {type:'stop',stopPrice:plan.stopPrice,timeInForce:'gtc',extendedHours:false,takeProfitPrice:plan.takeProfitPrice};
+}
+
+function validateShortStop(order,plan){
+  if(plan===undefined)bad('A short requires an exact reviewed buy-stop above its entry.');
+  shape(plan,['type','stopPrice','timeInForce','extendedHours']);
+  if(plan.type!=='stop'||plan.timeInForce!=='gtc'||plan.extendedHours!==false)bad('Only a regular-session GTC stop-market is supported.');
+  const price=decimalUnits(plan.stopPrice,4),limit=decimalUnits(order.limitPrice,4);
+  if(price<=limit||(price>=10000n&&(plan.stopPrice.split('.')[1]?.length??0)>2))bad('The exact buy-stop must have supported precision and be above the short limit.');
+  // The same 2% floor a long's stop keeps below its entry, mirrored above: a
+  // tighter stop sits inside ordinary noise and simply buys back the first pop.
+  if(price-limit<(limit*BigInt(MIN_STOP_DISTANCE_BASIS_POINTS))/10000n)bad(`The exact buy-stop must sit at least ${MIN_STOP_DISTANCE_BASIS_POINTS/100}% above the short limit.`);
+  return {type:'stop',stopPrice:plan.stopPrice,timeInForce:'gtc',extendedHours:false};
 }
 
 /** A card that places a reviewed protective stop on shares the account ALREADY
@@ -262,6 +289,14 @@ function validatePayload(input) {
   if (protecting) validateProtectHolding(input);
   else {
     tradeOrderAmounts(order);
+    // Short-side cards are same-session and whole-share only. Alpaca does not
+    // short fractions, and a resting short would open an uncapped position on
+    // some later day with no fresh quote, borrow or margin check at all.
+    if (isShortSide(order.side)) {
+      if (order.timeInForce !== 'day') bad(`A ${order.side} must be a same-session DAY order.`);
+      if (!/^[1-9]\d{0,8}$/.test(order.qty)) bad(`A ${order.side} requires whole shares.`);
+      if (order.side === 'short' && !own(input, 'protection')) bad('A short requires an exact reviewed buy-stop above its entry.');
+    }
     if (resting !== own(input, 'restUntil')) bad(resting ? 'A GTC order requires a proposed resting expiry.' : 'A same-session order cannot carry a resting expiry.');
   }
   if (!Array.isArray(input.sources) || input.sources.length < 1 || input.sources.length > TRADE_INTENT_LIMITS.sources) bad('One to twelve sources are required.');
@@ -460,7 +495,7 @@ export function createTradeIntentStore(db, binding) {
       if(mode==='live')try{validateContextEvidence(item.evidence,{symbol:intentSymbol(item.payload),now:Date.parse(claimedAt)});}catch{return false;}
       const { qty, notional } = tradeOrderAmounts(item.payload.order);
       if (clientOrderId !== await tradeClientOrderIdFor(item) || remainingQty !== qty ||
-          reservedCash !== (item.payload.order.side === 'buy' ? notional : 0)) bad('Reservation must exactly match the reviewed order and stable client ID.');
+          reservedCash !== (buysShares(item.payload.order.side) ? notional : 0)) bad('Reservation must exactly match the reviewed order and stable client ID.');
       if (item.resting !== isRestingOrder(item.payload)) bad('The stored resting classification does not match its reviewed order.');
       if (item.resting && (item.restUntil === null || item.approval?.restUntil !== item.restUntil ||
           Date.parse(item.restUntil) <= Date.parse(claimedAt))) return false;
@@ -501,7 +536,7 @@ export function createTradeIntentStore(db, binding) {
       if (!item || !ACTIVE.includes(item.state)) return item;
       const amounts = tradeOrderAmounts(item.payload.order), { qty, notional } = amounts;
       const observedNotional=own(input,'filledAveragePrice')?filledNotionalCents(item.payload.order,numberDecimal(filled??item.filledQty),input.filledAveragePrice):null;
-      if (reservedCash > (item.payload.order.side === 'buy' ? notional : 0) || remainingQty > qty ||
+      if (reservedCash > (buysShares(item.payload.order.side) ? notional : 0) || remainingQty > qty ||
           (filled !== null && filled > qty)) bad('Observation exceeds the reviewed envelope.');
       if (state === 'SUBMITTING' && item.state !== 'SUBMITTING') return item;
       if (state === 'SUBMITTING' && (remainingQty !== qty || reservedCash !== amounts.reservedCash || (filled ?? 0) !== 0)) bad('A submitting intent must retain its full reservation.');

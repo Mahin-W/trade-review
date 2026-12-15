@@ -157,6 +157,7 @@ async function makeHarness({ enrolled = false, authenticated = false, fragment =
     querySelectorAll(selector) {
       const trades = [...descendants(this.getElementById('trade-intents')),...descendants(this.getElementById('claude-intents'))];
       if (selector === '[data-sell-symbol]') return descendants(this.getElementById('holdings-list')).filter(el=>el.tagName==='BUTTON'&&el.dataset.sellSymbol);
+      if (selector === '[data-cover-symbol]') return descendants(this.getElementById('holdings-list')).filter(el=>el.tagName==='BUTTON'&&el.dataset.coverSymbol);
       if (selector === '.trade-actions button') return trades.filter((el) => el.tagName === 'BUTTON' && el.parent?.className === 'trade-actions');
       if (selector === '.order-controls button') return trades.filter((el) => el.tagName === 'BUTTON' && el.parent?.className === 'order-controls');
       if (selector === '.protection-actions button') return descendants(this.getElementById('protection-coverage')).filter(el=>el.tagName==='BUTTON'&&el.parent?.className==='protection-actions');
@@ -3590,4 +3591,58 @@ test('holding details still render when the broker-stop list is absent, unavaila
  h.backend.holdingDetails={AAPL:holdingDetailSnapshot('AAPL',{brokerStops:[{id:'x',type:'limit',qty:'1'}]})};
  holdingToggle(h).events.get('click')();await h.settle();
  assert.doesNotMatch(positionText(h),/Cash dividends/,'an unverifiable stop is not rendered as if it were checked');
+});
+
+// ---- Short selling (2026-12-15) ----
+// A card the browser does not recognise can hide every proposal, which is why
+// these pin that short and cover cards validate and render beside a normal one.
+const shortIntent=(changes={})=>tradeIntent({id:'5d0c0a51-3d1e-4f7a-9a43-6b1f0d2e7c11',payload:{order:{symbol:'AAPL',side:'short',qty:'2',limitPrice:'100.00',timeInForce:'day'},
+  protection:{type:'stop',stopPrice:'103.00',timeInForce:'gtc',extendedHours:false},
+  rationale:'Private short rationale',risk:'Private short risk',sources:[{title:'Company filing',url:'https://www.sec.gov/newsroom'}]},...changes});
+test('a short card renders as a SHORT with its buy-stop, beside an ordinary card',async()=>{
+  const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus(),intents:[tradeIntent(),shortIntent()]});
+  const text=h.text();
+  assert.match(text,/Short 2 AAPL at \$100\.00 or better/);
+  assert.match(text,/This is a SHORT/);assert.match(text,/GTC BUY stop at \$103\.00/);assert.match(text,/no ceiling/);
+  assert.match(text,/Sell 0\.125 AAPL/,'the other card is still shown');
+});
+test('a malformed short card is not rendered as if it were safe',async()=>{
+  // Without its stop, or with the stop below the entry, a short is not a card
+  // this app would ever create; it must never show an Approve for it.
+  for(const protection of [undefined,{type:'stop',stopPrice:'101.00',timeInForce:'gtc',extendedHours:false},{type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false}]){
+    const bad=shortIntent();if(protection)bad.payload.protection=protection;else delete bad.payload.protection;
+    const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus(),intents:[bad]});
+    assert.doesNotMatch(h.text(),/Short 2 AAPL at/,JSON.stringify(protection));
+  }
+});
+test('a cover card renders as a COVER that spends cash',async()=>{
+  const cover=tradeIntent({payload:{order:{symbol:'AAPL',side:'cover',qty:'2',limitPrice:'100.00',timeInForce:'day'},rationale:'Close the short',risk:'Price may fall further',sources:[{title:'Company filing',url:'https://www.sec.gov/newsroom'}]}});
+  const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus(),intents:[cover]});
+  assert.match(h.text(),/Cover 2 AAPL at \$100\.00 or better/);assert.match(h.text(),/This is a COVER/);
+});
+test('a short holding offers Cover, never Sell, and prepares a cover ticket for the free shares only',async()=>{
+  const short={qty:'-5',qtyAvailable:null,marketValue:'-500.00',costBasis:'-520.00',unrealizedPl:'20.00',side:'short',sellBlockers:['NO_AVAILABLE_SHARES','SHORT_POSITION'],canPrepareSell:false,coverAvailableQty:'2',coverBlockers:[],canPrepareCover:true};
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(short),trading:tradingStatus()});
+  const nodes=descendants(h.elements.get('holdings-list'));
+  assert.equal(nodes.some(x=>x.tagName==='BUTTON'&&x.dataset.sellSymbol==='AAPL'),false,'no Sell on a short');
+  const cover=nodes.find(x=>x.tagName==='BUTTON'&&x.dataset.coverSymbol==='AAPL');assert.ok(cover);assert.equal(cover.disabled,false);
+  h.backend.broker=positionSnapshot(short);
+  cover.events.get('click')();await h.settle();
+  assert.equal(h.elements.get('trade-side').value,'cover');assert.equal(h.elements.get('trade-qty').value,'2');assert.equal(h.elements.get('trade-limit').value,'');
+  assert.equal(h.requests.some(x=>x.method==='POST'),false,'preparing a ticket sends nothing');
+  // A short that claims it can be SOLD is inconsistent and is not shown as tradable.
+  const bad=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot({...short,canPrepareSell:true,sellBlockers:[]}),trading:tradingStatus()});
+  assert.equal(descendants(bad.elements.get('holdings-list')).some(x=>x.tagName==='BUTTON'&&x.dataset.coverSymbol==='AAPL'),false);
+});
+test('the shorting switch shows only after cash-only setup and asks before changing anything',async()=>{
+  const shorting={activated:false,brokerEnabled:false,configured:false,enabled:false,grossPercent:20,minimumEquity:2100};
+  const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus({shorting})});
+  assert.equal(h.elements.get('shorting-settings').hidden,false);
+  assert.match(h.elements.get('shorting-status').textContent,/2x/);assert.match(h.elements.get('shorting-status').textContent,/\$2,100/);
+  assert.equal(h.elements.get('shorting-enable').hidden,false);assert.equal(h.elements.get('shorting-disable').hidden,true);
+  const before=h.requests.length;h.backend.confirmAnswer=false;
+  h.elements.get('shorting-enable').events.get('click')();await h.settle();
+  assert.equal(h.requests.slice(before).some(x=>x.path==='/api/trading/enable-shorting'),false,'declining the confirm sends nothing');
+  const pending=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus({shorting,requiresCashOnlyActivation:true,enabled:false})});
+  assert.equal(pending.elements.get('shorting-settings').hidden,true);
 });

@@ -32,7 +32,7 @@ function payload(value,kind){
  // Legacy rows carry only the id; current rows name the reviewed trade.
  if(kind==='trade'&&keys==='tradeIntentId'&&id(value.tradeIntentId))return value;
  if(kind==='trade'&&keys==='tradeIntentId,tradeQty,tradeSide,tradeSymbol'&&id(value.tradeIntentId)
-  &&symbol(value.tradeSymbol)&&['buy','sell'].includes(value.tradeSide)&&qty(value.tradeQty))return value;
+  &&symbol(value.tradeSymbol)&&['buy','sell','short','cover'].includes(value.tradeSide)&&qty(value.tradeQty))return value;
  if(kind==='order'&&keys==='tradeIntentId,tradeState'&&id(value.tradeIntentId)&&states.has(value.tradeState))return value;
  if(kind==='order'&&keys==='protectionId,protectionState,tradeIntentId'&&uuid(value.tradeIntentId)&&uuid(value.protectionId)&&states.has(value.protectionState))return value;
  if(kind==='health'&&keys==='healthAlertId,healthComponent,healthState'&&id(value.healthAlertId)&&components.has(value.healthComponent)&&['problem','recovered'].includes(value.healthState))return value;

@@ -27,6 +27,10 @@ function numberText(value){
  return point<=0?'0.'+'0'.repeat(-point)+digits:point>=digits.length?digits+'0'.repeat(point-digits.length):digits.slice(0,point)+'.'+digits.slice(point);
 }
 const q=value=>units(typeof value==='number'?numberText(value):value);
+// Alpaca reports a short with a NEGATIVE quantity. Every share count this file
+// compares is a magnitude, so a signed broker value is read as its absolute
+// value and its sign is checked separately where the side matters.
+const magnitude=value=>units(typeof value==='string'&&value.startsWith('-')?value.slice(1):value);
 const decimal=value=>{const w=value/1000000000n,f=String(value%1000000000n).padStart(9,'0').replace(/0+$/,'');return String(w)+(f?'.'+f:'');};
 // Alpaca holds a one-cancels-other pair as a take-profit parent with the stop
 // as its leg, and cancels whichever side does not fill. Fill state therefore
@@ -69,7 +73,7 @@ function pairObservation(order,child){
 function observation(order,child){
  if(child.takeProfitPrice!=null)return pairObservation(order,child);
  check(order&&typeof order.id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(order.id)&&order.client_order_id===child.clientOrderId&&
-  (child.brokerOrderId==null||order.id===child.brokerOrderId)&&order.symbol===child.symbol&&order.side==='sell'&&order.type==='stop'&&
+  (child.brokerOrderId==null||order.id===child.brokerOrderId)&&order.symbol===child.symbol&&order.side===(child.side??'sell')&&order.type==='stop'&&
   order.asset_class==='us_equity'&&['simple',''].includes(order.order_class)&&order.time_in_force==='gtc'&&order.extended_hours===false&&
   order.limit_price==null&&order.replaces==null&&order.replaced_by==null&&order.take_profit==null&&order.stop_loss==null&&
   (order.legs==null||Array.isArray(order.legs)&&order.legs.length===0),'PROTECTION_MISMATCH');
@@ -139,7 +143,15 @@ export function reviewedProtectionCoverage(parents,children,orders){
 // desk reads comes from this same loop. Stopping the whole loop would leave
 // live stops unmonitored and the monitor stale, which is worse than either
 // hedged or unhedged.
-export function createProtectionCoordinator({db,accountId,owner='owner',broker,now=Date.now,canSubmit=async()=>{},claimNewProtection=true}){
+// acceptAccount decides which broker settings a stop may be placed under. The
+// default is cash-only; the live service passes one that also admits the 2x
+// shorting configuration once the owner has activated shorting.
+//
+// claimNewProtection governs LONG stops only. A short's buy-stop is claimed
+// regardless: the owner's unhedged choice was made for positions whose worst
+// case is zero, and a short's worst case has no floor.
+export function createProtectionCoordinator({db,accountId,owner='owner',broker,now=Date.now,canSubmit=async()=>{},claimNewProtection=true,
+ acceptAccount=(account,configuration)=>eligibleLiveAccount(account)&&cashOnlyConfiguration(configuration)}){
  check(db?.prepare&&typeof now==='function'&&typeof canSubmit==='function');
  const store=createProtectionStore(db,{accountId,owner,now});
  const clock=()=>{const at=now();check(Number.isSafeInteger(at)&&at>=0&&at<Date.parse('9999-12-31T23:59:59Z'));return at;};
@@ -198,7 +210,7 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
     check(q(entry.filledQty)>=q(child.toQty),'PROTECTION_PARENT_CHANGED');
    }
    const at=clock(),captured=Date.parse(snapshot?.capturedAt),market=Date.parse(snapshot?.clock?.timestamp);
-   check(snapshot?.mode==='live'&&snapshot.coherent===true&&snapshot.account?.id===accountId&&eligibleLiveAccount(snapshot.account)&&cashOnlyConfiguration(snapshot.configuration));
+   check(snapshot?.mode==='live'&&snapshot.coherent===true&&snapshot.account?.id===accountId&&await acceptAccount(snapshot.account,snapshot.configuration));
    for(const flag of ['suspend_trade','closing_transactions_only'])check(!Object.hasOwn(snapshot.configuration,flag)||typeof snapshot.configuration[flag]==='boolean');
    check(snapshot.configuration.suspend_trade!==true);
    check(Number.isFinite(captured)&&Number.isFinite(market)&&captured<=at&&market<=at+2000&&at<captured+10000&&at<market+10000,'STALE_DATA');
@@ -209,8 +221,13 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
    // A pair must be re-read nested; the open-orders list carries no legs.
    if(same)return child.takeProfitPrice!=null?reconcile(child):store.finish(child.id,{...observation(same,child),now:clock()});
    const position=snapshot.positions.filter(p=>p.symbol===child.symbol);check(position.length===1,'PROTECTION_SHARES_UNAVAILABLE');
-   const available=units(position[0].qty_available),held=units(position[0].qty);check(available<=held);
-   let openReserved=0n;for(const order of snapshot.orders){if(order.symbol===child.symbol&&order.side==='sell'){const total=units(order.qty),filled=units(order.filled_qty);check(filled<=total);openReserved+=total-filled;}}
+   // A sell-stop needs a long position and a buy-stop a short one. The wrong
+   // sign means the shares it would protect are not there in the right form,
+   // and a buy-stop over a LONG position would add to it, not protect it.
+   const side=child.side??'sell',short=String(position[0].qty).startsWith('-');
+   check(side==='buy'?short:!short,'PROTECTION_SHARES_UNAVAILABLE');
+   const available=magnitude(position[0].qty_available),held=magnitude(position[0].qty);check(available<=held);
+   let openReserved=0n;for(const order of snapshot.orders){if(order.symbol===child.symbol&&order.side===side){const total=units(order.qty),filled=units(order.filled_qty);check(filled<=total);openReserved+=total-filled;}}
    check(openReserved<=held,'PROTECTION_SHARES_UNAVAILABLE');
    let reserved=0n;for(const other of children){if(other.id!==child.id&&other.symbol===child.symbol&&ACTIVE.has(other.state)&&!snapshot.orders.some(o=>o.client_order_id===other.clientOrderId))reserved+=q(other.reservedQty);}
    check(available>=q(child.qty)+reserved&&held-openReserved>=q(child.qty)+reserved,'PROTECTION_SHARES_UNAVAILABLE');
@@ -232,7 +249,7 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
     check(pair,'PROTECTION_NOT_FOUND');
     return await store.finish(child.id,{...observation(pair,child),now:clock()});
    }
-   const result=await broker.submitProtectiveStop({client_order_id:child.clientOrderId,symbol:child.symbol,side:'sell',qty:String(child.qty),stop_price:child.stopPrice,type:'stop',time_in_force:'gtc',extended_hours:false});
+   const result=await broker.submitProtectiveStop({client_order_id:child.clientOrderId,symbol:child.symbol,side:child.side??'sell',qty:String(child.qty),stop_price:child.stopPrice,type:'stop',time_in_force:'gtc',extended_hours:false});
    return await store.finish(child.id,{...observation(result,child),now:clock()});
   }catch(error){
    if(error?.outcome==='REJECTED'||error?.outcome==='NOT_SUBMITTED'||error?.code==='STALE_DATA')return store.finish(child.id,{state:'REJECTED',reservedQty:0,reason:'PROTECTION_SUBMISSION_REJECTED',now:clock()});
@@ -286,7 +303,7 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
     }
     if(!processed){
      if(cursor?.last_kind==='range'&&children.some(c=>ACTIVE.has(c.state))){child=await store.next();workKind='reconcile';}
-     if(!child&&claimNewProtection)for(const p of parents){const high=children.filter(c=>c.parentId===p.id).reduce((n,c)=>Math.max(n,c.toQty),0);if(protectedParentQty(p)>high){child=await store.claim(p);if(child){workKind='range';break;}}}
+     if(!child)for(const p of parents){if(!claimNewProtection&&p.payload?.order?.side!=='short')continue;const high=children.filter(c=>c.parentId===p.id).reduce((n,c)=>Math.max(n,c.toQty),0);if(protectedParentQty(p)>high){child=await store.claim(p);if(child){workKind='range';break;}}}
      const flatCandidates=parents.some(p=>TERMINAL.has(p.state)&&children.some(c=>c.parentId===p.id)&&children.filter(c=>c.parentId===p.id).every(c=>TERMINAL.has(c.state)));
      if(!child&&(!flatCandidates||Math.floor(clock()/120000)%2===1)){child=await store.next();workKind='reconcile';}
      if(child){processed=true;child=child.state==='CLAIMED'&&!child.dispatchStartedAt?await submit(child,parents.find(p=>p.id===child.parentId),leaseUntil):await reconcile(child);}
@@ -303,7 +320,7 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
       processed=true;const snapshot=await broker.snapshotProtection(parentSymbol),at=clock(),captured=Date.parse(snapshot?.capturedAt);
       check(snapshot?.mode==='live'&&snapshot.coherent===true&&snapshot.account?.id===accountId&&Number.isFinite(captured)&&captured<=at&&at<captured+10000&&Array.isArray(snapshot.positions));
       const held=snapshot.positions.filter(position=>position.symbol===parentSymbol);check(held.length<=1);
-      if(held.length===0||units(held[0].qty)===0n)await store.retire(p,{reason:'VERIFIED_FLAT_POSITION'});
+      if(held.length===0||magnitude(held[0].qty)===0n)await store.retire(p,{reason:'VERIFIED_FLAT_POSITION'});
       // The owner cancelled this stop themselves, in this app, and an operator
       // action records that they did. A cancelled stop is a DECISION, not an
       // unresolved order: there is no doubt about what sits at the broker, and

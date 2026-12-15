@@ -35,8 +35,10 @@ test('canonical scheduled prompts stay compact without extra model cadence',()=>
 // is a prompt that actually ran at 14991 characters, so the ceiling is editorial.
 // Raised to 13350 on 2026-12-15 for the wider hourly budget and the one line
 // that says to spend opens rather than searches, which is what the measured
-// coverage counts showed the runs getting wrong.
- for(const [file,max] of [['claude-intraday-instructions.txt',13350],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+// coverage counts showed the runs getting wrong. Raised again to 14500 the same
+// day for the SHORTS line and the unhedged-protection rule, both of which the
+// server enforces and a run cannot infer.
+ for(const [file,max] of [['claude-intraday-instructions.txt',14500],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
 });
@@ -76,7 +78,7 @@ test('official calendar and intended slot govern closures while morning requires
  assert.match(morning,/Queue\/tool delays may miss pre-open target/);
 });
 test('candidate universe is public eligibility and no private account facts escape public stage',()=>{
- each([/draftingUniverse\.allowedSymbols only for later cards: eligibility, not recommendation\/fill assurance/,/missing=>DATA_UNAVAILABLE, no guessing\/private discovery/,/Verify US common stock\/unleveraged ETF/,/No shorts\/borrowing\/leverage\/inverse\/crypto\/derivatives/,/No private cash\/holdings\/orders\/identifiers\/output in searches\/URLs\/reports/,/Public report: no allocations\/orders\/quantities\/prices\/timing/]);
+ each([/draftingUniverse\.allowedSymbols only for later cards: eligibility, not recommendation\/fill assurance/,/missing=>DATA_UNAVAILABLE, no guessing\/private discovery/,/Verify US common stock\/unleveraged ETF/,/No leverage\/inverse\/crypto\/derivatives; shorting only in hourly cards under SHORTS rules/,/No private cash\/holdings\/orders\/identifiers\/output in searches\/URLs\/reports/,/Public report: no allocations\/orders\/quantities\/prices\/timing/]);
 });
 test('core opened primary evidence precedes optional indicators with honest bounded recovery',()=>{
  each([/First search official issuer\/agency releases\/filings\/calendars/,/open core primary source before optional indicators; reserve recovery budget/,/Exact observed search\/fetch URLs only, no guesses\/reconstruction\/memory/,/Count failed opens; try observed alternative, then search if needed\/within budget/,/Snippets\/rejections are not evidence/]);
@@ -252,7 +254,7 @@ test('the prompts state that the pattern-day-trader rule is retired',()=>{
  each([/DAY TRADES:/,/FINRA retired the pattern-day-trader rule on 2026-06-04/,
   /Same-day round trips are UNLIMITED/,/\$25,000 equity minimum is gone/,
   /Do NOT self-limit on PDT grounds/,
-  /requires a debit balance or a short, and this profile permits neither/]);
+  /needs a debit balance or a large short: buys never borrow and the short book is capped at 20% of equity/]);
  // And nothing anywhere may reintroduce a count that no longer exists.
  for(const text of all)assert.doesNotMatch(text,/DAY_TRADE_LIMIT|day-trade budget/i);
 });
@@ -269,4 +271,22 @@ test('the exit pair is explained with its economics, not just its syntax',()=>{
   /Omit takeProfitPrice to leave exactly the bare stop/]);
  // The morning task drafts nothing, so it must not invite a pair it cannot create.
  assert.doesNotMatch(morning,/EXIT PAIRS:/);
+});
+
+// Shorts were added on 2026-12-15. The prompt has to carry the rules the
+// server enforces, or every short a run drafts is refused at approval, and it
+// has to say that a short's stop is mandatory even while longs are unhedged --
+// the opposite of what it tells the run about buys.
+test('hourly prompts permit shorts only under the enforced rules, with a mandatory buy-stop',()=>{
+ eachHourly([/SHORTS: Only when trading\.shorting\.enabled/,/shortMaximumNotional>0 \(shortBlockers empty\)/,
+  /loss has no ceiling/,/Require evidence of decline, not merely a big rise/,
+  /Whole shares, timeInForce day, limit <= fresh bid/,
+  /Protection is MANDATORY even while longs are unhedged/,/stopPrice above the ask and >= max\(2%, 2 daily moves\) ABOVE the limit, no takeProfitPrice/,
+  /side "cover" \(buys back; whole shares <= coverAvailableQty, limit >= fresh ask, no protection\)/,
+  /A buy of a symbol held short is refused: cover instead/]);
+ // The unhedged rule leads the protection line, so a run never sends a stop
+ // on a buy that the server will refuse.
+ eachHourly([/PROTECTION: If get_trade_context protection\.automaticNewPositionProtection is false/,/BUY\/SELL\/COVER carry NO protection field/]);
+ assert.doesNotMatch(morning,/SHORTS:/,'the morning run drafts nothing');
+ for(const text of all)assert.doesNotMatch(text,/No shorts/);
 });

@@ -5,20 +5,22 @@ import {hashTradeIntent,tradeClientOrderIdFor} from '../src/trade-intents.mjs';
 import {createProtectionStore} from '../src/protection-store.mjs';
 const {createProtectionCoordinator}=await import('../src/protection.mjs').catch(()=>({}));
 const NOW=Date.parse('2026-11-17T15:00:00Z'),iso=v=>new Date(v).toISOString();
-async function fixture({filled=2,qty=2,legacy=false}={}){
- const db=database(),state={now:NOW,posts:[],orders:[],positions:[{symbol:'AAPL',qty:String(filled),qty_available:String(filled),market_value:String(filled*100)}]};
+async function fixture({filled=2,qty=2,legacy=false,short=false,claimNewProtection=true}={}){
+ const sign=short?'-':'';
+ const db=database(),state={now:NOW,posts:[],orders:[],positions:[{symbol:'AAPL',qty:sign+String(filled),qty_available:sign+String(filled),market_value:sign+String(filled*100)}]};
  const p={id:crypto.randomUUID(),owner:'owner',accountId:'fixture-account',mode:'live',policyVersion:'v1',createdAt:iso(NOW-60000),expiresAt:iso(NOW+1740000),evidence:null,
-  payload:{order:{symbol:'AAPL',side:'buy',qty:String(qty),limitPrice:'100.00',timeInForce:'day'},rationale:'Synthetic only',risk:'Gap risk',sources:[{title:'SEC',url:'https://www.sec.gov/'}],...(legacy?{}:{protection:{type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false}})},state:filled===qty?'FILLED':'PARTIALLY_FILLED',filledQty:filled};
+  payload:{order:{symbol:'AAPL',side:short?'short':'buy',qty:String(qty),limitPrice:'100.00',timeInForce:'day'},rationale:'Synthetic only',risk:'Gap risk',sources:[{title:'SEC',url:'https://www.sec.gov/'}],...(legacy?{}:{protection:{type:'stop',stopPrice:short?'103.00':'95.00',timeInForce:'gtc',extendedHours:false}})},state:filled===qty?'FILLED':'PARTIALLY_FILLED',filledQty:filled};
  p.payloadHash=await hashTradeIntent(p);p.clientOrderId=await tradeClientOrderIdFor(p);p.approval={reviewerId:'owner',payloadHash:p.payloadHash,decision:'approve',approvedAt:iso(NOW-1000)};
  await db.prepare(`INSERT INTO trade_intents(id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,approval,approved_at,state,client_order_id,reserved_cash,remaining_qty,filled_qty,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(p.id,p.owner,p.accountId,p.mode,p.policyVersion,JSON.stringify(p.payload),p.payloadHash,p.createdAt,p.expiresAt,JSON.stringify(p.approval),p.approval.approvedAt,p.state,p.clientOrderId,filled===qty?0:(qty-filled)*100,qty-filled,filled,iso(NOW-1)).run();
  const response=(body,change={})=>({...body,id:'broker-stop-'+state.posts.length,asset_class:'us_equity',order_class:'simple',filled_qty:'0',filled_avg_price:null,status:'new',limit_price:null,...change});
  const broker={mode:'live',accountId:p.accountId,
-  async snapshotProtection(){const at=state.now;state.onSnapshot?.();return {mode:'live',coherent:true,capturedAt:iso(at),account:{id:p.accountId,status:'ACTIVE',currency:'USD',cash:'1000',short_market_value:'0',trading_blocked:false,account_blocked:false,trade_suspended_by_user:false},configuration:{max_margin_multiplier:'1',no_shorting:true},clock:{timestamp:iso(at),is_open:false},positions:structuredClone(state.positions),orders:structuredClone(state.orders),asset:{symbol:'AAPL',class:'us_equity',status:'active',tradable:true}};},
+  async snapshotProtection(){const at=state.now;state.onSnapshot?.();return {mode:'live',coherent:true,capturedAt:iso(at),account:{id:p.accountId,status:'ACTIVE',currency:'USD',cash:'1000',short_market_value:short?String(-filled*100):'0',shorting_enabled:short,trading_blocked:false,account_blocked:false,trade_suspended_by_user:false},configuration:short?{max_margin_multiplier:'2',no_shorting:false}:{max_margin_multiplier:'1',no_shorting:true},clock:{timestamp:iso(at),is_open:false},positions:structuredClone(state.positions),orders:structuredClone(state.orders),asset:{symbol:'AAPL',class:'us_equity',status:'active',tradable:true}};},
   async submitProtectiveStop(body){state.posts.push(body);const result=response(body,state.responseChange);state.orders.push(result);if(state.submitError)throw state.submitError;return result;},
   async getOrders(){return structuredClone(state.orders.filter(o=>!['filled','canceled','expired','rejected'].includes(o.status)));},
-  async getOrderByClientId(id){if(id===p.clientOrderId)return {id:'entry-broker',client_order_id:id,symbol:'AAPL',side:'buy',qty:String(qty),limit_price:'100.00',type:'limit',time_in_force:'day',extended_hours:false,asset_class:'us_equity',order_class:'simple',filled_qty:String(state.parentFilled??p.filledQty),filled_avg_price:'100.00',status:(state.parentFilled??p.filledQty)===qty?'filled':'partially_filled'};if(state.lookupError)throw state.lookupError;return state.orders.find(o=>o.client_order_id===id)??null;}
+  async getOrderByClientId(id){if(id===p.clientOrderId)return {id:'entry-broker',client_order_id:id,symbol:'AAPL',side:short?'sell':'buy',qty:String(qty),limit_price:'100.00',type:'limit',time_in_force:'day',extended_hours:false,asset_class:'us_equity',order_class:'simple',filled_qty:String(state.parentFilled??p.filledQty),filled_avg_price:'100.00',status:(state.parentFilled??p.filledQty)===qty?'filled':'partially_filled'};if(state.lookupError)throw state.lookupError;return state.orders.find(o=>o.client_order_id===id)??null;}
  };
- const make=()=>createProtectionCoordinator({db,accountId:p.accountId,owner:'owner',broker,now:()=>state.now,canSubmit:async()=>{state.beforeSubmit?.();}});
+ const make=()=>createProtectionCoordinator({db,accountId:p.accountId,owner:'owner',broker,now:()=>state.now,canSubmit:async()=>{state.beforeSubmit?.();},claimNewProtection,
+  ...(short?{acceptAccount:async(account,configuration)=>account.short_market_value.startsWith('-')&&configuration.no_shorting===false}:{})});
  return {db,p,state,broker,response,make,store:createProtectionStore(db,{accountId:p.accountId,now:()=>state.now})};
 }
 
@@ -197,5 +199,41 @@ test('a stop with a cancel in flight is still working, not an unresolved outage'
   const child=(await f.store.list())[0];
   assert.equal(child.state,'CANCELED');
   assert.equal(child.reservedQty,0);
+ }finally{f.db.close();}
+});
+
+// A short's stop is the one thing between it and an unbounded loss, so it is
+// claimed even while the owner has long stops switched off, and it goes out as
+// a BUY over the short shares, at the exact approved trigger.
+test('a filled short gets its exact GTC buy-stop even with long protection off',async()=>{
+ const f=await fixture({short:true,claimNewProtection:false});try{
+  const result=await f.make().maintain();
+  assert.equal(f.state.posts.length,1,'the short was left without its stop');
+  const c=(await f.store.list())[0];
+  assert.deepEqual(f.state.posts[0],{client_order_id:c.clientOrderId,symbol:'AAPL',side:'buy',qty:'2',stop_price:'103.00',type:'stop',time_in_force:'gtc',extended_hours:false});
+  assert.equal(c.state,'ACKNOWLEDGED');assert.equal(c.side,'buy');assert.equal(result.healthy,true);
+  await f.make().maintain();assert.equal(f.state.posts.length,1,'never a second stop');
+ }finally{f.db.close();}
+ // The long path is unchanged: with protection off, a filled buy gets nothing.
+ const long=await fixture({claimNewProtection:false});try{await long.make().maintain();assert.equal(long.state.posts.length,0);}finally{long.db.close();}
+});
+test('a short\'s buy-stop is never sent over a long position or more shares than are short',async()=>{
+ // The position flipped long: a buy-stop would ADD to it, not protect it.
+ const flipped=await fixture({short:true});try{
+  flipped.state.positions=[{symbol:'AAPL',qty:'2',qty_available:'2',market_value:'200'}];
+  const result=await flipped.make().maintain();assert.equal(flipped.state.posts.length,0);assert.equal(result.healthy,false);
+ }finally{flipped.db.close();}
+ // Only one short share is free; another buy order already reserves the rest.
+ const reserved=await fixture({short:true});try{
+  reserved.state.orders=[{id:'other',client_order_id:'other',symbol:'AAPL',side:'buy',type:'limit',status:'new',qty:'1',filled_qty:'0',time_in_force:'day',asset_class:'us_equity',order_class:'simple',limit_price:'99.00'}];
+  reserved.state.positions[0].qty_available='-1';
+  await reserved.make().maintain();assert.equal(reserved.state.posts.length,0);
+ }finally{reserved.db.close();}
+});
+test('a broker reply that flips the short stop to a sell is not trusted',async()=>{
+ const f=await fixture({short:true});try{
+  f.state.responseChange={side:'sell'};
+  assert.equal((await f.make().maintain()).healthy,false);
+  assert.equal((await f.store.list())[0].state,'UNKNOWN');assert.equal(f.state.posts.length,1);
  }finally{f.db.close();}
 });

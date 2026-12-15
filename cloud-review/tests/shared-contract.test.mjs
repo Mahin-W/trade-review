@@ -125,7 +125,11 @@ test('every pre-POST refusal code is in the shared list, and the list is the onl
  // row blocked EVERY new proposal on the account -- with the acknowledge
  // control gated on the same list, so there was no owner exit from it either.
  // This reads live-risk.mjs so a new check cannot silently fall off the list.
- const raised=[...read('src/live-risk.mjs').matchAll(/(?:check|fail)\(\s*(?:[^,]*,\s*)?'([A-Z][A-Z0-9_]*)'/g)].map(m=>m[1]);
+ // The code is the first quoted UPPER_CASE string in the call, whatever the
+ // condition before it contains. The old pattern allowed at most one comma
+ // before the code, so INSUFFICIENT_CASH -- behind Math.min(cash,...) -- and
+ // TRANSITION_INVENTORY were never checked, and both were missing.
+ const raised=[...read('src/live-risk.mjs').matchAll(/(?:check|fail)\([^;]*?'([A-Z][A-Z0-9_]{3,})'/g)].map(m=>m[1]);
  assert.ok(raised.length>=30,'expected to find the validator refusal codes');
  for(const code of new Set(raised))
   assert.ok(contract.PREFLIGHT_REJECTIONS.includes(code),

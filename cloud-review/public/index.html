@@ -109,10 +109,10 @@
               <p class="trade-ticket-copy">Create a saved review first. Only “Approve &amp; send to Alpaca” attempts a real order.</p>
               <div class="trade-fields">
                 <div class="trade-field"><label for="trade-symbol">Symbol</label><input id="trade-symbol" maxlength="15" autocapitalize="characters" autocorrect="off" spellcheck="false" autocomplete="off" placeholder="e.g. AAPL"></div>
-                <div class="trade-field"><label for="trade-side">Side</label><select id="trade-side"><option value="">Choose…</option><option value="buy">Buy</option><option value="sell">Sell</option></select></div>
+                <div class="trade-field"><label for="trade-side">Side</label><select id="trade-side"><option value="">Choose…</option><option value="buy">Buy</option><option value="sell">Sell</option><option value="short">Short (sell borrowed shares)</option><option value="cover">Cover (buy back a short)</option></select></div>
                 <div class="trade-field"><label for="trade-qty">Shares</label><input id="trade-qty" type="text" inputmode="decimal" maxlength="20" autocomplete="off" placeholder="e.g. 0.5"></div>
                 <div class="trade-field"><label for="trade-limit">Limit price (USD)</label><input id="trade-limit" type="text" inputmode="decimal" maxlength="17" autocomplete="off" placeholder="e.g. 100.00"><div id="ticket-quote" class="ticket-quote"></div></div>
-                <div class="trade-field"><label for="trade-stop">Protective stop for a buy (USD)</label><input id="trade-stop" type="text" inputmode="decimal" maxlength="17" autocomplete="off"><p class="tiny-note">Required for new whole-share buys. Leave blank for a sell.</p></div>
+                <div class="trade-field"><label for="trade-stop">Protective stop for a buy or short (USD)</label><input id="trade-stop" type="text" inputmode="decimal" maxlength="17" autocomplete="off"><p class="tiny-note">Required for new whole-share buys (below the limit) and for every short (at least 2% above the limit). Leave blank for a sell or cover.</p></div>
                 <section id="ticket-preview" class="ticket-preview" aria-label="If this fills in full"></section>
                 <p class="trade-terms">DAY limit entry · Regular session only. Buy approval also authorizes the exact GTC stop after confirmed whole-share fills. A triggered stop becomes a market sell.</p>
               </div>
@@ -145,6 +145,11 @@
 <div id="trading-activation" class="trading-activation" hidden>
               <p>Sets maximum buying power to 1× and blocks short selling. Options trading is unavailable in Trade Review. This does not place a trade.</p>
               <button id="trading-activate" class="button button-secondary full-width" type="button" hidden disabled>Enable cash-only trading</button>
+            </div>
+<div id="shorting-settings" class="trading-activation" hidden>
+              <p id="shorting-status"></p>
+              <button id="shorting-enable" class="button button-secondary full-width" type="button" disabled>Enable shorting</button>
+              <button id="shorting-disable" class="button button-quiet full-width" type="button" hidden disabled>Turn shorting off</button>
             </div>
 <div id="claude-drafts-access" class="trading-activation" hidden>
               <p>Shares account cash, holdings and requested quotes with your connected Claude account. Claude can prepare review cards; only your explicit approval on your phone or Mac can send an order.</p>

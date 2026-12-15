@@ -1,5 +1,5 @@
 import { ReviewError } from './errors.mjs';
-import { tradeOrderAmounts, meetsMinimumBuy, validateProtectivePlan, validateProtectHolding, isProtectCard, isRestingOrder, MIN_STOP_DISTANCE_BASIS_POINTS, RESTING_MAX_DAYS, RESTING_POOL_LIMIT } from './trade-intents.mjs';
+import { tradeOrderAmounts, buysShares, meetsMinimumBuy, validateProtectivePlan, validateProtectHolding, isProtectCard, isRestingOrder, MIN_STOP_DISTANCE_BASIS_POINTS, RESTING_MAX_DAYS, RESTING_POOL_LIMIT } from './trade-intents.mjs';
 import { QUOTE_MAX_AGE_MS, SYSTEM_MAX_AGE_MS, FUTURE_SKEW_MS, ABSOLUTE_MAX_AGE_MS } from './freshness.mjs';
 
 // Server-owned classifications, never supplied by a proposal. Unknown holdings
@@ -24,6 +24,11 @@ const groups={
 const etfGroups=new Set(['diversified_equity','government_bonds','gold']);
 const assets=Object.fromEntries(Object.entries(groups).flatMap(([sector,symbols])=>symbols.split(' ').map(symbol=>[symbol,Object.freeze({sector,kind:etfGroups.has(sector)?'unleveraged_etf':'equity',leveraged:false})])));
 export const CASH_ONLY_ACTIVATION_VERSION='phone-live-v1-20261116';
+// Shorting is a separate, owner-tapped activation on top of the cash-only one.
+// Alpaca lets only a margin account short, so it moves the broker multiplier
+// from 1 to 2; this app's own gate still spends only cash on buys, so the
+// margin exists to collateralise shorts and for nothing else.
+export const SHORTING_ACTIVATION_VERSION='live-shorting-v1-20261215';
 // Turnover is a flat daily cap, not an intraday drip: initialTurnoverPercent
 // equals dailyTurnoverPercent, so the whole allowance is available as soon as
 // the pacing window opens. slicePercent is 100 to retire the per-order cap;
@@ -64,7 +69,12 @@ export const CASH_ONLY_ACTIVATION_VERSION='phone-live-v1-20261116';
 export const protectionRequiredFrom=env=>env?.AUTOMATIC_PROTECTION_ENABLED!=='false';
 export const LIVE_POLICY=Object.freeze({version:'phone-live-v6-20261126',protectionRequired:true,grossPercent:90,namePercent:35,sectorPercent:50,
  restingTurnoverPercent:30,restingMaxDays:RESTING_MAX_DAYS,restingPoolLimit:RESTING_POOL_LIMIT,
- dailyTurnoverPercent:150,initialTurnoverPercent:150,slicePercent:100,openDelayMinutes:15,closeBufferMinutes:30,minIntervalMinutes:0,
+ dailyTurnoverPercent:150,initialTurnoverPercent:150,slicePercent:100,
+ // The owner's short limits (2026-12-15): the whole short book stays within 20%
+ // of equity, and no short opens below $2,100 equity -- a cushion over the
+ // $2,000 Alpaca requires to short at all, below which margin switches off
+ // with the position still open.
+ shortGrossPercent:20,shortMinimumEquity:2100,openDelayMinutes:15,closeBufferMinutes:30,minIntervalMinutes:0,
  quoteMaxAgeMilliseconds:QUOTE_MAX_AGE_MS,systemMaxAgeMilliseconds:SYSTEM_MAX_AGE_MS,maxQuoteSpreadPercent:1,
  // A tiny leftover position can be permanently unsellable: on IEX an odd lot of
  // a high-priced name quotes several percent wide, so the 1% guard strands it.
@@ -106,6 +116,16 @@ export const WORKING_ORDER_STATES=Object.freeze(['new','accepted','partially_fil
 export const nativeProtectiveStop=order=>order?.side==='sell'
   &&['stop','stop_limit','trailing_stop'].includes(order.type)
   &&WORKING_ORDER_STATES.includes(order.status);
+// The mirror image on a short: a working BUY stop that closes the position if
+// the price rises through it. It reserves the short shares the same way a
+// sell stop reserves long ones.
+export const nativeCoverStop=order=>order?.side==='buy'
+  &&['stop','stop_limit','trailing_stop'].includes(order.type)
+  &&WORKING_ORDER_STATES.includes(order.status);
+// Easy-to-borrow only. A hard-to-borrow short needs a 100-share locate and pays
+// a daily fee, and a name can move from easy to hard overnight; refusing at
+// entry is the one point this app controls.
+export const shortableAsset=asset=>asset?.shortable===true&&asset.easy_to_borrow===true;
 const fail=(code,message,detail)=>{const error=new ReviewError(409,message);error.code=code;if(detail)error.detail=detail;throw error;};
 const check=(v,code,message,detail)=>{if(!v)fail(code,message,detail);};
 // The numbers a quote refusal was actually decided on. Without them a refusal
@@ -196,8 +216,14 @@ export function validateLiveOrderQuote(payload,quote,now,{policy=LIVE_POLICY}={}
  // priced at or through the ask would fill instantly at a price the owner never
  // meant to pay today, which is what a same-session card is for.
  if(isRestingOrder(payload)){
-  check(order.side==='buy'?price<bid:price>ask,'RESTING_MARKETABLE','A resting limit must sit away from the current quote; use a same-session order to trade at the current price.');
- }else check(order.side==='buy'?ask<=price:bid>=price,'PRICE_MOVED','The current quote is outside the reviewed price limit.',`limit ${money(price)} ${order.side==='buy'?'ask':'bid'} ${money(order.side==='buy'?ask:bid)}`);
+  check(buysShares(order.side)?price<bid:price>ask,'RESTING_MARKETABLE','A resting limit must sit away from the current quote; use a same-session order to trade at the current price.');
+ }else check(buysShares(order.side)?ask<=price:bid>=price,'PRICE_MOVED','The current quote is outside the reviewed price limit.',`limit ${money(price)} ${buysShares(order.side)?'ask':'bid'} ${money(buysShares(order.side)?ask:bid)}`);
+ if(order.side==='short'){
+  // Always required, whatever the long policy says, and it must not already be
+  // triggered: a buy-stop at or below the ask would cover the instant it landed.
+  try{validateProtectivePlan(payload);}catch{fail('PROTECTION_REQUIRED','A short requires whole shares and an exact reviewed GTC buy-stop.');}
+  check(Number(payload.protection.stopPrice)>ask,'PROTECTION_PRICE','The reviewed buy-stop must be above the current ask.');
+ }
  if(order.side==='buy'){
   // A stop that IS offered is still checked exactly as before, whether or not
   // policy demands one: an unhedged account is the owner's choice, a stop
@@ -214,9 +240,23 @@ export function cashOnlyConfiguration(config){
  return config?.max_margin_multiplier==='1'&&config.no_shorting===true&&
   (!Object.hasOwn(config,'max_options_trading_level')||config.max_options_trading_level===0);
 }
-export function eligibleLiveAccount(account){
+export function shortingConfiguration(config){
+ return config?.max_margin_multiplier==='2'&&config.no_shorting===false&&
+  (!Object.hasOwn(config,'max_options_trading_level')||config.max_options_trading_level===0);
+}
+/** Which broker settings this app will trade under. Cash-only always; the 2x
+ * shorting configuration only once the owner has activated shorting here --
+ * a multiplier somebody raised elsewhere is still refused. */
+export function accountSetupAccepted(config,{shortingActive=false}={}){
+ return cashOnlyConfiguration(config)||(shortingActive===true&&shortingConfiguration(config));
+}
+export function eligibleLiveAccount(account,{shortingActive=false}={}){
  const money=value=>typeof value==='string'&&/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)&&Number.isFinite(Number(value));
- return account?.status==='ACTIVE'&&account.currency==='USD'&&account.trading_blocked===false&&account.account_blocked===false&&account.trade_suspended_by_user===false&&money(account.short_market_value)&&Number(account.short_market_value)===0&&money(account.cash)&&Number(account.cash)>=0;
+ // Alpaca reports short exposure as a NEGATIVE market value. Any short is
+ // refused until shorting is activated; after that only the sign is checked
+ // here, and the size is the short book limit's job.
+ const short=money(account?.short_market_value)?Number(account.short_market_value):NaN;
+ return account?.status==='ACTIVE'&&account.currency==='USD'&&account.trading_blocked===false&&account.account_blocked===false&&account.trade_suspended_by_user===false&&(short===0||(shortingActive===true&&short<0))&&money(account.cash)&&Number(account.cash)>=0;
 }
 export function easternParts(value){
  const values=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(value).filter(p=>p.type!=='literal').map(p=>[p.type,p.value]));
@@ -267,15 +307,16 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  check(s.coherent===true&&s.writerVerified===true,'INCOHERENT_SNAPSHOT','The account snapshot or exclusive writer could not be verified.');
  fresh(s.capturedAt,now,'Account snapshot');fresh(s.clock?.timestamp,now,'Market clock');
  check(s.clock.is_open===true,'MARKET_CLOSED','The regular market session is closed.');
- check(cashOnlyConfiguration(s.configuration),'CASH_ONLY_SETUP','Cash-only account settings must be enabled first.');
- check(eligibleLiveAccount(a),'ACCOUNT_BLOCKED','The account is blocked, has a cash debit, or contains a short position.');
+ const shortingActive=s.shortingActive===true;
+ check(accountSetupAccepted(s.configuration,{shortingActive}),'CASH_ONLY_SETUP','Cash-only account settings must be enabled first.');
+ check(eligibleLiveAccount(a,{shortingActive}),'ACCOUNT_BLOCKED','The account is blocked, has a cash debit, or contains a short position.');
  const equity=n(a.equity,'Account equity',{positive:true}),cash=n(a.cash,'Available cash'),nonMarginCapacity=n(a.non_marginable_buying_power,'Non-margin buying capacity');
  const amount=tradeOrderAmounts(o),notional=amount.notional,qty=amount.qty;
  for(const flag of ['suspend_trade','closing_transactions_only'])check(!Object.hasOwn(s.configuration,flag)||typeof s.configuration[flag]==='boolean','INVALID_DATA','Account trading restriction is invalid.');
  check(s.configuration.suspend_trade!==true,'TRADING_SUSPENDED','The account configuration suspends new orders.');
- // This policy permits no shorts, so only a sell can close a position. The
- // available-share checks below still require that sell to be fully covered.
- check(s.configuration.closing_transactions_only!==true||o.side==='sell','CLOSING_ONLY','The account is restricted to closing existing positions.');
+ // A sell closes a long and a cover closes a short; nothing else may trade on
+ // a closing-only account. The share checks below still bound both.
+ check(s.configuration.closing_transactions_only!==true||o.side==='sell'||o.side==='cover','CLOSING_ONLY','The account is restricted to closing existing positions.');
  // A resting order is submitted during a session like any other, but it is only
  // admissible while the expiry the owner approved is still ahead of it.
  const resting=isRestingOrder(intent.payload);
@@ -307,12 +348,12 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  // 'held' is admissible only for an exit pair, whose take-profit parent waits
  // in that state by design. A resting or native order in 'held' is unexplained.
  const working=[...WORKING_ORDER_STATES];
+ const heldShort=new Set(s.positions.filter(p=>typeof p?.qty==='string'&&p.qty.startsWith('-')&&Number(p.qty)<0).map(p=>p.symbol));
  for(const order of s.orders){
   const named=typeof order.client_order_id==='string';
   const resting=order.type==='limit'&&named&&reviewedResting.has(order.client_order_id)&&working.includes(order.status);
   const exitPair=order.side==='sell'&&order.order_class==='oco'&&named&&reviewedExits.has(order.client_order_id)&&[...working,'held'].includes(order.status);
   const native=nativeProtectiveStop(order);
-  check(resting||exitPair||native,'EXTERNAL_ORDER','An existing order must be resolved before another trade.');
   // A native protective stop reserves only its own shares. Alpaca reports what
   // is left as qty_available, INSUFFICIENT_SHARES below bounds the order by
   // exactly that, and the account configuration refuses short sales outright --
@@ -322,35 +363,67 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
   // later session with no fresh quote or risk recheck, so their reservation is
   // not something a second card may trade against. A BUY still never joins any
   // open order on the name.
-  const freeRemainderSell=native&&o.side==='sell';
-  check(order.symbol!==o.symbol||freeRemainderSell,'PROTECTED_POSITION','An existing order already reserves this position; manage it in Alpaca before selling or adding.');
+  // A short's buy-stop is the same broker-managed protection seen from the
+  // other side, and a cover of the free remainder beside it is the mirror case.
+  // Only on a symbol actually held short, and only once shorting is active.
+  // Anywhere else a working buy-stop is an ENTRY order in disguise, buying
+  // into strength, and it stays an unexplained order.
+  const coverStop=shortingActive&&nativeCoverStop(order)&&heldShort.has(order.symbol);
+  check(resting||exitPair||native||coverStop,'EXTERNAL_ORDER','An existing order must be resolved before another trade.');
+  const freeRemainderSell=native&&o.side==='sell',freeRemainderCover=coverStop&&o.side==='cover';
+  check(order.symbol!==o.symbol||freeRemainderSell||freeRemainderCover,'PROTECTED_POSITION','An existing order already reserves this position; manage it in Alpaca before selling or adding.');
  }
- let gross=0,unknown=0;const sectors=new Map(),positions=new Map();
+ // Long gross, sectors and names count long holdings only; a short is
+ // measured on its own, as shortExposure, against its own limit. Alpaca reports
+ // a short with negative quantity and negative market value.
+ let gross=0,unknown=0,shortExposure=0;const sectors=new Map(),positions=new Map();
  for(const p of s.positions){
   check(typeof p.symbol==='string'&&!positions.has(p.symbol),'INVALID_DATA','Duplicate or invalid holding.');
-  const held=n(p.qty,'Held shares'),available=n(p.qty_available,'Available shares'),value=n(p.market_value,'Position value');
-  check(available<=held,'INVALID_DATA','Available shares exceed holdings.');
-  positions.set(p.symbol,{held,available,value});gross+=value;
+  const held=n(p.qty,'Held shares',{signed:true}),available=n(p.qty_available,'Available shares',{signed:true}),value=n(p.market_value,'Position value',{signed:true});
+  check(Math.abs(available)<=Math.abs(held)&&(available===0||Math.sign(available)===Math.sign(held)),'INVALID_DATA','Available shares exceed holdings.');
+  check(held>=0||shortingActive,'ACCOUNT_BLOCKED','The account contains a short position.');
+  positions.set(p.symbol,{held,available,value});
+  if(held<0){shortExposure+=Math.abs(value);continue;}
+  gross+=value;
   const sector=policy.allowedAssets[p.symbol]?.sector;
   if(sector)sectors.set(sector,(sectors.get(sector)||0)+value);else unknown+=value;
  }
+ const position=positions.get(o.symbol),buffer=Math.max(5,equity*.005);
  if(o.side==='buy'){
+  check(!(position?.held<0),'SHORT_POSITION','This symbol is held short; buy it back with a cover instead.');
   if(policy.transition)check(!policy.transition.inventory.some(row=>row.symbol===o.symbol),'TRANSITION_ORIGINAL_BUY','Original transition inventory cannot be repurchased during the transition.');
   // Gating buys on coverage is only coherent while something is maintaining
   // coverage. With protection off every holding reads as a gap, so this would
   // block every buy for ever -- the nine-day NEE deadlock on every symbol.
   if(policy.protectionRequired!==false)check(s.protectionReady!==false,'PROTECTION_UNRESOLVED','Existing reviewed protection is unresolved.');
   check(meetsMinimumBuy(o),'MINIMUM_BUY','Buy orders must have at least one dollar of reviewed notional value.');
-  const buffer=Math.max(5,equity*.005);
-  check(notional<=Math.floor(Math.min(cash,nonMarginCapacity)*100)/100-buffer,'INSUFFICIENT_CASH','The order exceeds available cash after reservations and the cash buffer.');
+  // Short-sale proceeds land in cash but are owed back, so a long may not
+  // spend them: that would be buying stock with borrowed money.
+  check(notional<=Math.floor(Math.min(cash-shortExposure,nonMarginCapacity)*100)/100-buffer,'INSUFFICIENT_CASH','The order exceeds available cash after reservations and the cash buffer.');
   check(gross+notional<=equity*policy.grossPercent/100,'GROSS_LIMIT',`The order would exceed the ${policy.grossPercent}% stock exposure limit.`);
   check((positions.get(o.symbol)?.value||0)+notional<=equity*policy.namePercent/100,'NAME_LIMIT',`The order would exceed the ${policy.namePercent}% per-name limit.`);
   check((sectors.get(meta.sector)||0)+unknown+notional<=equity*policy.sectorPercent/100,'SECTOR_LIMIT',`The order would exceed the ${policy.sectorPercent}% sector limit, including unclassified holdings.`);
+ }else if(o.side==='short'){
+  check(shortingActive&&shortingConfiguration(s.configuration)&&a.shorting_enabled===true,'SHORTING_DISABLED','Shorting is not activated on this account.');
+  check(equity>=policy.shortMinimumEquity,'SHORT_EQUITY',`No new short below $${policy.shortMinimumEquity} equity.`);
+  check(shortableAsset(s.asset),'NOT_SHORTABLE','This symbol is not easy to borrow at Alpaca.');
+  check(!(position?.held>0),'LONG_POSITION','This symbol is held long; sell it before shorting.');
+  // A new short is refused while any earlier short's buy-stop is unresolved:
+  // that stop is the only thing capping a loss with no floor.
+  check(s.shortProtectionReady!==false,'PROTECTION_UNRESOLVED','An existing short is not confirmed protected.');
+  check(shortExposure+notional<=equity*policy.shortGrossPercent/100,'SHORT_LIMIT',`The short would exceed the ${policy.shortGrossPercent}% short book limit.`);
+ }else if(o.side==='cover'){
+  check(position?.held<0,'NO_SHORT_POSITION','This symbol is not held short.');
+  // Shares a working buy-stop already reserves are not free to cover: two
+  // closing orders for the same shares would buy back more than is short.
+  let reserved=0;for(const order of s.orders)if(order.symbol===o.symbol&&order.side==='buy'&&WORKING_ORDER_STATES.includes(order.status))reserved+=Math.max(0,n(order.qty,'Order quantity')-n(order.filled_qty,'Filled quantity'));
+  check(qty<=Math.abs(position.held)-reserved,'INSUFFICIENT_SHARES','The cover exceeds the short shares not already reserved by its stop.');
+  check(notional<=Math.floor(cash*100)/100-buffer,'INSUFFICIENT_CASH','The cover exceeds available cash after the cash buffer.');
  }else{
   if(policy.transition){
    check(transitionInventoryAllows(policy,o.symbol,s.positions.find(row=>row.symbol===o.symbol)?.qty),'TRANSITION_INVENTORY','Only verified remaining initial transition inventory may be sold.');
   }
-  check(qty<=(positions.get(o.symbol)?.available||0),'INSUFFICIENT_SHARES','The sell exceeds available shares; reserved shares and short sales are blocked.');
+  check(qty<=(position?.held>0?position.available:0),'INSUFFICIENT_SHARES','The sell exceeds available shares; reserved shares and short sales are blocked.');
  }
  // There is deliberately no day-trade count here. FINRA retired the
  // pattern-day-trader rule on 2026-06-04 and Alpaca removed pattern_day_trader
@@ -376,6 +449,6 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
   }
  }else if(pacing.pacedByTurnover!==false)check(notional<=allowance.remaining,'TURNOVER_LIMIT','The order exceeds the turnover allowance released so far today.');
  check(notional<=allowance.sliceMaximum,'SLICE_LIMIT',`The order exceeds the ${policy.slicePercent}% per-order pacing limit.`);
- return {reservedCash:o.side==='buy'?notional:0,remainingQty:qty,
+ return {reservedCash:buysShares(o.side)?notional:0,remainingQty:qty,
   validUntil:Math.min(Math.min(Date.parse(s.capturedAt),Date.parse(s.clock.timestamp))+(policy.systemMaxAgeMilliseconds??SYSTEM_MAX_AGE_MS),Date.parse(s.quote.t)+(policy.quoteMaxAgeMilliseconds??QUOTE_MAX_AGE_MS),Date.parse(s.clock.next_close)-policy.closeBufferMinutes*60000,policy.transition?Date.parse(policy.transition.expiresAt):Infinity)};
 }

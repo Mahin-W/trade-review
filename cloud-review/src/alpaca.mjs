@@ -86,7 +86,9 @@ function configurationResponse(value,write=false) {
   // Some live accounts omit this optional field even after a configuration
   // update. Absence does not prove options permissions are disabled. The
   // execution policy independently restricts accepted assets to US equities.
-  if(write)responseCheck(value.no_shorting===true&&value.max_margin_multiplier==='1'&&
+  if(write==='shorting')responseCheck(value.no_shorting===false&&value.max_margin_multiplier==='2'&&
+    (!own(value,'max_options_trading_level')||value.max_options_trading_level===0),true);
+  else if(write)responseCheck(value.no_shorting===true&&value.max_margin_multiplier==='1'&&
     (!own(value,'max_options_trading_level')||value.max_options_trading_level===0),true);
   return value;
 }
@@ -124,7 +126,9 @@ function limitOrder(input) {
 function protectiveStop(input) {
   const keys=['client_order_id','symbol','side','qty','stop_price','type','time_in_force','extended_hours'];
   if(!object(input)||keys.some(key=>!own(input,key))||Object.keys(input).some(key=>!keys.includes(key))||
-    !CLIENT_ID.test(input.client_order_id)||!SYMBOL.test(input.symbol)||input.side!=='sell'||
+    // 'buy' is a short's protective stop: it closes the short if the price
+    // rises through it. The order is otherwise identical in every term.
+    !CLIENT_ID.test(input.client_order_id)||!SYMBOL.test(input.symbol)||!['sell','buy'].includes(input.side)||
     typeof input.qty!=='string'||!/^[1-9]\d{0,8}$/.test(input.qty)||
     typeof input.stop_price!=='string'||!decimal(input.stop_price)||Number(input.stop_price)<=0||Number(input.stop_price)>1e9||
     (input.stop_price.split('.')[1]?.length??0)>(Number(input.stop_price)>=1?2:4)||
@@ -239,6 +243,17 @@ export function createAlpacaClient({keyId,secretKey,mode,expectedAccountId,allow
       if(current.max_options_trading_level>0)body.max_options_trading_level=0;
       return configurationResponse(await request('/v2/account/configurations',{method:'PATCH',body}),true);
     },
+    // The only other configuration writer, and the same shape: no caller-supplied
+    // settings, one fixed body, no retry. Reached only from the owner's own
+    // "Enable shorting" tap. Options stay off exactly as under cash-only.
+    async setShortingConfiguration(...args){
+      if(args.length)throw invalid();
+      if(mode==='live'&&!allowLiveSubmission)throw new AlpacaError('LIVE_EXECUTION_DISABLED',{outcome:'NOT_SUBMITTED'});
+      const current=configurationResponse(await request('/v2/account/configurations'));
+      const body={max_margin_multiplier:'2',no_shorting:false};
+      if(current.max_options_trading_level>0)body.max_options_trading_level=0;
+      return configurationResponse(await request('/v2/account/configurations',{method:'PATCH',body}),'shorting');
+    },
     async getClock(){
       const value=await request('/v2/clock');
       responseCheck(object(value)&&typeof value.is_open==='boolean'&&instant(value.timestamp)&&instant(value.next_open)&&instant(value.next_close));
@@ -335,7 +350,7 @@ export function createAlpacaClient({keyId,secretKey,mode,expectedAccountId,allow
     async submitProtectiveStop(input){
       if(mode==='live'&&!allowLiveSubmission)throw new AlpacaError('LIVE_EXECUTION_DISABLED',{outcome:'NOT_SUBMITTED'});
       const body=protectiveStop(input),result=orderResponse(await request('/v2/orders',{body}),true);
-      responseCheck(result.client_order_id===body.client_order_id&&result.symbol===body.symbol&&result.side==='sell'&&
+      responseCheck(result.client_order_id===body.client_order_id&&result.symbol===body.symbol&&result.side===body.side&&
         sameDecimal(result.qty,body.qty)&&sameDecimal(result.stop_price,body.stop_price)&&result.type==='stop'&&
         result.time_in_force==='gtc'&&result.extended_hours===false,true);
       return result;

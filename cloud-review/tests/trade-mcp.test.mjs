@@ -404,6 +404,24 @@ test('a buy carrying its own stop is refused while the account runs unhedged',as
  assert.equal(f.creates,1,'the unprotected buy goes through');
 });
 
+test('a short is the exception: it must carry its buy-stop even while longs run unhedged',async t=>{
+ // The unhedged decision was made for longs, whose worst case is zero. A
+ // short's is not, so its stop is mandatory and the refusal above must not
+ // strip it -- and a short without one must not get through either.
+ const f=fixture(t,{env:{AUTOMATIC_PROTECTION_ENABLED:'false'}});await f.enable();
+ const order={...payload().order,side:'short',qty:'2'};
+ const bare=await f.invoke('create_trade_proposal',{requestKey:'short-bare-1',payload:{...payload(),order}});
+ assert.equal(bare.result.isError,true,JSON.stringify(bare));
+ assert.equal(f.creates,0,'a short without its stop never reaches the journal');
+ const limit=Number(order.limitPrice),stopPrice=(Math.ceil(limit*1.03*100)/100).toFixed(2);
+ const covered=await f.invoke('create_trade_proposal',{requestKey:'short-stop-1',payload:{...payload(),order,protection:{type:'stop',stopPrice,timeInForce:'gtc',extendedHours:false}}});
+ assert.equal(covered.result.isError,false,JSON.stringify(covered));
+ assert.equal(f.creates,1,'the protected short goes through');
+ // A cover is a closing buy and carries no stop, like a sell.
+ const cover=await f.invoke('create_trade_proposal',{requestKey:'cover-stop-1',payload:{...payload(),order:{...order,side:'cover'},protection:{type:'stop',stopPrice,timeInForce:'gtc',extendedHours:false}}});
+ assert.equal(cover.result.isError,true,JSON.stringify(cover));
+});
+
 test('a buy may still carry a stop while protection is mandated',async t=>{
  // The refusal must key off the flag, not the field: with a mandate in force a
  // buy is REQUIRED to carry one, so a blanket ban would block all buying.

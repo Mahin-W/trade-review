@@ -1,4 +1,4 @@
-import { hashTradeIntent, tradeClientOrderIdFor, tradeOrderAmounts, filledNotionalCents, validateProtectivePlan, isProtectCard, isRestingOrder } from './trade-intents.mjs';
+import { hashTradeIntent, tradeClientOrderIdFor, tradeOrderAmounts, filledNotionalCents, validateProtectivePlan, isProtectCard, isRestingOrder, brokerSide, buysShares } from './trade-intents.mjs';
 import { validateContextEvidence, supportedLiveReviewDuration } from './context-proof.mjs';
 import { localPreflightRejection } from '../public/review-contract.js';
 
@@ -42,7 +42,7 @@ function outcome(order, intent, clientOrderId) {
   const approved = intent.payload.order;
   requireThat(order && typeof order === 'object' && order.client_order_id === clientOrderId &&
     typeof order.id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(order.id) &&
-    order.symbol === approved.symbol && order.side === approved.side && order.asset_class === 'us_equity' &&
+    order.symbol === approved.symbol && order.side === brokerSide(approved.side) && order.asset_class === 'us_equity' &&
     (intent.brokerOrderId == null || intent.brokerOrderId === order.id) &&
     ['simple', ''].includes(order.order_class) && order.type === 'limit' && order.time_in_force === approved.timeInForce &&
     order.extended_hours === false && (order.legs == null || (Array.isArray(order.legs) && order.legs.length === 0)) &&
@@ -59,7 +59,7 @@ function outcome(order, intent, clientOrderId) {
   requireThat(BROKER_ACTIVE.has(order.status) || BROKER_TERMINAL.has(order.status), 'UNRESOLVED_ORDER');
   if (amounts.filledQty > 0) {
     const average = decimal(order.filled_avg_price), limit = decimal(approved.limitPrice);
-    requireThat(average > 0n && (approved.side === 'buy' ? average <= limit : average >= limit), 'BROKER_MISMATCH');
+    requireThat(average > 0n && (buysShares(approved.side) ? average <= limit : average >= limit), 'BROKER_MISMATCH');
   }
   if (order.status === 'filled') requireThat(amounts.filledQty === amounts.qty, 'BROKER_MISMATCH');
   if (order.status === 'partially_filled') requireThat(amounts.filledQty > 0 && amounts.filledQty < amounts.qty, 'BROKER_MISMATCH');
@@ -183,7 +183,7 @@ export function createLiveExecutionEngine({ store, broker, accountId, policyVers
       const order = intent.payload.order;
       let response;
       try {
-        response = await broker.submitLimitOrder({ symbol: order.symbol, side: order.side, qty: order.qty,
+        response = await broker.submitLimitOrder({ symbol: order.symbol, side: brokerSide(order.side), qty: order.qty,
           limit_price: order.limitPrice, type: 'limit', time_in_force: order.timeInForce, extended_hours: false, client_order_id: clientOrderId });
       } catch (error) {
         if (error?.outcome === 'REJECTED' || error?.outcome === 'NOT_SUBMITTED') return rejected(intent, clientOrderId, 'BROKER_REJECTED');

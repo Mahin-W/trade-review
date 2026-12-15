@@ -104,7 +104,13 @@ export const PREFLIGHT_REJECTIONS = Object.freeze([
   'MINIMUM_BUY','NAME_LIMIT','PACING_UNAVAILABLE','PACING_WAIT','PACING_WINDOW','POLICY_CHANGED','PRICE_MOVED',
   'PROTECTED_POSITION','PROTECTION_PRICE','PROTECTION_REQUIRED','PROTECTION_UNRESOLVED','RESTING_EXPIRED',
   'RESTING_EXPIRY_UNVERIFIED','RESTING_MARKETABLE','RESTING_TURNOVER_LIMIT','SECTOR_LIMIT','SLICE_LIMIT','STALE_DATA',
-  'TRADING_SUSPENDED','TRANSITION_ORIGINAL_BUY','TURNOVER_LIMIT','WIDE_QUOTE','WRONG_ACCOUNT']);
+  'TRADING_SUSPENDED','TRANSITION_ORIGINAL_BUY','TURNOVER_LIMIT','WIDE_QUOTE','WRONG_ACCOUNT',
+  // Both were raised before the POST all along, but the guard's regex skipped
+  // any check whose condition held a comma -- Math.min(cash,...) -- so a buy
+  // refused for cash would have been audited as a missing broker order.
+  'INSUFFICIENT_CASH','TRANSITION_INVENTORY',
+  // Short-side refusals, all decided before the POST.
+  'LONG_POSITION','NO_SHORT_POSITION','NOT_SHORTABLE','SHORT_EQUITY','SHORT_LIMIT','SHORT_POSITION','SHORTING_DISABLED']);
 // A refusal that provably never reached the broker: a pre-POST reason AND no
 // trace of a dispatch or a fill. Both halves are required. The browser kept a
 // looser copy of the structural half as well; this is the one definition.

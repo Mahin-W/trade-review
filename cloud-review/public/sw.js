@@ -32,11 +32,11 @@ const safeSymbol = /^[A-Z][A-Z0-9.-]{0,14}$/, safeQty = /^(?:0|[1-9]\d*)(?:\.\d{
 // or holding. Anything unrecognised falls back to the generic wording.
 function proposalBody(payload){
   const symbol=payload.tradeSymbol, side=payload.tradeSide, qty=payload.tradeQty;
-  if(typeof symbol!=='string'||!safeSymbol.test(symbol)||!['buy','sell'].includes(side)
+  if(typeof symbol!=='string'||!safeSymbol.test(symbol)||!['buy','sell','short','cover'].includes(side)
     ||typeof qty!=='string'||qty.length>24||!safeQty.test(qty)||!(Number(qty)>0)){
     return 'A trade is ready for review. Your explicit approval is required before submission.';
   }
-  return `${side==='buy'?'Buy':'Sell'} ${qty} ${symbol} is ready for review. Your explicit approval is required before submission.`;
+  return `${{buy:'Buy',sell:'Sell',short:'Short',cover:'Cover'}[side]} ${qty} ${symbol} is ready for review. Your explicit approval is required before submission.`;
 }
 let pushTail=Promise.resolve();
 async function currentTradeNotice(id,incoming,protective=false,proposal='A trade is ready for review. Your explicit approval is required before submission.') {

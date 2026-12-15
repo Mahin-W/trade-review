@@ -95,7 +95,7 @@ function notify(text, error = false) {
 }
 
 const activationStages = new Set(['PREFLIGHT', 'CONFIGURATION_WRITE', 'VERIFY', 'PERSIST', 'STATUS']);
-const activationCodes = new Set(['BROKER_REJECTED', 'INVALID_RESPONSE', 'TIMEOUT', 'TRANSPORT_ERROR', 'REDIRECT_BLOCKED', 'ACCOUNT_MISMATCH', 'DEPLOYMENT_GATE', 'ACCOUNT_INELIGIBLE', 'CASH_ONLY_NOT_CONFIRMED', 'NOT_CONFIGURED', 'CLOCK_UNAVAILABLE', 'UNAVAILABLE']);
+const activationCodes = new Set(['BROKER_REJECTED', 'INVALID_RESPONSE', 'TIMEOUT', 'TRANSPORT_ERROR', 'REDIRECT_BLOCKED', 'ACCOUNT_MISMATCH', 'DEPLOYMENT_GATE', 'ACCOUNT_INELIGIBLE', 'CASH_ONLY_NOT_CONFIRMED', 'SHORTING_NOT_CONFIRMED', 'SHORT_EQUITY', 'ACTIVATION_REQUIRED', 'NOT_CONFIGURED', 'CLOCK_UNAVAILABLE', 'UNAVAILABLE']);
 const errorHTTPStatus = value => Number.isInteger(value) && value >= 400 && value <= 599;
 function safeActivationDiagnostic(value) {
   if (!value || Array.isArray(value) || !activationStages.has(value.stage) || !activationCodes.has(value.code)
@@ -106,7 +106,7 @@ function safeActivationDiagnostic(value) {
 async function api(path, body) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
-  const activation = path === '/api/trading/activate';
+  const activation = path === '/api/trading/activate' || path === '/api/trading/enable-shorting';
   const claudeAccess = path === '/api/trading/claude-access';
   const safeMutation = activation || claudeAccess;
   const mutationFailure = activation ? 'Account setting changes could not be confirmed.' : 'Claude access could not be confirmed.';
@@ -458,7 +458,13 @@ function validHolding(p){
     &&p.acquiredAt===null&&['alpaca_position','alpaca_regular_close_iex','regular_close_unavailable'].includes(p.markSource)&&validTimestamp(p.markObservedAt)&&(p.markTimestamp===null||validTimestamp(p.markTimestamp))&&p.markIsExecutable===false
     &&(p.markSource!=='alpaca_position'||p.markTimestamp===null)
     &&(p.markSource!=='regular_close_unavailable'||p.markTimestamp===null&&p.currentPrice===null&&p.marketValue===null&&p.unrealizedPl===null)
-    &&typeof p.canPrepareSell==='boolean'&&Array.isArray(p.sellBlockers)&&p.sellBlockers.length<=20&&p.sellBlockers.every(code=>typeof code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(code));
+    &&typeof p.canPrepareSell==='boolean'&&Array.isArray(p.sellBlockers)&&p.sellBlockers.length<=20&&p.sellBlockers.every(code=>typeof code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(code))
+    // Optional so an older server still validates. A short must say so
+    // consistently: negative shares, side short, and no Sell offered.
+    &&(p.side===undefined||(['long','short'].includes(p.side)&&(p.side==='short')===(Number(p.qty)<0)&&(p.side!=='short'||!p.canPrepareSell)))
+    &&(p.canPrepareCover===undefined||(typeof p.canPrepareCover==='boolean'&&Array.isArray(p.coverBlockers)&&p.coverBlockers.length<=20&&p.coverBlockers.every(code=>typeof code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(code))
+      &&(p.coverAvailableQty===null||(typeof p.coverAvailableQty==='string'&&/^(?:0|[1-9]\d{0,8})$/.test(p.coverAvailableQty)))
+      &&(!p.canPrepareCover||(p.side==='short'&&/^[1-9]\d*$/.test(p.coverAvailableQty??'')&&Number(p.coverAvailableQty)<=Math.abs(Number(p.qty))))));
 }
 function holdingsCurrent(){
   const age=Date.now()-Date.parse(state.broker?.checkedAt);
@@ -1493,16 +1499,26 @@ function renderHoldings(){
     if(!stopCell.children.length)stopCell.append(element('span','holding-stop-badge','Stop unknown'));
     row.append(stopCell);
     const actCell=element('td','col-act');
+    if(position.side==='short'){
+      const cover=element('button','button button-secondary','Cover');cover.type='button';cover.dataset.coverSymbol=position.symbol;
+      cover.disabled=!current||!position.canPrepareCover||!tradeAvailable()||state.busy||state.loading||state.authBusy;
+      cover.title=position.canPrepareCover?'':'The short shares are reserved by an open order or this holding cannot be covered now.';
+      cover.addEventListener('click',()=>void prepareHoldingSell(position.symbol,'cover'));
+      actCell.append(cover);
+    }else{
     const sell=element('button','button button-secondary','Sell');sell.type='button';sell.dataset.sellSymbol=position.symbol;
     sell.disabled=!current||!position.canPrepareSell||!tradeAvailable()||state.busy||state.loading||state.authBusy;
     sell.title=position.sellBlockers.length?'Some shares are reserved or this holding is not eligible for a new sell review.':'';
     sell.addEventListener('click',()=>void prepareHoldingSell(position.symbol));
-    actCell.append(sell);row.append(actCell);
+    actCell.append(sell);
+    }
+    row.append(actCell);
     body.append(row);
   }
   wrap.append(table);list.append(wrap);
 }
-async function prepareHoldingSell(symbol){
+async function prepareHoldingSell(symbol,side='sell'){
+  const covering=side==='cover';
   if(!holdingsCurrent()||!tradeAvailable()||state.busy||state.loading||state.authBusy)return;
   if(tradeFields.some(field=>$('trade-'+field).value.trim())){goTo('proposals');$('trade-ticket').open=true;notify('Your unsaved ticket is still here. Clear it before preparing a different order.',true);return;}
   const generation=connectivityGeneration;
@@ -1512,11 +1528,13 @@ async function prepareHoldingSell(symbol){
     if(generation!==connectivityGeneration||!state.auth?.authenticated||state.offline)throw new Error('Connection or sign-in changed. Refresh before preparing a sell.');
     if(!validBrokerSnapshot(snapshot)||!Array.isArray(snapshot.positions))throw new Error('Holdings could not be verified. No sell ticket was prepared.');
     state.broker=snapshot;state.brokerError='';const position=snapshot.positions.find(p=>p.symbol===symbol);
-    if(!holdingsCurrent()||!position?.canPrepareSell||!tradeQuantity(position.qtyAvailable))throw new Error('Available shares could not be verified for this sell. Refresh and check existing orders.');
+    const qty=covering?position?.coverAvailableQty:position?.qtyAvailable;
+    if(!holdingsCurrent()||!(covering?position?.canPrepareCover===true&&position.side==='short':position?.canPrepareSell)||!tradeQuantity(qty))throw new Error(`Available shares could not be verified for this ${covering?'cover':'sell'}. Refresh and check existing orders.`);
     if(tradeFields.some(field=>$('trade-'+field).value.trim()))throw new Error('Your ticket changed while holdings refreshed. Its contents were preserved.');
-    $('trade-symbol').value=symbol;$('trade-side').value='sell';$('trade-qty').value=position.qtyAvailable;
+    $('trade-symbol').value=symbol;$('trade-side').value=covering?'cover':'sell';$('trade-qty').value=qty;
     goTo('proposals');$('trade-ticket').open=true;$('trade-limit').focus();
-    notify('Sell ticket prepared from current available shares. Enter your minimum sale price and review the terms. No order has been sent.');
+    notify(covering?'Cover ticket prepared from the short shares not already reserved by its stop. Enter the most you will pay per share and review the terms. No order has been sent.'
+      :'Sell ticket prepared from current available shares. Enter your minimum sale price and review the terms. No order has been sent.');
   } catch(error) { notify(error.message,true); }
   finally { state.busy=false;render(); }
 }
@@ -1888,6 +1906,16 @@ function validTransition(value){
 }
 function currentTradingPolicy(){return !state.trading?.transition||Date.now()<Date.parse(state.trading.transition.expiresAt);}
 
+// Shorting state is four booleans and the two owner limits. Absent on an older
+// server; anything else malformed hides trading rather than guess.
+function validShortingStatus(value) {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && ['activated', 'brokerEnabled', 'configured', 'enabled'].every(key => typeof value[key] === 'boolean')
+    && Number.isFinite(value.grossPercent) && value.grossPercent > 0 && value.grossPercent <= 100
+    && Number.isFinite(value.minimumEquity) && value.minimumEquity >= 2000
+    && (!value.enabled || (value.activated && value.brokerEnabled && value.configured));
+}
+
 function validTrading(value) {
   return value && typeof value.configured === 'boolean' && typeof value.enabled === 'boolean' && value.mode === 'live'
     && boundedText(value.accountLabel, 120) && boundedText(value.policyVersion, 100)
@@ -1895,6 +1923,7 @@ function validTrading(value) {
     && withinTurnoverCeiling(value.limits?.dailyTurnoverPercent)
     && ['slicePercent','minIntervalMinutes'].every(k=>value.limits?.[k]===undefined||(Number.isFinite(value.limits[k])&&(k==='minIntervalMinutes'?value.limits[k]>=0:value.limits[k]>0)&&value.limits[k]<=100))
     && typeof value.requiresCashOnlyActivation === 'boolean'
+    && (value.shorting === undefined || validShortingStatus(value.shorting))
     && (value.claudeDraftsEnabled === undefined || typeof value.claudeDraftsEnabled === 'boolean')
     && ['paused','monitoringReady','executionDiscrepancy','protectionReady'].every(key=>value[key]===undefined||typeof value[key]==='boolean')
     && (value.unresolvedProtection===undefined||healthCount(value.unresolvedProtection))
@@ -1927,6 +1956,13 @@ function validReviewedText(payload) {
     && payload.sources.every(source => source && boundedText(source.title, 160) && boundedText(source.url, 2048) && safeSourceURL(source.url)
       && (source.publishedAt === undefined || validTimestamp(source.publishedAt)));
 }
+// A short sells shares the account does not own; a cover buys them back. For
+// prices and cash a cover behaves like a buy and a short like a sell.
+const SIDE_LABELS={buy:'Buy',sell:'Sell',short:'Short',cover:'Cover'};
+const sideLabel=side=>SIDE_LABELS[side]??'Order';
+const buysShares=side=>side==='buy'||side==='cover';
+const isShortSide=side=>side==='short'||side==='cover';
+
 function validTradePayload(payload) {
   // A card is one kind or the other. A protect card carrying an order, or an
   // order card carrying a protect block, is rejected rather than read as
@@ -1937,9 +1973,13 @@ function validTradePayload(payload) {
   }
   const order = payload?.order;
   return order && typeof order.symbol === 'string' && /^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol)
-    && ['buy', 'sell'].includes(order.side) && tradeQuantity(order.qty) && tradePrice(order.limitPrice)
+    && ['buy', 'sell', 'short', 'cover'].includes(order.side) && tradeQuantity(order.qty) && tradePrice(order.limitPrice)
     && ['day', 'gtc'].includes(order.timeInForce)
     && (order.timeInForce === 'gtc' ? validTimestamp(payload.restUntil) : payload.restUntil === undefined)
+    // Shorts and covers are same-session whole shares, and a short always
+    // carries its buy-stop while a cover never carries one.
+    && (!isShortSide(order.side) || (order.timeInForce === 'day' && /^[1-9]\d*$/.test(order.qty)))
+    && (order.side === 'short' ? validTradeProtection(payload) : order.side === 'cover' ? payload.protection === undefined : true)
     && (payload.protection === undefined || validTradeProtection(payload))
     && validReviewedText(payload);
 }
@@ -1947,6 +1987,10 @@ function validTradePayload(payload) {
 function validTradeProtection(payload) {
   const p=payload?.protection;
   const keys=p?Object.keys(p):[];
+  if(payload?.order?.side==='short')
+    // A short's stop sits ABOVE the entry, at least 2% above it, and has no target.
+    return /^[1-9]\d*$/.test(payload.order.qty) && p && keys.length===4 && p.type==='stop' && p.timeInForce==='gtc' && p.extendedHours===false
+      && tradePrice(p.stopPrice) && Number(p.stopPrice)>=Number(payload.order.limitPrice)*1.02;
   return payload?.order?.side==='buy' && /^[1-9]\d*$/.test(payload.order.qty)
     && p && keys.length>=4 && keys.length<=5 && p.type==='stop' && p.timeInForce==='gtc' && p.extendedHours===false
     && tradePrice(p.stopPrice) && Number(p.stopPrice)<Number(payload.order.limitPrice)
@@ -1958,12 +2002,14 @@ const exitPair=intent=>protectPlan(intent)?.takeProfitPrice!==undefined;
 function validManualPayload(payload){
  const order=payload?.order;
  return order&&typeof order.symbol==='string'&&/^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol)
-  && ['buy','sell'].includes(order.side)&&tradeQuantity(order.qty)&&tradePrice(order.limitPrice)&&order.timeInForce==='day'
-  && (order.side==='buy'?validTradeProtection(payload):payload.protection===undefined);
+  && ['buy','sell','short','cover'].includes(order.side)&&tradeQuantity(order.qty)&&tradePrice(order.limitPrice)&&order.timeInForce==='day'
+  && (['buy','short'].includes(order.side)?validTradeProtection(payload):payload.protection===undefined)
+  && (!isShortSide(order.side)||/^[1-9]\d*$/.test(order.qty));
 }
 const stopsMandated=()=>state.protection?.automaticNewPositionProtection!==false;
 function approvedProtectionTerms(intent){
  if(protectIntent(intent))return validProtectPlan(intent.payload);
+ if(intent.payload.order.side==='short')return validTradeProtection(intent.payload);
  if(intent.payload.order.side!=='buy')return true;
  // A buy with no stop is valid only while the desk says it no longer requires
  // one. A stop that IS present is still checked in full either way.
@@ -2099,7 +2145,7 @@ function retryBlockedTrade(intent){
   const order=intent.payload.order,source=intent.payload.sources?.[0];
   $('trade-symbol').value=order.symbol;$('trade-side').value=order.side;$('trade-qty').value=order.qty;
   $('trade-limit').value=order.limitPrice;
-  $('trade-stop').value=order.side==='buy'?(intent.payload.protection?.stopPrice??''):'';
+  $('trade-stop').value=['buy','short'].includes(order.side)?(intent.payload.protection?.stopPrice??''):'';
   $('trade-analysis-reason').value=intent.payload.rationale??'';
   $('trade-analysis-risk').value=intent.payload.risk??'';
   if(source){$('trade-analysis-source-title').value=source.title??'';$('trade-analysis-source-url').value=source.url??'';}
@@ -2122,9 +2168,9 @@ function retryBlockedTrade(intent){
     if(repriced)$('trade-limit').value=repriced;
     renderTicketPreview();renderTicketQuote();
     const stop=Number(intent.payload.protection?.stopPrice);
-    const stopStale=order.side==='buy'&&Number.isFinite(stop)&&stop>0&&stop>=Number(quote.bid);
-    notify(`Fresh ${order.side} review prepared for ${order.qty} ${order.symbol}, repriced to ${usd(repriced??order.limitPrice)} off the current ${order.side==='buy'?'ask':'bid'} ${usd(order.side==='buy'?quote.ask:quote.bid)}.`
-      +(stopStale?` Your ${usd(intent.payload.protection.stopPrice)} stop is no longer below the bid, so it must be lowered before this can be created.`:'')
+    const stopStale=Number.isFinite(stop)&&stop>0&&(order.side==='buy'?stop>=Number(quote.bid):order.side==='short'?stop<=Number(quote.ask)||(repriced&&stop<Number(repriced)*1.02):false);
+    notify(`Fresh ${order.side} review prepared for ${order.qty} ${order.symbol}, repriced to ${usd(repriced??order.limitPrice)} off the current ${buysShares(order.side)?'ask':'bid'} ${usd(buysShares(order.side)?quote.ask:quote.bid)}.`
+      +(stopStale?(order.side==='short'?` Your ${usd(intent.payload.protection.stopPrice)} buy-stop is no longer at least 2% above the entry and above the ask, so it must be raised before this can be created.`:` Your ${usd(intent.payload.protection.stopPrice)} stop is no longer below the bid, so it must be lowered before this can be created.`):'')
       +' Nothing has been sent, and the new card still needs your approval.',stopStale);
   })();
 }
@@ -2236,6 +2282,7 @@ function updateTradeControls() {
   $('trade-clear').disabled = !idle;
   $('manual-buy').disabled=!canEdit;
   for(const button of document.querySelectorAll('[data-sell-symbol]')){const p=state.broker?.positions?.find(p=>p.symbol===button.dataset.sellSymbol);button.disabled=!canEdit||!holdingsCurrent()||!p?.canPrepareSell;}
+  for(const button of document.querySelectorAll('[data-cover-symbol]')){const p=state.broker?.positions?.find(p=>p.symbol===button.dataset.coverSymbol);button.disabled=!canEdit||!holdingsCurrent()||!p?.canPrepareCover;}
   for (const field of tradeFields) $('trade-' + field).disabled = !canEdit;
   $('trading-activate').disabled = !canEdit || !state.trading.requiresCashOnlyActivation;
   $('claude-drafts-enable').disabled = !canEdit || !state.trading.enabled || state.trading.claudeDraftsEnabled === true;
@@ -2440,11 +2487,11 @@ function tradeCard(intent) {
   top.append(element('span', 'proposal-label live-label', 'LIVE ACCOUNT · REAL ORDER'), element('span', 'status', localQuoteRejection(intent) ? 'SUBMISSION BLOCKED' : tradeStatus(intent).replaceAll('_', ' ')));
   main.append(top);
   const chips=element('div','trade-chips');
-  chips.append(element('span',`trade-side trade-side-${order.side}`,order.side==='buy'?'Buy':'Sell'),
+  chips.append(element('span',`trade-side trade-side-${order.side}`,sideLabel(order.side)),
     element('span','trade-terms-chip',restingIntent(intent)?'GTC resting · regular session':'Day limit · regular session'));
   main.append(chips);
   main.append(element('h3','trade-order-title',
-    `${order.side==='buy'?'Buy':'Sell'} ${order.qty} ${order.symbol} at ${usd(order.limitPrice)} or better`));
+    `${sideLabel(order.side)} ${order.qty} ${order.symbol} at ${usd(order.limitPrice)} or better`));
   const approvedAt = savedApprovalTime(intent);
   if (approvedAt) main.append(element('p', 'tiny-note', `You approved ${readableTime(approvedAt)} (${approvedAt}).`));
   // The sizing line the mockup leads with: what it costs, what is left, and how
@@ -2457,7 +2504,7 @@ function tradeCard(intent) {
     const cash=summary?.availableCash===null||summary?.availableCash===undefined?null:Number(summary.availableCash);
     const equity=Number(accountEquity());
     const parts=[`About ${usdTotal(notional.toFixed(2))}`];
-    if(order.side==='buy'&&cash!==null&&Number.isFinite(cash))parts.push(`leaving ${usdTotal(Math.max(0,cash-notional).toFixed(2))} in cash`);
+    if(buysShares(order.side)&&cash!==null&&Number.isFinite(cash))parts.push(`leaving ${usdTotal(Math.max(0,cash-notional).toFixed(2))} in cash`);
     if(order.side==='sell'&&cash!==null&&Number.isFinite(cash))parts.push(`returning cash to about ${usdTotal((cash+notional).toFixed(2))}`);
     const line=element('p','trade-sizing',parts.join(', ')+'.');
     if(Number.isFinite(equity)&&equity>0)line.textContent+=` This would be ${(notional/equity*100).toFixed(1)}% of the account.`;
@@ -2485,13 +2532,13 @@ function tradeCard(intent) {
       // Whether this limit can cross right now, stated as a fact about the
       // observed book -- never as a prediction about the approval-time check.
       const bid=Number(quote.bid),ask=Number(quote.ask),limitValue=Number(order.limitPrice);
-      const crosses=order.side==='buy'?limitValue>=ask:limitValue<=bid;
+      const crosses=buysShares(order.side)?limitValue>=ask:limitValue<=bid;
       // No fill verdict on a book that is no longer current: "could fill" read
       // off an hours-old close is the kind of claim this desk must not make.
       panel.append(quoteCurrent
         ?element('p',`trade-quote-verdict ${crosses?'is-positive':''}`.trim(),crosses
-          ?`Your limit is ${order.side==='buy'?'at or above the ask':'at or below the bid'}, so this could fill on the observed book.`
-          :`Your limit is ${order.side==='buy'?'below the ask':'above the bid'}, so this would rest rather than fill on the observed book.`)
+          ?`Your limit is ${buysShares(order.side)?'at or above the ask':'at or below the bid'}, so this could fill on the observed book.`
+          :`Your limit is ${buysShares(order.side)?'below the ask':'above the bid'}, so this would rest rather than fill on the observed book.`)
         :element('p','trade-quote-verdict',`This book was observed ${elapsedLabel(quote.observedAt).toLowerCase()} ago, so it is not the current market. No fill judgment is drawn from it.`));
     } else panel.append(element('p','tiny-note','No usable quote was observed for this symbol. The approval-time check reads the quote itself and will refuse the order if it cannot.'));
     panel.append(element('p','tiny-note',state.quotes?.data?.note
@@ -2516,7 +2563,7 @@ function tradeCard(intent) {
   // card stated a quantity and a limit and left the multiplication to them.
   const qty=Number(order.qty),limitPrice=Number(order.limitPrice);
   const sized=Number.isFinite(qty)&&qty>0&&Number.isFinite(limitPrice)&&limitPrice>0;
-  if(sized)detail(details,order.side==='buy'?'Estimated cost':'Estimated proceeds',
+  if(sized)detail(details,buysShares(order.side)?'Estimated cost':order.side==='short'?'Short-sale proceeds (owed back)':'Estimated proceeds',
     `${usdTotal((qty*limitPrice).toFixed(2))} at this limit`);
   if(validTradeProtection(intent.payload)){
     const stop=Number(intent.payload.protection.stopPrice);
@@ -2571,7 +2618,8 @@ function tradeCard(intent) {
     checks.append(element('h4','','Checked against your limits'));
     const list=element('ul','trade-check-list');
     for(const text of [
-      order.side==='buy'?`Whole shares only — ${order.qty}`:`Available shares only — ${order.qty}`,
+      order.side==='buy'||order.side==='short'?`Whole shares only — ${order.qty}`:order.side==='cover'?`Short shares only — ${order.qty}`:`Available shares only — ${order.qty}`,
+      ...(order.side==='short'?[`All shorts together at most ${state.trading.shorting?.grossPercent??20}% of the account`]:[]),
       `Per name at most ${limits.namePercent}% of the account`,
       `Per sector at most ${limits.sectorPercent}% of the account`,
       `Total invested at most ${limits.grossPercent}% of the account`,
@@ -2586,7 +2634,9 @@ function tradeCard(intent) {
   const supporting=element('details','trade-supporting');supporting.append(element('summary','',hasResearch?'Risks, sources and checks':'Order checks'));
 
   if(exitPair(intent))main.append(element('p','proposal-disclaimer','Your approval also authorizes a one-cancels-other exit pair after confirmed whole-share fills: Alpaca holds the take-profit limit and the stop together and cancels whichever does not fill. It can sell on any session, including this one, at either price without a further approval or any fresh check. In a fast market both sides can fill before the cancellation lands.'));
-  if(validTradeProtection(intent.payload))main.append(element('p','proposal-disclaimer','Your approval also authorizes separate GTC sell stop orders at this exact trigger after confirmed whole-share fills. Protection is not active during the delay before Alpaca accepts the stop. Stops trigger during regular hours and become market orders; the sale price can be worse than the trigger. Broker expiry limits apply. An earlier discretionary exit requires another approval.'));
+  if(order.side==='short')main.append(element('p','proposal-disclaimer',`This is a SHORT: it sells ${order.qty} ${order.symbol} shares you do not own, borrowed through Alpaca. It profits if the price falls and loses if it rises, and unlike a purchase the loss has no ceiling. Your approval also authorizes one GTC BUY stop at ${usd(intent.payload.protection.stopPrice)} after the short fills, which buys the shares back if the price rises through it. The stop becomes a market order, so a gap or halt can fill it well above the trigger. A hard-to-borrow recall can force a buy-in at any time.`));
+  else if(order.side==='cover')main.append(element('p','proposal-disclaimer','This is a COVER: it buys back shares this account is short, closing that much of the short. It spends cash.'));
+  else if(validTradeProtection(intent.payload))main.append(element('p','proposal-disclaimer','Your approval also authorizes separate GTC sell stop orders at this exact trigger after confirmed whole-share fills. Protection is not active during the delay before Alpaca accepts the stop. Stops trigger during regular hours and become market orders; the sale price can be worse than the trigger. Broker expiry limits apply. An earlier discretionary exit requires another approval.'));
   else if(order.side==='buy')main.append(element('p','proposal-disclaimer',stopsMandated()
    ?'A protective stop was not approved in this older review. Decline and request a new protected buy review.'
    :'No protective stop comes with this buy. Automatic protection is turned off, so nothing will limit the loss if this position falls, and no stop will be placed after it fills. You can add one later from the holding.'));
@@ -2725,7 +2775,7 @@ function tradeHistory(intent){
   const summary=element('summary','trade-history-summary'),order=intent.payload.order;
   summary.append(element('span','history-symbol',protectIntent(intent)
     ?`${intent.payload.protect.symbol} · Protect ${intent.payload.protect.qty}`
-    :`${order.symbol} · ${order.side==='buy'?'Buy':'Sell'} ${order.qty}`),element('span','status',localQuoteRejection(intent)?'SUBMISSION BLOCKED':tradeStatus(intent).replaceAll('_',' ')));
+    :`${order.symbol} · ${sideLabel(order.side)} ${order.qty}`),element('span','status',localQuoteRejection(intent)?'SUBMISSION BLOCKED':tradeStatus(intent).replaceAll('_',' ')));
   const metrics=element('dl','history-metrics'),v=validValuation(intent.valuation)?intent.valuation:null;
   if(intent.filledQty>0){
     detail(metrics,'Fill price',usd(v?.fillAveragePrice??intent.filledAveragePrice??null));detail(metrics,'Current price',usd(v?.currentPrice??null));
@@ -2746,6 +2796,7 @@ function renderTrades() {
   const enabled = verified && trading.enabled;
   $('trading-activation').hidden = !state.auth?.authenticated || !trading?.configured || !trading.requiresCashOnlyActivation;
   $('trading-activate').hidden = $('trading-activation').hidden;
+  renderShorting(trading);
   $('claude-drafts-access').hidden = !state.auth?.authenticated || !trading?.configured;
   $('claude-drafts-enable').hidden = trading?.claudeDraftsEnabled === true;
   $('claude-drafts-disable').hidden = trading?.claudeDraftsEnabled !== true;
@@ -2861,6 +2912,11 @@ async function createTrade() {
   }
   const value = field => $('trade-' + field).value.trim();
   const payload = {order:{symbol:value('symbol').toUpperCase(),side:value('side'),qty:value('qty'),limitPrice:value('limit'),timeInForce:'day'}};
+  if(payload.order.side==='short'){
+    if(!/^[1-9]\d*$/.test(payload.order.qty)){notify('A short must be a whole number of shares.',true);return;}
+    payload.protection={type:'stop',stopPrice:value('stop'),timeInForce:'gtc',extendedHours:false};
+    if(!validTradeProtection(payload)){notify('A short needs its protective buy-stop: enter an exact stop at least 2% ABOVE the short limit. No stop price is chosen automatically.',true);return;}
+  }
   if(payload.order.side==='buy'){
     if(!/^[1-9]\d*$/.test(payload.order.qty)){notify('New buys require a positive whole-share quantity for GTC protection.',true);return;}
     payload.protection={type:'stop',stopPrice:value('stop'),timeInForce:'gtc',extendedHours:false};
@@ -2924,6 +2980,46 @@ async function decideTrade(intent, decision) {
   } finally { state.deciding = null; }
   if (!$('error').hidden) $('error').focus();
   else if (state.auth?.authenticated) document.getElementById('trade-' + intent.id)?.focus();
+}
+
+function renderShorting(trading) {
+  const shorting = trading?.shorting, section = $('shorting-settings');
+  // Shown only once cash-only trading is set up: shorting is added on top of it.
+  section.hidden = !state.auth?.authenticated || !trading?.configured || !shorting || trading.requiresCashOnlyActivation;
+  if (section.hidden) return;
+  const canEdit = tradeAvailable() && !state.busy && !state.loading && !state.authBusy;
+  $('shorting-status').textContent = shorting.enabled
+    ? `Shorting is on. Shorts are easy-to-borrow only, whole shares, same-day orders, each with a mandatory buy-stop, and all shorts together stay within ${shorting.grossPercent}% of equity. Buys still spend only cash.`
+    : `Shorting is off. Turning it on sets Alpaca's buying power to 2x (required to short at all) and allows short selling. Buys here still spend only cash; the margin only backs shorts. New shorts need $${shorting.minimumEquity.toLocaleString('en-US')} equity. This does not place a trade.`;
+  $('shorting-enable').hidden = shorting.enabled;
+  $('shorting-enable').disabled = !canEdit || shorting.enabled;
+  $('shorting-disable').hidden = !shorting.enabled;
+  $('shorting-disable').disabled = !canEdit || !shorting.enabled;
+}
+
+async function changeShorting(enable) {
+  if (!tradeAvailable() || state.busy || state.loading || state.authBusy || !state.trading?.shorting) return;
+  if (!confirm(enable
+    ? 'Turn on shorting? Alpaca buying power becomes 2x and short selling is allowed. A short can lose more than it cost; each one will carry a mandatory buy-stop. No order is placed now.'
+    : 'Turn shorting off? Alpaca goes back to 1x cash-only and blocks new shorts. Any short already open stays open with its stop until you cover it.')) return;
+  await perform(async () => {
+    try {
+      const result = await api(enable ? '/api/trading/enable-shorting' : '/api/trading/activate', {});
+      if (!validTrading(result.trading)) throw new Error('Unverified response');
+      state.trading = result.trading;
+      notify(enable
+        ? (result.trading.shorting?.enabled ? 'Shorting is on. No order was sent.' : 'Shorting could not be confirmed on; the account was left cash-only. No order was sent.')
+        : 'Shorting is off; the account is back to cash-only. No order was sent.');
+    } catch (error) {
+      const details = [], diagnostic = safeActivationDiagnostic(error?.activationDiagnostic);
+      if (diagnostic) details.push(`${diagnostic.stage} / ${diagnostic.code}`);
+      if (errorHTTPStatus(error?.status)) details.push(`HTTP ${error.status}`);
+      throw new Error('Account setting changes could not be confirmed. Refresh to check trading availability before trying again.'
+        + (details.length ? ` Diagnostic: ${details.join('; ')}.` : ''));
+    }
+  });
+  if (!$('error').hidden) $('error').focus();
+  else if (!$('message').hidden) $('message').focus();
 }
 
 async function activateTrading() {
@@ -3134,8 +3230,8 @@ function needsYouItems(){
     const order=intent.payload?.order;
     if(!order||tradeStatus(intent)!=='PENDING')continue;
     items.push({kind:'decision',id:intent.id,side:order.side,expiresAt:intent.expiresAt,
-      title:`${order.side==='buy'?'Buy':'Sell'} ${order.qty} ${order.symbol}`,
-      detail:`Limit ${usd(order.limitPrice)}${order.side==='buy'&&intent.payload.protection?` · stop ${usd(intent.payload.protection.stopPrice)}`:''}`});
+      title:`${sideLabel(order.side)} ${order.qty} ${order.symbol}`,
+      detail:`Limit ${usd(order.limitPrice)}${['buy','short'].includes(order.side)&&intent.payload.protection?` · stop ${usd(intent.payload.protection.stopPrice)}`:''}`});
   }
   if(state.trading&&state.trading.enabled===false){
     const reasons=Array.isArray(state.trading.blockReasons)?state.trading.blockReasons.filter(r=>typeof r==='string'&&r.length<=256).slice(0,4):[];
@@ -3147,7 +3243,7 @@ function needsYouItems(){
     if(!order||!localPreflightRejection(intent))continue;
     if(!validTimestamp(intent.updatedAt)||now-Date.parse(intent.updatedAt)>day)continue;
     items.push({kind:'alert',tone:'warn',
-      title:`${order.side==='buy'?'Buy':'Sell'} ${order.symbol} was refused before it was sent`,
+      title:`${sideLabel(order.side)} ${order.symbol} was refused before it was sent`,
       detail:`${intent.reason}. Nothing reached Alpaca and no shares moved.`,
       action:{label:'See the card',proposal:intent.id}});
   }
@@ -3181,7 +3277,7 @@ function renderToday(){
     const card=element(decision?'article':'div',`needs-item needs-${item.kind}${item.tone?' needs-'+item.tone:''}`);
     if(decision){
       const top=element('div','needs-item-top');
-      top.append(element('span',`needs-side needs-side-${item.side}`,item.side==='buy'?'Buy':'Sell'));
+      top.append(element('span',`needs-side needs-side-${item.side}`,sideLabel(item.side)));
       const clock=element('time','needs-item-clock');clock.dataset.tradeExpires=item.expiresAt;top.append(clock);
       card.append(top);
     }
@@ -3278,15 +3374,19 @@ function renderTicketPreview(){
     host.append(element('p','tiny-note','Enter a side, symbol, quantity and limit to see what this order would cost and risk.'));
     return;
   }
-  host.append(element('h4','',side==='buy'?'If this fills in full':'If this sells in full'));
+  host.append(element('h4','',buysShares(side)?'If this fills in full':side==='short'?'If this short fills in full':'If this sells in full'));
   const notional=qty*limit,list=element('dl','ticket-preview-list');
   const row=(label,value,tone)=>{
     const box=element('div');box.append(element('dt','',label),element('dd',tone??'',value));list.append(box);
   };
-  row(side==='buy'?'Cost':'Proceeds',usdTotal(notional.toFixed(2)));
+  row(buysShares(side)?'Cost':side==='short'?'Short-sale proceeds (owed back)':'Proceeds',usdTotal(notional.toFixed(2)));
   const summary=validAccountSummary(state.broker?.accountSummary)?state.broker.accountSummary:null;
   const cash=summary?.availableCash==null?null:Number(summary.availableCash);
-  if(cash!==null&&Number.isFinite(cash))row('Cash after',usdTotal((side==='buy'?Math.max(0,cash-notional):cash+notional).toFixed(2)));
+  if(cash!==null&&Number.isFinite(cash)&&side!=='short')row('Cash after',usdTotal((buysShares(side)?Math.max(0,cash-notional):cash+notional).toFixed(2)));
+  if(side==='short'&&Number.isFinite(stop)&&stop>limit){
+    row('Loss if the stop fills at its trigger',usdTotal((qty*(stop-limit)).toFixed(2)),'is-negative');
+    row('Stop distance',`+${((stop-limit)/limit*100).toFixed(2)}%`,'is-negative');
+  }
   if(side==='buy'&&Number.isFinite(stop)&&stop>0&&stop<limit){
     row('Most you can lose',usdTotal((qty*(limit-stop)).toFixed(2)),'is-negative');
     row('Stop distance',`−${((limit-stop)/limit*100).toFixed(2)}%`,'is-negative');
@@ -3323,15 +3423,15 @@ async function overrideProtectionBlock(){
 // needs bid >= limit. Every refusal today came from that gap.
 const LIMIT_BUFFER_PERCENT=0.20;
 function bufferedLimit(side,bid,ask){
-  const touch=side==='buy'?ask:bid;
+  const touch=buysShares(side)?ask:bid;
   if(!Number.isFinite(touch)||touch<=0)return null;
   const margin=Math.max(0.01,touch*LIMIT_BUFFER_PERCENT/100);
-  const raw=side==='buy'?touch+margin:touch-margin;
+  const raw=buysShares(side)?touch+margin:touch-margin;
   if(!(raw>0))return null;
   // Round the way the side needs: up for a buy, down for a sell, so rounding
   // can never push the limit back inside the quote it was meant to clear.
   const places=raw>=1?2:4,factor=10**places;
-  return ((side==='buy'?Math.ceil(raw*factor):Math.floor(raw*factor))/factor).toFixed(places);
+  return ((buysShares(side)?Math.ceil(raw*factor):Math.floor(raw*factor))/factor).toFixed(places);
 }
 function renderTicketQuote(){
   const host=$('ticket-quote');if(!host)return;
@@ -3354,18 +3454,18 @@ function renderTicketQuote(){
   const suggested=bufferedLimit(side,Number(quote.bid),Number(quote.ask));
   if(suggested){
     const apply=element('button','button button-secondary ticket-quote-apply',
-      `Use ${side==='buy'?'ask':'bid'} ${usd(suggested)}`);
+      `Use ${buysShares(side)?'ask':'bid'} ${usd(suggested)}`);
     apply.type='button';
     apply.addEventListener('click',()=>{$('trade-limit').value=suggested;renderTicketPreview();renderTicketQuote();});
     host.append(apply);
-    host.append(element('p','tiny-note',`${side==='buy'?'Ask':'Bid'} ${usd(side==='buy'?quote.ask:quote.bid)} plus a ${LIMIT_BUFFER_PERCENT}% margin, so a tick against you does not refuse the order. A marketable limit fills at the opposing quote, not at your limit.`));
+    host.append(element('p','tiny-note',`${buysShares(side)?'Ask':'Bid'} ${usd(buysShares(side)?quote.ask:quote.bid)} plus a ${LIMIT_BUFFER_PERCENT}% margin, so a tick against you does not refuse the order. A marketable limit fills at the opposing quote, not at your limit.`));
   }
   const typed=Number($('trade-limit').value.trim());
   if(Number.isFinite(typed)&&typed>0){
-    const marketable=side==='buy'?typed>=Number(quote.ask):typed<=Number(quote.bid);
+    const marketable=buysShares(side)?typed>=Number(quote.ask):typed<=Number(quote.bid);
     host.append(element('p',`ticket-quote-verdict ${marketable?'is-positive':'is-negative'}`,marketable
-      ?`Marketable now: ${usd(typed)} is ${side==='buy'?'at or above the ask':'at or below the bid'}.`
-      :`NOT marketable: ${usd(typed)} is ${side==='buy'?'below the ask':'above the bid'}, so saving this card will be refused.`));
+      ?`Marketable now: ${usd(typed)} is ${buysShares(side)?'at or above the ask':'at or below the bid'}.`
+      :`NOT marketable: ${usd(typed)} is ${buysShares(side)?'below the ask':'above the bid'}, so saving this card will be refused.`));
   }
   host.append(element('p','tiny-note',`Observed ${readableTime(quote.observedAt)}. The book moves; the card is checked again when it is saved and again when you approve it.`));
 }
@@ -3672,6 +3772,8 @@ $('desk-back').addEventListener('click', goBack);
 $('trade-create').addEventListener('click', () => void createTrade());
 $('trade-clear').addEventListener('click', () => { if (!state.busy && !state.loading && !state.authBusy) clearTradeTicket(); });
 $('trading-activate').addEventListener('click', () => void activateTrading());
+$('shorting-enable').addEventListener('click', () => void changeShorting(true));
+$('shorting-disable').addEventListener('click', () => void changeShorting(false));
 $('claude-drafts-enable').addEventListener('click', () => void allowClaudeDrafts());
 $('claude-drafts-disable').addEventListener('click', () => void allowClaudeDrafts(false));
 $('trading-pause').addEventListener('click', () => void pauseTrading());

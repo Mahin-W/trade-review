@@ -8,13 +8,15 @@ const fail=(status,message)=>{throw new ReviewError(status,message);};
 const timestamp=z.string().max(40).refine(v=>Number.isFinite(Date.parse(v)));
 const symbol=z.string().regex(/^[A-Z][A-Z0-9.-]{0,14}$/),date=z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable();
 const decimal=z.string().max(40).regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/).refine(v=>Number.isFinite(Number(v))&&Number(v)<=1e12);
+// Holdings only: a short is reported with negative shares and value.
+const signed=z.string().max(40).regex(/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/).refine(v=>Number.isFinite(Number(v))&&Math.abs(Number(v))<=1e12);
 const numeric=z.number().finite().min(-1e12).max(1e12).nullable();
 const reasons=z.enum(['ACCESS_DENIED','RATE_LIMITED','PROVIDER_UNAVAILABLE','REDIRECT_BLOCKED','TIMEOUT','TRANSPORT_ERROR','INVALID_RESPONSE','PAGINATION_LIMIT','NO_QUOTE','INVALID_QUOTE','FUTURE_TIMESTAMP','STALE_QUOTE','CALENDAR_UNAVAILABLE','NO_BARS','MISSING_SESSIONS','INSUFFICIENT_SESSIONS','INSUFFICIENT_HISTORY','INVALID_CALCULATION','UNALIGNED_PERIOD']).nullable();
 const windows=shape=>z.object(Object.fromEntries(['1d','5d','20d'].map(key=>[key,z.object(shape)])));
 const returnSchema=windows({valuePercent:numeric,startDate:date,endDate:date,reason:reasons});
 const relativeSchema=windows({excessPercentagePoints:numeric,startDate:date,endDate:date,reason:reasons});
 const quoteSchema=z.object({status:z.enum(['available','unavailable']),reason:reasons,bid:numeric,ask:numeric,timestamp:timestamp.nullable(),isFresh:z.boolean(),ageSeconds:z.number().finite().nonnegative().nullable()});
-const positionSchema=z.object({symbol,qty:decimal,qtyAvailable:decimal,marketValue:decimal,
+const positionSchema=z.object({symbol,qty:signed,qtyAvailable:signed,marketValue:signed,
  protection:z.object({coverage:z.enum(['none','partial','full','unknown']),protectedQty:decimal.nullable(),unprotectedQty:decimal.nullable()}),
  quote:quoteSchema,history:z.object({status:z.enum(['complete','partial','unavailable']),reason:reasons,asOfDate:date,expectedThroughDate:date}),
  returns:returnSchema,relativeToSPY:relativeSchema,usableForExitReview:z.boolean()});
@@ -47,8 +49,11 @@ function reusable(row,at){if(row.valid_until<=at)fail(409,'This run already has 
 function holdings(context){
  if(!Array.isArray(context?.positions)||context.positions.length>50)fail(409,'Private portfolio review supports at most 50 holdings; no holdings were silently omitted.');
  try{
-  const values=z.array(z.object({symbol,qty:decimal,qtyAvailable:decimal,marketValue:decimal})).parse(context.positions);
-  if(new Set(values.map(p=>p.symbol)).size!==values.length||values.some(p=>Number(p.qty)<=0||Number(p.qtyAvailable)>Number(p.qty)))throw Error();
+  const values=z.array(z.object({symbol,qty:signed,qtyAvailable:signed,marketValue:signed})).parse(context.positions);
+  // A short is a NEGATIVE quantity, with its available shares negative too.
+  // Rejecting every non-positive quantity made one open short fail the whole
+  // research review; zero and a sign mismatch are still refused.
+  if(new Set(values.map(p=>p.symbol)).size!==values.length||values.some(p=>Number(p.qty)===0||Number(p.qtyAvailable)*Number(p.qty)<0||Math.abs(Number(p.qtyAvailable))>Math.abs(Number(p.qty))))throw Error();
   timestamp.parse(context.asOf);return values;
  }catch{fail(503,'The held portfolio could not be verified.');}
 }
@@ -110,10 +115,12 @@ export async function assertPortfolioReviewSource(env,{runKey,runToken,url,symbo
  const account=binding(env),at=clock(now),prefix=`${env.APP_ORIGIN}/api/trading/portfolio-reviews/`,id=typeof url==='string'&&url.startsWith(prefix)?url.slice(prefix.length):'';
  // Protecting a held position is the same kind of claim as exiting one: both
  // are about shares the account already owns, which is what this evidence is.
- if(!['sell','protect'].includes(side)||!UUID.test(id)||url!==prefix+id)fail(409,'Private portfolio evidence is limited to same-run held-symbol sell, trim or protect proposals.');
+ // A cover closes a held short: the same kind of claim about a position the
+ // account already has.
+ if(!['sell','protect','cover'].includes(side)||!UUID.test(id)||url!==prefix+id)fail(409,'Private portfolio evidence is limited to same-run held-symbol sell, trim, cover or protect proposals.');
  const row=await env.DB.prepare("SELECT p.* FROM portfolio_reviews p JOIN research_runs r ON r.owner=p.owner AND r.run_key=p.run_key WHERE p.id=? AND p.owner='owner' AND p.account_id=? AND p.mode='live' AND p.run_key=? AND p.valid_until>? AND r.status='STARTED' AND r.lease_token=? AND r.lease_expires_at>? AND r.private_started=1").bind(id,account,runKey,at,runToken,at).first();
  if(!row)fail(409,'The private portfolio source is missing, expired or belongs to another research run.');
  const value=await present(row),position=value.positions.find(p=>p.symbol===symbol);
- if(value.source.url!==url||!position?.usableForExitReview||Number(position.qtyAvailable)<=0)fail(409,'The private snapshot has no usable held-symbol exit evidence.');
+ if(value.source.url!==url||!position?.usableForExitReview||(side==='cover'?!(Number(position.qty)<0):!(Number(position.qty)>0&&Number(position.qtyAvailable)>0)))fail(409,'The private snapshot has no usable held-symbol exit evidence.');
  return true;
 }
