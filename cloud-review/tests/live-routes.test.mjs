@@ -90,3 +90,15 @@ test('protective stop cancellation requires owner origin, exact parent hash and 
  assert.equal((await f.call(path,body,{Origin:'https://evil.example'})).status,403);
  assert.equal((await f.call(path)).status,405);
 });
+
+test('a broker stop Trade Review did not place is cancelled only by the owner, by exact symbol and order id',async t=>{
+ const f=fixture();t.after(()=>f.db.close());
+ f.service.cancelBrokerStop=async body=>{f.calls.push(['cancelBrokerStop',body]);return{symbol:body.symbol,brokerStop:{id:body.brokerOrderId},cancel:{requested:true,confirmed:false},trading:{enabled:false}};};
+ const body={symbol:'ARCC',brokerOrderId:'0a1b2c3d-ext'},path='/api/trading/cancel-broker-stop';
+ assert.equal((await f.call(path,body)).status,200);
+ assert.deepEqual(f.calls.at(-1),['cancelBrokerStop',body]);
+ for(const invalid of [{symbol:'ARCC'},{...body,qty:'2'},{...body,symbol:'arcc'},{...body,brokerOrderId:'../orders'},{...body,brokerOrderId:''}])assert.equal((await f.call(path,invalid)).status,400);
+ assert.equal((await f.call(path,body,{Origin:'https://evil.example'})).status,403);
+ assert.equal((await f.call(path)).status,405);
+ assert.equal(f.calls.filter(c=>c[0]==='cancelBrokerStop').length,1);
+});

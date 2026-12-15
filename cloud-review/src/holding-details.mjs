@@ -3,6 +3,7 @@ import {readMarketNews} from './market-data.mjs';
 import {getPortfolioReview} from './portfolio-review.mjs';
 import {hashTradeIntent,normalizeTradePayload,isProtectCard,intentSymbol} from './trade-intents.mjs';
 import {ReviewError} from './errors.mjs';
+import {foreignBrokerStops} from './broker-stops.mjs';
 
 const DAY=86400000,SYMBOL=/^[A-Z][A-Z0-9.-]{0,14}$/,UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const amount=value=>typeof value==='string'&&value.length<=64&&/^-?(?:0|[1-9]\d*)(?:\.\d{1,18})?$/.test(value)&&Math.abs(Number(value))<=1e12;
@@ -77,6 +78,9 @@ export async function readHoldingDetails(env,{symbol,owner}={}, {now=Date.now,cl
  }catch{fail(503,'Current holdings could not be verified. Refresh to try again.');}
  const position=positions.find(row=>row.symbol===symbol);
  if(!position||!amount(position.qty)||Number(position.qty)===0)fail(404,'This symbol is not currently held.');
- const [cash,news,saved]=await Promise.all([dividends(client,symbol,at),Promise.resolve().then(()=>readNews(env,{symbol},{now})).catch(()=>unavailableNews(now())),evaluations(env,symbol,at)]);
- return {schemaVersion:1,symbol,checkedAt:iso(at),canExecute:false,dividends:cash,news,evaluations:saved};
+ const [cash,news,saved,brokerStops]=await Promise.all([dividends(client,symbol,at),Promise.resolve().then(()=>readNews(env,{symbol},{now})).catch(()=>unavailableNews(now())),evaluations(env,symbol,at),
+  // null means "could not check", never "none": an empty list would tell the
+  // owner nothing is reserving shares when the read simply failed.
+  Promise.resolve().then(()=>client.getOrders({status:'open'})).then(orders=>foreignBrokerStops(env.DB,orders,symbol)).catch(()=>null)]);
+ return {schemaVersion:1,symbol,checkedAt:iso(at),canExecute:false,dividends:cash,news,evaluations:saved,brokerStops};
 }

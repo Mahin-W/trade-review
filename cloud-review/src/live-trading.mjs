@@ -11,6 +11,7 @@ import {cancellableProtection} from '../public/review-contract.js';
 import {tradeValuation} from './position-valuation.mjs';
 import {effectiveLivePolicy,publicTransition} from './transition-policy.mjs';
 import {readCurrentQuotes} from './current-quotes.mjs';
+import {standaloneBrokerStops,journaledClientIds} from './broker-stops.mjs';
 
 // Reconciliation and protection health are refreshed by cron. These windows
 // must exceed the cron period with room for a missed run, or trading blocks
@@ -151,6 +152,29 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   if(claimed){try{await client(true).cancelOrder(child.brokerOrderId);}catch{/* A lost cancellation response is reconciled, never blindly retried. */}}
   child=await coordinator.reconcile(child);
   return {intent,protection:safeChild(child),cancel:{requested:Boolean(claimed),confirmed:child.state==='CANCELED'},trading:await status()};
+ }
+ // The owner's way out of a stop Trade Review never placed (see broker-stops).
+ // Everything is re-read live at the moment of the tap -- the holding, the
+ // order and the journal -- so a stale screen cannot name an order that has
+ // since changed, and a reviewed stop cannot be routed around its own path.
+ // Cancelling only ever REMOVES an order; it places nothing. The cancel is
+ // re-sent on each tap while the order is still verified working, because a
+ // DELETE that lost its response would otherwise leave the owner no retry: no
+ // reconciler watches an order the journal does not know.
+ async function cancelBrokerStop(input){
+  exactInput(input,['brokerOrderId','symbol']);
+  if(typeof input.symbol!=='string'||!/^[A-Z][A-Z0-9.-]{0,14}$/.test(input.symbol)||typeof input.brokerOrderId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(input.brokerOrderId))fail('INVALID_OPERATOR_ACTION',400);
+  const read=client(),[positions,orders]=await Promise.all([read.getPositions(),read.getOrders()]);
+  const held=positions.find(p=>p.symbol===input.symbol);if(!held||!(Number(held.qty)>0))fail('NOT_HELD',404);
+  const candidate=standaloneBrokerStops(orders,input.symbol).find(stop=>stop.id===input.brokerOrderId);
+  if(!candidate)fail('NOT_FOUND',404);
+  if((await journaledClientIds(env.DB,[candidate.clientOrderId])).size)fail('REVIEWED_STOP');
+  const {clientOrderId,...stop}=candidate;
+  await env.DB.prepare('INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING')
+   .bind('cancel-broker-stop:'+stop.id,env.ALPACA_EXPECTED_ACCOUNT_ID,OWNER,null,'cancel_broker_stop',`Owner cancelled a ${stop.type} on ${input.symbol} that Trade Review did not place.`,null,new Date(time()).toISOString()).run();
+  try{await client(true).cancelOrder(stop.id);}catch{/* Confirmed below from the broker, not from this response. */}
+  let brokerStatus=null;try{brokerStatus=(await read.getOrderByClientId(clientOrderId))?.status??null;}catch{}
+  return {symbol:input.symbol,brokerStop:{...stop,status:brokerStatus??stop.status},cancel:{requested:true,confirmed:brokerStatus==='canceled'},trading:await status()};
  }
  function safeChild(c){return Object.fromEntries(['id','parentId','parentPayloadHash','symbol','qty','stopPrice','takeProfitPrice','state','filledQty','filledAveragePrice','lastFillAt','reservedQty','brokerStatus','reason','createdAt','updatedAt','dispatchStartedAt'].map(k=>[k,c[k]]));}
  // The protection block is a safety default, not a verdict. Any cause can
@@ -638,5 +662,5 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   }catch{return intents.map(intent=>({...intent,origin:null}));}
  }
  const ownerResult=operation=>async(...args)=>{const result=await operation(...args);if(!result?.intent)return result;return {...result,intent:(await withOrigins([result.intent]))[0]};};
- return {status,activate,list,create:ownerResult(create),decide:ownerResult(decide),reconcileAll,reconcile:ownerResult(reconcile),recover:ownerResult(recover),cancel:ownerResult(cancel),cancelProtection:ownerResult(cancelProtection),overrideProtectionBlock:ownerResult(overrideProtectionBlock),maintainProtection,pause,context};
+ return {status,activate,list,create:ownerResult(create),decide:ownerResult(decide),reconcileAll,reconcile:ownerResult(reconcile),recover:ownerResult(recover),cancel:ownerResult(cancel),cancelProtection:ownerResult(cancelProtection),cancelBrokerStop:ownerResult(cancelBrokerStop),overrideProtectionBlock:ownerResult(overrideProtectionBlock),maintainProtection,pause,context};
 }

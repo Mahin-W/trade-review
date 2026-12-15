@@ -776,3 +776,45 @@ Five planted regressions hold it: the server reverting its search budget, the
 server reverting the source cap, a prompt drifting above what the server issues,
 the spend-opens instruction being dropped, and an honest overrun silently
 ceasing to be recorded.
+
+## A stop Trade Review never placed can now be cancelled by the owner
+
+ARCC carried a trailing stop set up outside the app. It reserved both whole
+shares, so the holding could not be sold, and because the journal had never
+seen the order, no control anywhere in Trade Review could cancel it. The owner
+had no Alpaca dashboard access either, so the position was frozen.
+
+A holding's own screen now lists **"Stop not placed by Trade Review"** with the
+order's type, reserved shares, trigger or trail, and high-water mark, and a
+**Cancel this broker stop** button behind a confirmation. The new owner-only
+route `POST /api/trading/cancel-broker-stop {symbol, brokerOrderId}` re-reads
+everything live at the moment of the tap and cancels only when all of these hold:
+
+- the symbol is currently held;
+- the order is a working sell-side `stop`, `stop_limit` or `trailing_stop`;
+- it is a **standalone** order. One leg of a one-cancels-other exit pair (VZ's,
+  for instance) carries the broker's own leg id rather than ours, so it would
+  otherwise look foreign, and cancelling it would cancel its sibling too.
+  Exit pairs keep their reviewed path;
+- its client order id appears in **neither** `trade_protective_orders` nor
+  `trade_intents`. The app writes every order to the journal under its client
+  id before dispatch, so an absent id is an order this app cannot have sent. A
+  stop the app placed is refused with `REVIEWED_STOP`. Both columns are UNIQUE,
+  so each probe reads at most one row.
+
+Cancelling removes an order and places nothing; a sale still needs its own
+approved card. Each cancel is recorded in `trade_operator_actions` as
+`cancel_broker_stop` and confirmed from the broker's own order status, not from
+the DELETE response. A tap re-sends the cancel while the order is still
+verified working, because no reconciler watches an order the journal does not
+know: the tap is the only retry. The detail page reports `brokerStops: null`
+("could not be checked") when the order read fails, never an empty list, which
+would claim nothing is reserving the shares.
+
+Fourteen planted regressions were caught: exit-pair legs treated as standalone,
+the journal check skipped, other symbols' stops listed, a failed read shown as
+"none", the cancel sent with the read-only client, an unheld symbol accepted,
+confirmation taken from the DELETE, the audit row not written, the route
+accepting extra fields, the stop never rendered, a malformed stop accepted, the
+cancel sent without asking, "could not check" shown as nothing, and a response
+without the field hiding the whole page.

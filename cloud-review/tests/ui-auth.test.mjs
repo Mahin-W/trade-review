@@ -175,6 +175,7 @@ async function makeHarness({ enrolled = false, authenticated = false, fragment =
     document, location: new URL(`https://review.example/${query}${fragment}`),
     history: { replaceState(_state, _unused, url) { replacements.push(url); } },
     URL, URLSearchParams, AbortController, Date, setTimeout, clearTimeout, atob, setInterval() {},
+    confirm: message => { backend.confirmations=(backend.confirmations??[]).concat(message); return backend.confirmAnswer!==false; },
     localStorage: storage, sessionStorage: storage,
     console: { log() { throw new Error('UI must not log setup credentials'); }, error() { throw new Error('UI must not log setup credentials'); } },
     window: { isSecureContext: true, PublicKeyCredential: function () {}, matchMedia: () => ({ matches: Boolean(push && pushState.standalone) }), addEventListener: (name, callback) => windowEvents.set(name, callback), ...(push ? { PushManager: function () {}, Notification: notification } : {}) },
@@ -266,6 +267,10 @@ async function makeHarness({ enrolled = false, authenticated = false, fragment =
       }
       if(path==='/api/trading/pause'){
         const {paused}=JSON.parse(options.body);backend.trading={...backend.trading,paused,enabled:!paused};return reply(200,{trading:backend.trading});
+      }
+      if(path==='/api/trading/cancel-broker-stop'){
+        const sent=JSON.parse(options.body);backend.brokerStopCancels=(backend.brokerStopCancels??[]).concat([sent]);
+        return reply(200,{symbol:sent.symbol,brokerStop:{id:sent.brokerOrderId,status:'canceled'},cancel:{requested:true,confirmed:backend.brokerStopConfirmed!==false},trading:backend.trading});
       }
       if(path.endsWith('/cancel-protection')){
         const child=backend.protection.reviewedChildren[0];
@@ -3552,4 +3557,37 @@ test('a holding the desk says is sellable is never offered a protection cancella
  holdingToggle(h).events.get('click')();await h.settle();
  assert.equal(positionNodes(h).some(node=>node.dataset?.protectionId===child.id),false);
  assert.doesNotMatch(positionText(h),/reserved by your own stop/);
+});
+
+// ARCC's trailing stop was placed outside the app, reserved both shares and
+// had no cancel control anywhere. The holding's own screen must show it,
+// name what it is, and cancel exactly that order only after the owner agrees.
+test('a broker stop Trade Review did not place is shown on its holding and cancelled only after the owner confirms',async()=>{
+ const stop={id:'ext-aapl-1',type:'trailing_stop',qty:'2',stopPrice:null,trailPercent:'5',trailPrice:null,highWaterMark:'110.00',status:'new',createdAt:null};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ h.backend.holdingDetails={AAPL:holdingDetailSnapshot('AAPL',{brokerStops:[stop]})};
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.match(positionText(h),/Stop not placed by Trade Review/);assert.match(positionText(h),/trailing stop/);assert.match(positionText(h),/5%/);
+ const button=()=>positionNodes(h).find(x=>x.tagName==='BUTTON'&&x.textContent==='Cancel this broker stop');
+ assert.ok(button(),'the foreign stop has its own control');assert.equal(button().disabled,false);
+ h.backend.confirmAnswer=false;button().events.get('click')();await h.settle();
+ assert.equal(h.backend.brokerStopCancels,undefined,'declining the prompt sends nothing');
+ assert.match(h.backend.confirmations[0],/Cancel the trailing stop on AAPL\?/);assert.match(h.backend.confirmations[0],/places no sell/);
+ h.backend.confirmAnswer=true;button().events.get('click')();await h.settle();
+ assert.deepEqual(h.backend.brokerStopCancels,[{symbol:'AAPL',brokerOrderId:'ext-aapl-1'}]);
+ assert.match(h.elements.get('message').textContent,/Alpaca confirmed the AAPL stop was canceled/);
+});
+test('holding details still render when the broker-stop list is absent, unavailable or malformed only in that field',async()=>{
+ for(const [brokerStops,expect] of [[undefined,null],[null,/could not be checked/],[[],null]]){
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+  h.backend.holdingDetails={AAPL:holdingDetailSnapshot('AAPL',brokerStops===undefined?{}:{brokerStops})};
+  holdingToggle(h).events.get('click')();await h.settle();
+  assert.match(positionText(h),/Cash dividends/,`details render with brokerStops=${JSON.stringify(brokerStops)}`);
+  if(expect)assert.match(positionText(h),expect);
+  assert.ok(!positionNodes(h).some(x=>x.textContent==='Cancel this broker stop'));
+ }
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ h.backend.holdingDetails={AAPL:holdingDetailSnapshot('AAPL',{brokerStops:[{id:'x',type:'limit',qty:'1'}]})};
+ holdingToggle(h).events.get('click')();await h.settle();
+ assert.doesNotMatch(positionText(h),/Cash dividends/,'an unverifiable stop is not rendered as if it were checked');
 });

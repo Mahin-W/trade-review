@@ -89,3 +89,35 @@ test('a holding shows the protect card that gave it a stop, not only the trades 
  assert.deepEqual(out.evaluations.proposals.map(p=>[p.id,p.side,p.qty,p.stopPrice,p.limitPrice]),
   [[intent.id,'protect','6','90.00',null]]);
 });
+
+// The detail page is where the owner meets a stop Trade Review never placed
+// (ARCC's trailing stop), so it must list one -- and only one the journal has
+// never seen, and never an exit-pair leg.
+test('holding details list a standalone broker stop the journal does not know, and nothing else',async t=>{
+ const f=fixture(t);
+ const order=(id,change={})=>({id,client_order_id:'cid-'+id,symbol:'AAPL',side:'sell',type:'trailing_stop',qty:'0.4',filled_qty:'0',status:'new',time_in_force:'gtc',order_class:'simple',trail_percent:'5',hwm:'110',...change});
+ const orders=[order('foreign'),order('leg',{order_class:'oco',type:'stop',stop_price:'90'}),order('mine',{type:'stop',stop_price:'95'}),order('elsewhere',{symbol:'MSFT'}),order('buy',{side:'buy'})];
+ const base=f.read.bind(null,'AAPL','owner');
+ const factory=options=>({getAccount:async()=>f.state.account,getPositions:async()=>f.state.positions,getDividendActivities:async()=>[],getOrders:async()=>orders});
+ const result=await base({clientFactory:factory});
+ const ids=result.brokerStops.map(s=>s.id);
+ assert.ok(ids.includes('foreign'));
+ for(const id of ['leg','elsewhere','buy'])assert.ok(!ids.includes(id),id);
+ assert.ok(ids.includes('mine'),'with an empty journal every standalone stop is foreign');
+ const foreign=result.brokerStops.find(s=>s.id==='foreign');
+ assert.deepEqual({...foreign},{id:'foreign',type:'trailing_stop',qty:'0.4',stopPrice:null,trailPercent:'5',trailPrice:null,highWaterMark:'110',status:'new',createdAt:null});
+ // A failed read is "could not check", never "none".
+ const failed=await base({clientFactory:options=>({...factory(options),getOrders:async()=>{throw new Error('down');}})});
+ assert.equal(failed.brokerStops,null);
+});
+
+test('a stop whose client id the journal holds is never listed as foreign',async()=>{
+ const {foreignBrokerStops}=await import('../src/broker-stops.mjs');
+ const probes=[];
+ const db={prepare:sql=>({bind:id=>({first:async()=>{probes.push({sql,id});return id==='cid-mine'?{hit:1}:null;}})})};
+ const order=(id,change={})=>({id,client_order_id:'cid-'+id,symbol:'AAPL',side:'sell',type:'stop',qty:'1',filled_qty:'0',status:'new',order_class:'simple',stop_price:'90',...change});
+ const stops=await foreignBrokerStops(db,[order('mine'),order('theirs')],'AAPL');
+ assert.deepEqual(stops.map(s=>s.id),['theirs']);
+ // Both journals are probed: a protective child and a card's own order.
+ assert.match(probes[0].sql,/trade_protective_orders WHERE client_order_id=\?1/);assert.match(probes[0].sql,/trade_intents WHERE client_order_id=\?1/);
+});

@@ -200,6 +200,12 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
         const trading=await tradingFactory(env,{now,owner:user.id});
         return json(await withTradeAccess(await trading.overrideProtectionBlock(body),env,user.id));
       }
+      if(url.pathname==='/api/trading/cancel-broker-stop'){
+        method(request,'POST');if(user.id!=='owner')throw new ReviewError(403,'Owner access is required.');
+        if(Object.keys(body).sort().join(',')!=='brokerOrderId,symbol'||!/^[A-Z][A-Z0-9.-]{0,14}$/.test(body.symbol??'')||!/^[A-Za-z0-9_-]{1,128}$/.test(body.brokerOrderId??''))throw new ReviewError(400,'Name the held symbol and the exact broker stop to cancel.');
+        const trading=await tradingFactory(env,{now,owner:user.id});
+        return json(await withTradeAccess(await trading.cancelBrokerStop(body),env,user.id));
+      }
       if (url.pathname === '/api/trade-intents') {
         if(request.method==='GET'){const trading=await tradingFactory(env,{now,owner:user.id});const result=await withTradeAccess(await trading.list(),env,user.id);await observe(env,{component:'requests',subject:'api.trades',ok:true});return json(result);}
         method(request,'POST');

@@ -31,7 +31,7 @@ function harness(changes={}){
    async submitLimitOrder(order){record('POST');assert.equal(options.allowLiveSubmission,true);const response={...order,id:'broker-'+state.sent.size,filled_qty:'0',status:'new',asset_class:'us_equity',order_class:'simple'};state.sent.set(order.client_order_id,response);if(state.submitError)throw state.submitError;return copy(response);},
    async submitProtectiveStop(order){record('STOP');const response={...order,id:'stop-'+state.sent.size,filled_qty:'0',filled_avg_price:null,status:'new',asset_class:'us_equity',order_class:'simple',limit_price:null};state.sent.set(order.client_order_id,response);state.orders.push(response);return copy(response);},
    async getOrderByClientId(id){record('lookup');return copy(state.sent.get(id)??null);},
-   async cancelOrder(id){record('DELETE');assert.equal(options.allowLiveSubmission,true);assert.ok([...state.sent.values()].some(order=>order.id===id));return {accepted:true};}
+   async cancelOrder(id){record('DELETE');assert.equal(options.allowLiveSubmission,true);assert.ok([...state.sent.values()].some(order=>order.id===id));state.onCancel?.(id);return {accepted:true};}
   };
  };
  const service=()=>createLiveTradingService(env,{now:()=>state.now,clientFactory});
@@ -1753,5 +1753,70 @@ test('with protection off a buy is approved and sent even while coverage reads u
   const decided=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
   assert.equal(decided.intent.clientOrderId!=null,true,'the buy must reach the broker despite unresolved coverage');
   assert.ok(!['REJECTED'].includes(decided.intent.state),`unexpected state ${decided.intent.state} (${decided.intent.reason})`);
+ }finally{h.close();}
+});
+
+// ARCC's trailing stop was set up outside Trade Review. It reserved both
+// shares, the journal had never seen it, and so no control in the app could
+// cancel it: the holding was frozen. The owner's cancel must reach exactly
+// such an order and nothing else.
+const foreignStop=(changes={})=>({id:'ext-arcc-1',client_order_id:'external-arcc',symbol:'ARCC',side:'sell',type:'trailing_stop',qty:'2',filled_qty:'0',
+ status:'new',time_in_force:'gtc',order_class:'simple',limit_price:null,stop_price:'18.62',trail_percent:'5',hwm:'19.60',...changes});
+function foreignHarness(order=foreignStop()){
+ const h=harness();h.state.positions=[{symbol:'ARCC',qty:'2.4964',qty_available:'0.4964',market_value:'48.9'}];
+ h.state.orders=[order];h.state.sent.set(order.client_order_id,order);
+ h.state.onCancel=id=>{const hit=h.state.orders.find(o=>o.id===id);if(hit)hit.status='canceled';h.state.orders=h.state.orders.filter(o=>o.id!==id);};
+ return h;
+}
+test('the owner can cancel a broker stop Trade Review never placed, and it is audited and confirmed from the broker',async()=>{
+ const h=foreignHarness();try{
+  const result=await h.service().cancelBrokerStop({symbol:'ARCC',brokerOrderId:'ext-arcc-1'});
+  assert.deepEqual(result.cancel,{requested:true,confirmed:true});
+  assert.equal(result.brokerStop.status,'canceled');assert.equal(result.brokerStop.type,'trailing_stop');
+  assert.equal(result.brokerStop.clientOrderId,undefined,'the client id is the server\'s key, not display data');
+  const deletes=h.calls.filter(c=>c.method==='DELETE');assert.equal(deletes.length,1);assert.equal(deletes[0].privileged,true);
+  const audit=await h.db.prepare("SELECT action,intent_id FROM trade_operator_actions WHERE id='cancel-broker-stop:ext-arcc-1'").first();
+  assert.deepEqual({...audit},{action:'cancel_broker_stop',intent_id:null});
+  assert.equal(h.writes().length,0,'cancelling places nothing');
+  // Once gone it cannot be named again.
+  await assert.rejects(h.service().cancelBrokerStop({symbol:'ARCC',brokerOrderId:'ext-arcc-1'}),e=>e.code==='NOT_FOUND');
+ }finally{h.close();}
+});
+test('an unconfirmed broker-stop cancel says so and may be re-sent while the order is still working',async()=>{
+ const h=foreignHarness();h.state.onCancel=()=>{};try{
+  const first=await h.service().cancelBrokerStop({symbol:'ARCC',brokerOrderId:'ext-arcc-1'});
+  assert.deepEqual(first.cancel,{requested:true,confirmed:false});
+  await h.service().cancelBrokerStop({symbol:'ARCC',brokerOrderId:'ext-arcc-1'});
+  assert.equal(h.calls.filter(c=>c.method==='DELETE').length,2,'no reconciler watches this order, so the tap is the only retry');
+  assert.equal((await h.db.prepare("SELECT COUNT(*) n FROM trade_operator_actions WHERE action='cancel_broker_stop'").first()).n,1);
+ }finally{h.close();}
+});
+test('the broker-stop cancel refuses one leg of an exit pair, a buy-side stop, another symbol and an unheld holding',async()=>{
+ for(const [order,symbol,code] of [
+  [foreignStop({order_class:'oco',type:'stop'}),'ARCC','NOT_FOUND'],
+  [foreignStop({side:'buy'}),'ARCC','NOT_FOUND'],
+  [foreignStop({type:'limit',limit_price:'25'}),'ARCC','NOT_FOUND'],
+  [foreignStop({status:'pending_cancel'}),'ARCC','NOT_FOUND'],
+  [foreignStop({symbol:'AAPL'}),'ARCC','NOT_FOUND'],
+  [foreignStop(),'MSFT','NOT_HELD']]){
+  const h=foreignHarness(order);try{
+   await assert.rejects(h.service().cancelBrokerStop({symbol,brokerOrderId:order.id}),e=>e.code===code,`${JSON.stringify(order).slice(0,80)} -> ${code}`);
+   assert.equal(h.calls.filter(c=>c.method==='DELETE').length,0);
+  }finally{h.close();}
+ }
+ const h=foreignHarness();try{
+  for(const input of [{symbol:'ARCC'},{symbol:'ARCC',brokerOrderId:'ext-arcc-1',qty:'2'},{symbol:'arcc',brokerOrderId:'ext-arcc-1'},{symbol:'ARCC',brokerOrderId:'../x'}])
+   await assert.rejects(h.service().cancelBrokerStop(input),e=>e.code==='INVALID_OPERATOR_ACTION');
+  assert.equal(h.calls.filter(c=>c.method==='DELETE').length,0);
+ }finally{h.close();}
+});
+test('a stop Trade Review placed cannot be cancelled through the broker-stop path, only its reviewed one',async()=>{
+ const h=harness();try{
+  await h.service().activate();const first=await h.service().create(payload()),submitted=await h.service().decide(first.intent.id,{decision:'approve',payloadHash:first.intent.payloadHash});
+  Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'99'});h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'99'}];await h.service().reconcileAll();
+  const child=(await h.service().maintainProtection()).protection,stop=h.state.sent.get(child.clientOrderId);
+  assert.ok(stop&&stop.type==='stop');
+  await assert.rejects(h.service().cancelBrokerStop({symbol:'AAPL',brokerOrderId:stop.id}),e=>e.code==='REVIEWED_STOP');
+  assert.equal(h.calls.filter(c=>c.method==='DELETE').length,0);
  }finally{h.close();}
 });

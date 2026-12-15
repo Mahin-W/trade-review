@@ -1124,12 +1124,22 @@ const holdingDetailsTTL=60000;
 const holdingNewsReasons=new Set([null,'NO_NEWS','ACCESS_DENIED','RATE_LIMITED','PROVIDER_UNAVAILABLE','REDIRECT_BLOCKED','TIMEOUT','TRANSPORT_ERROR','INVALID_RESPONSE']);
 const dateText=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(Date.parse(value));
 const nullableTime=value=>value===null||validTimestamp(value);
+const brokerStopTypes={stop:'stop',stop_limit:'stop-limit',trailing_stop:'trailing stop'};
+const stopDecimal=v=>v===null||typeof v==='string'&&v.length<=32&&/^(?:0|[1-9]\d*)(?:\.\d{1,9})?$/.test(v);
+function validBrokerStop(x){
+  return Boolean(x)&&typeof x.id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(x.id)&&Object.hasOwn(brokerStopTypes,x.type)
+    &&typeof x.qty==='string'&&stopDecimal(x.qty)&&['stopPrice','trailPercent','trailPrice','highWaterMark'].every(k=>stopDecimal(x[k]))
+    &&typeof x.status==='string'&&/^[a-z_]{1,32}$/.test(x.status)&&(x.createdAt===null||validTimestamp(x.createdAt));
+}
 function validHoldingDetails(value,symbol){
   if(!value||value.schemaVersion!==1||value.symbol!==symbol||value.canExecute!==false||!validTimestamp(value.checkedAt)||Date.parse(value.checkedAt)>Date.now()+2000)return false;
   const d=value.dividends,n=value.news,e=value.evaluations;
   if(!d||!['available','partial','unavailable'].includes(d.status)||d.currency!=='USD'||!validTimestamp(d.windowStart)||!validTimestamp(d.windowEnd)||Date.parse(d.windowStart)>Date.parse(d.windowEnd)||d.windowBasis!=='activity_created_at'||typeof d.coverageComplete!=='boolean'||!Number.isInteger(d.pagesRead)||d.pagesRead<0||d.pagesRead>10||!nullableAmount(d.totalNetAmount)||![null,'DIVIDENDS_UNAVAILABLE','DIVIDENDS_INCOMPLETE'].includes(d.reason)||!boundedText(d.note,2000)||!Array.isArray(d.records)||d.records.length>200||!d.records.every(r=>r&&(dateText(r.date)||validTimestamp(r.date))&&displayAmount(r.netAmount)&&nullableAmount(r.qty)&&nullableAmount(r.perShareAmount)))return false;
   if(!n||n.requested!==true||!['available','unavailable'].includes(n.status)||!holdingNewsReasons.has(n.reason)||!validTimestamp(n.retrievedAt)||!validTimestamp(n.queryThrough)||n.possibleDelayMinutes!==15||!boundedText(n.coverage,1000)||typeof n.moreAvailable!=='boolean'||!Array.isArray(n.articles)||n.articles.length>10||!n.articles.every(r=>r&&boundedText(r.headline,1000)&&boundedText(r.source,200)&&safeSourceURL(r.url)&&validTimestamp(r.publishedAt)&&validTimestamp(r.updatedAt)&&validTimestamp(r.retrievedAt)&&Array.isArray(r.symbols)&&r.symbols.length<=50&&r.symbols.includes(symbol)&&r.symbols.every(s=>typeof s==='string'&&/^[A-Z][A-Z0-9.-]{0,14}$/.test(s))))return false;
   if(!e||!['available','unavailable'].includes(e.status)||![null,'EVALUATIONS_UNAVAILABLE'].includes(e.reason)||!boundedText(e.note,2000)||!Array.isArray(e.proposals)||e.proposals.length>5||!e.proposals.every(r=>r&&uuid.test(r.id)&&validTimestamp(r.createdAt)&&tradeStates.has(r.state)&&['buy','sell'].includes(r.side)&&tradeQuantity(r.qty)&&tradePrice(r.limitPrice)&&boundedText(r.rationale,4000)&&boundedText(r.risk,2000)))return false;
+  // brokerStops: null when the read failed, absent from a response cached
+  // before the field existed. Either way the rest of the page still renders.
+  if(value.brokerStops!==undefined&&value.brokerStops!==null&&!(Array.isArray(value.brokerStops)&&value.brokerStops.length<=20&&value.brokerStops.every(validBrokerStop)))return false;
   if(e.snapshot!==null){const x=e.snapshot,p=x?.position;
     if(!x||!uuid.test(x.id)||!validTimestamp(x.asOf)||!validTimestamp(x.validUntil)||Date.parse(x.validUntil)<=Date.parse(x.asOf)||!boundedText(x.source?.title,160)||!safeSourceURL(x.source?.url)||p?.symbol!==symbol||typeof p.usableForExitReview!=='boolean')return false;
     for(const key of ['1d','5d','20d'])if(!(p.returns?.[key]?.valuePercent===null||typeof p.returns?.[key]?.valuePercent==='number'&&Number.isFinite(p.returns[key].valuePercent))||!(p.relativeToSPY?.[key]?.excessPercentagePoints===null||typeof p.relativeToSPY?.[key]?.excessPercentagePoints==='number'&&Number.isFinite(p.relativeToSPY[key].excessPercentagePoints)))return false;
@@ -1163,6 +1173,7 @@ function renderHoldingDetailBody(body,position,{chart=true,totals:withTotals=tru
   if(entry?.error)body.append(element('p','message message-error',entry.error));
   if(data){
     body.append(element('p','tiny-note',`Details checked ${readableTime(data.checkedAt)}${Date.now()-Date.parse(data.checkedAt)>holdingDetailsTTL||state.offline?' · May be stale':''}.`));
+    renderForeignStops(body,position.symbol,data.brokerStops);
     const d=data.dividends;body.append(element('h4','','Cash dividends'));
     if(d.status==='unavailable')body.append(element('p','tiny-note','Dividend activity is unavailable. No zero-income conclusion can be drawn.'));
     else{
@@ -1186,6 +1197,38 @@ function renderHoldingDetailBody(body,position,{chart=true,totals:withTotals=tru
   }else if(!entry?.loading&&!entry?.error&&!state.offline)body.append(element('p','tiny-note','Expand this holding to load additional details.'));
   const refresh=element('button','button button-quiet',entry?.loading?'Loading details…':'Refresh details');refresh.type='button';refresh.dataset.refreshHolding=position.symbol;
   refresh.disabled=Boolean(entry?.loading||state.offline||!state.ready||!state.auth?.authenticated);refresh.addEventListener('click',()=>void loadHoldingDetails(position.symbol,true));body.append(refresh);
+}
+// A stop Trade Review never placed reserves shares exactly like one it did,
+// but the journal cannot see it, so it needs its own line and its own control.
+function renderForeignStops(body,symbol,stops){
+  if(stops===null){body.append(element('p','tiny-note','Broker stops on this holding could not be checked. Refresh details to try again.'));return;}
+  if(!Array.isArray(stops)||!stops.length)return;
+  body.append(element('h4','','Stop not placed by Trade Review'));
+  for(const stop of stops){
+    const box=element('div','holding-evaluation'),facts=element('dl','holding-detail-prices');
+    detail(facts,'Order',brokerStopTypes[stop.type]);detail(facts,'Shares reserved',stop.qty);
+    if(stop.stopPrice)detail(facts,'Trigger',usd(stop.stopPrice));
+    if(stop.trailPercent)detail(facts,'Trails by',`${stop.trailPercent}%`);
+    if(stop.trailPrice)detail(facts,'Trails by',usd(stop.trailPrice));
+    if(stop.highWaterMark)detail(facts,'High-water mark',usd(stop.highWaterMark));
+    box.append(facts,element('p','tiny-note','This order was placed outside Trade Review, so no card approved it and the app does not track it. While it is open its shares cannot be sold here.'));
+    const cancel=element('button','button button-quiet','Cancel this broker stop');cancel.type='button';
+    cancel.disabled=!tradeAvailable()||state.busy||state.loading||state.authBusy;
+    cancel.addEventListener('click',()=>void cancelForeignStop(symbol,stop));
+    box.append(cancel);body.append(box);
+  }
+}
+async function cancelForeignStop(symbol,stop){
+  if(!tradeAvailable()||state.busy||state.loading||state.authBusy||!validBrokerStop(stop))return;
+  if(!confirm(`Cancel the ${brokerStopTypes[stop.type]} on ${symbol}?\n\nIts ${stop.qty} shares become sellable and unprotected. This places no sell; a sale still needs its own approval.`))return;
+  await perform(async()=>{
+    const result=await api('/api/trading/cancel-broker-stop',{symbol,brokerOrderId:stop.id});
+    if(result?.symbol!==symbol||result.brokerStop?.id!==stop.id||typeof result.cancel?.confirmed!=='boolean'||!validTrading(result.trading))throw new Error('Stop cancellation could not be verified. Refresh before taking another action.');
+    state.trading=result.trading;
+    notify(result.cancel.confirmed?`Alpaca confirmed the ${symbol} stop was canceled. Its shares are now sellable and unprotected.`:'Cancellation was sent but is not confirmed yet. The stop may still be active or have filled; refresh to check.');
+    state.nextRefreshAt=Date.now();
+  });
+  void loadHoldingDetails(symbol,true);
 }
 async function loadHoldingDetails(symbol,force=false){
   const view=state.holdingViews[symbol],old=state.holdingDetails[symbol];
