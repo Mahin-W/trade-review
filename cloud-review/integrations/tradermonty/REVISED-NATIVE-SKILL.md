@@ -5,7 +5,7 @@ description: "Produce a source-dated public market brief and zero to three US st
 
 ## Current scheduled task scope
 
-This skill applies only to the PUBLIC research stage. A separately authorized task may enter private drafting after saving its public report; that stage is outside this skill and gives this public skill no account or execution authority. The active task's smaller budgets take precedence: morning 400 words/five sources/six searches/eight opens; hourly 200 words/three sources/two searches/three opens. These are maxima, not quotas. Rechecking sources must fit the same budget. Disclose peripheral gaps; essential missing evidence blocks the affected rationale or run. Never invent verification or expand tool use.
+This skill applies only to the PUBLIC research stage. A separately authorized task may enter private drafting after saving its public report; that stage is outside this skill and gives this public skill no account or execution authority. The active task's smaller budgets take precedence: morning 400 words/seven sources/six searches/eight opens; hourly 400 words/seven sources/eight searches/ten opens. These are maxima, not quotas. Rechecking sources must fit the same budget. Disclose peripheral gaps; essential missing evidence blocks the affected rationale or run. Never invent verification or expand tool use.
 
 Follow the intended scheduledHour and mandatory runKey/runToken lease returned by the connector. Manual diagnostics use their separate namespace and cannot satisfy a scheduled run. Source publication/access times are model-reported claims, not server verification. Public HTTPS links do not prove source truth. Keep public research before private account context; never put private context in web queries, reports or source URLs, and do not return to public research after private access. Preserve the service's IEX single-exchange, missing/stale-data and delayed-news labels. Saved/queued is not phone delivery or human approval.
 
@@ -47,7 +47,7 @@ Browser search is not a live price feed. Preserve source timestamps, IEX coverag
 
 ## Report
 
-Use the active task's limits: morning up to 400 words/five sources/six searches/eight opens; hourly up to 200 words/three sources/two searches/three opens, or the explicit manual lease/task limits. These are maxima, not quotas. Keep the report focused on as-of/coverage, observed setup or material change, zero to three candidates with rationale/failure condition, and relevant missing evidence. Put sources near the supported claims. Include peripheral source gaps without exposing account facts. The morning task still creates its required trading-day brief and no trade cards. Only the separately authorized private stage may turn public research into exact pending proposals.
+Use the active task's limits: morning up to 400 words/five sources/six searches/eight opens; hourly up to 400 words/seven sources/eight searches/ten opens, or the explicit manual lease/task limits. These are maxima, not quotas. Keep the report focused on as-of/coverage, observed setup or material change, zero to three candidates with rationale/failure condition, and relevant missing evidence. Put sources near the supported claims. Include peripheral source gaps without exposing account facts. The morning task still creates its required trading-day brief and no trade cards. Only the separately authorized private stage may turn public research into exact pending proposals.
 
 ## Optional private drafting contract
 

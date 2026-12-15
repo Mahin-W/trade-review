@@ -727,3 +727,52 @@ Workers/D1 free-tier allowances are finite; exhausted CPU, requests or database 
 - [SimpleWebAuthn server documentation](https://simplewebauthn.dev/docs/packages/server)
 
 Caruso FOMO breadth and explicitly labeled JNK high-yield credit context were saved and read back in all seven Claude schedules on November 17. FOMO is the percentage of index constituents above their own five-day average (NCFD / S5FD); the public [creator description](https://www.tradingview.com/script/BeW9EnQX-FOMO-Indicator-of-Stocks-Above-5-Day-Avg/) is a method reference, not a current observation. [Caruso's JNK article](https://content.cmtassociation.org/a/jnk-confirms-risk-on) discusses its 20-day EMA direction. A separate product formally named "Junk Index" was not verified. Prompts require dated readings, honest unavailable-source counts and the existing search budgets, with no invented breadth from the three candidates or EMA from compact returns. No current indicator reading or profitability improvement has been established.
+
+## The briefs were thin because searches ran out, not words
+
+The hourly research briefs were arriving with two to four sources and no company
+filings. The obvious suspect was the word limit, and the obvious second suspect
+was the packaged skill, which still states an hourly budget of 200 words/three
+sources/two searches/three opens. Neither was the cause. The task prompt ends its
+TOOLS line with "this profile/budget prevails" and carried the real budget all
+along; the declared coverage counts say what actually happened:
+
+| run | searches /5 | opens /6 | sources /5 |
+|---|---|---|---|
+| Dec 15 T15 | 2 | 2 | 2 |
+| Dec 15 T14 | 3 | 3 | 3 |
+| Dec 14 T20 | 4 | 3 | 3 |
+| Dec 14 T19 | **5** | 4 | 4 |
+| Dec 14 T18 | **5** | 4 | 4 |
+| Dec 14 T17 | **5** | 4 | 3 |
+| Dec 14 T16 | **5** | 3 | 3 |
+| Dec 14 T15 | **5** | 3 | 3 |
+| Dec 14 T14 | 3 | **6** | **5** |
+
+**Searches hit the cap in five of nine runs; opens never got past four of six.**
+The runs were spending their whole allowance *locating* evidence and finishing
+with budget to *read* it unspent. The morning run bound somewhere else entirely:
+three of six searches, but five of five sources.
+
+So each side moved on the constraint that was actually binding. Hourly goes to 8
+searches/10 opens/7 sources/400 words; the morning run keeps its searches and
+opens and gains sources, 5 to 7. The prompts say the same numbers the server
+issues, because a budget that exists in two places can disagree, and it already
+had: raising one alone either flags every obeying run `overBudget` or leaves the
+new room unused because nobody told the run it was there. A test now starts a
+real lease per hour and compares the issued limits against the numbers parsed out
+of each prompt file, so the two cannot drift apart silently again.
+
+One line of instruction went with it, because a bigger budget does not by itself
+change where the budget goes: *"Opens are the evidence; searches only locate it.
+Do not finish with opens unspent."*
+
+The packaged skill keeps its stale numbers on purpose. It is byte-pinned in
+`ARCHIVE_MANIFEST.json` to the copy published on claude.ai, so editing it here
+would make the repo describe an install that does not exist. The discrepancy is
+written down in `integrations/tradermonty/README.md` instead.
+
+Five planted regressions hold it: the server reverting its search budget, the
+server reverting the source cap, a prompt drifting above what the server issues,
+the spend-opens instruction being dropped, and an honest overrun silently
+ceasing to be recorded.

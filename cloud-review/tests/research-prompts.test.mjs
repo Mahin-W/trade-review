@@ -33,7 +33,10 @@ test('canonical scheduled prompts stay compact without extra model cadence',()=>
 // the lease would have accepted a start for another hour. This is a bloat
 // budget, not a platform limit: integrations/claude-morning-live-backup-20261123.txt
 // is a prompt that actually ran at 14991 characters, so the ceiling is editorial.
- for(const [file,max] of [['claude-intraday-instructions.txt',13150],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+// Raised to 13350 on 2026-12-15 for the wider hourly budget and the one line
+// that says to spend opens rather than searches, which is what the measured
+// coverage counts showed the runs getting wrong.
+ for(const [file,max] of [['claude-intraday-instructions.txt',13350],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
 });
@@ -156,8 +159,11 @@ test('terminal receipts require completed workflow and zero-card reasons remain 
  assert.match(morning,/ranked exits\/retains\/new ideas with reasons, investment gap\/binding constraints/);
 });
 test('bounded public work and compact private summaries preserve subscription efficiency',()=>{
- assert.match(hourly,/Max 5 searches\/6 attempted opens\/3 compact market calls\/5 sources\/300-word report\/5 candidates/);
- assert.match(morning,/Max 6 searches\/8 attempted opens\/3 compact market calls\/5 sources\/400-word report\/3 research candidates/);
+ assert.match(hourly,/Max 8 searches\/10 attempted opens\/3 compact market calls\/7 sources\/400-word report\/5 candidates/);
+ assert.match(morning,/Max 6 searches\/8 attempted opens\/3 compact market calls\/7 sources\/400-word report\/3 research candidates/);
+ // The prompt's numbers must equal the server's, or every run is flagged
+ // overBudget for obeying its own instructions.
+ assert.match(hourly,/Opens are the evidence; searches only locate it/);
  each([/No extra model run\/cadence/]);
  assert.match(hourly,/PRIVATE: reviewed\/total\/hold\/exit\/unavailable/);
  assert.match(schedule.promptGeneration.status,/Local.*live Claude save\/readback.*pending/);

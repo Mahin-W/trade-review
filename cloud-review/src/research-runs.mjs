@@ -22,7 +22,13 @@ export function validResearchRunKey(key){return typeof key==='string'&&(/^(?:res
 // five proposals and three market reads rather than three and two, so a single
 // slot can act on more than one name; the money is still bounded by the daily
 // turnover allowance and every card still needs its own approval.
-function limits(row){return row.kind==='scheduled'&&row.scheduled_hour===9?{webSearches:6,sourceOpens:8,market:3,context:2,proposal:0,reportWords:400,sources:5}:row.kind==='scheduled'?{webSearches:5,sourceOpens:6,market:3,context:3,proposal:5,reportWords:300,sources:5}:{webSearches:6,sourceOpens:8,market:3,context:3,proposal:5,reportWords:400,sources:5};}
+// Measured on 2026-12-15 across nine runs: the hourly budget bound on SEARCHES,
+// not opens. Five of nine spent all 5 searches and opened only 3-4 of 6, so the
+// brief was thin on evidence it still had budget to read. The morning run bound
+// elsewhere -- 3 of 6 searches but 5 of 5 sources -- so only its source cap moves.
+// Raising these without raising the prompts would flag every run overBudget, and
+// raising the prompts without these would do the same; they move together.
+function limits(row){return row.kind==='scheduled'&&row.scheduled_hour===9?{webSearches:6,sourceOpens:8,market:3,context:2,proposal:0,reportWords:400,sources:7}:row.kind==='scheduled'?{webSearches:8,sourceOpens:10,market:3,context:3,proposal:5,reportWords:400,sources:7}:{webSearches:6,sourceOpens:8,market:3,context:3,proposal:5,reportWords:400,sources:5};}
 function progress(row){
  const cap=limits(row),used={market:row.used_market,context:row.used_context,proposal:row.used_proposal};
  return {budget:{used,remaining:Object.fromEntries(Object.entries(used).map(([operation,count])=>[operation,Math.max(0,cap[operation]-count)]))},publicResearchSaved:Boolean(row.public_report_id&&row.coverage),privateStarted:row.private_started===1};

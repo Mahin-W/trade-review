@@ -19,7 +19,7 @@ Anthropic's current instructions describe **Customize > Skills > + > Create skil
 2. In your own Claude account, upload `trade-review-market-research.zip` using the custom-skill upload control and verify its displayed name. Do not upload the parent integration directory or the upstream repository.
 3. Enable only this reviewed skill for the intended research workflow. This package does not authorize broader capabilities or another connector. Claude's platform may require its code-execution capability for skills generally; this package itself contains no executable code and instructs the research workflow not to execute code.
 4. If you choose to amend the existing task, append the exact text from `TASK_PROMPT_ADDENDUM.md`, preserving its existing schedule, output destination, tool permissions, and approvals. Merely uploading the skill does not prove that an existing scheduled task will use it.
-5. Preview a research-only run and confirm the skill was loaded, primary sources were actually opened, dates and uncertainties are visible, the report follows its task budget (morning400 words/five sources; hourly200 words/three sources), and zero to three candidates are supported. Inspect any draft destination only if it was separately authorized. Do not treat a successful upload or sensible-looking answer as proof of decision quality.
+5. Preview a research-only run and confirm the skill was loaded, primary sources were actually opened, dates and uncertainties are visible, the report follows its task budget (morning400 words/five sources; hourly400 words/seven sources), and zero to three candidates are supported. Inspect any draft destination only if it was separately authorized. Do not treat a successful upload or sensible-looking answer as proof of decision quality.
 
 No installation or live Claude run was performed during package creation. The included validation checks file integrity and the archive structure; it does not establish future model behavior or profitability.
 
@@ -50,3 +50,14 @@ consolidates the two reference documents into its instructions.
 ## Reliability revision prepared locally
 
 `REVISED-NATIVE-SKILL.md` is the replacement for the native editor. It scopes the skill to public research, preserves separate private-drafting authority, and applies the smaller task budgets. It has not been saved to Claude by the packaging step. `INSTALLED-SKILL.md`, `INSTALLED-v1.zip`, and `INSTALLED.json` retain the original installation evidence. The alternative upload ZIP and its manifest now match the revised package source.
+
+## The packaged skill states a budget it no longer governs
+
+The packaged `trade-review-market-research/SKILL.md` is byte-pinned in `ARCHIVE_MANIFEST.json`
+to the copy published at `skill_01JEmXDALQ9ktPXzoxDnk2Sa`, so it is left exactly as installed.
+It still states an hourly budget of 200 words/three sources/two searches/three opens.
+
+That text does not govern the scheduled runs and never did: each task prompt ends its TOOLS
+line with "this profile/budget prevails", and the generated prompts carry the real budget.
+The packaged numbers only become wrong-and-live if the skill is republished without them.
+Republishing it is the step that would fix the record; until then this note is the record.

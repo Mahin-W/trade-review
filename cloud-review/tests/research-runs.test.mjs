@@ -4,6 +4,7 @@ import {database} from './db.mjs';
 import {createResearchRuns,createResearchRunGuard,scheduledResearchSlot} from '../src/research-runs.mjs';
 import {createPortfolioReview} from '../src/portfolio-review.mjs';
 import {createResearch} from '../src/research-store.mjs';
+import {readFileSync} from 'node:fs';
 const NOW=Date.parse('2026-11-16T15:05:00.000Z'),key='research-20261116T15';
 const calendarForDate=async date=>[{date,open:'09:30',close:'16:00'}];
 const start={runKey:key,scheduledHour:10,attemptKey:'fixture'};
@@ -66,9 +67,9 @@ async function completedWithSearches(searches){
 }
 
 test('an honest search overrun is recorded, not punished with the whole slot',async()=>{
- const completed=await completedWithSearches(6);
+ const completed=await completedWithSearches(9);
  assert.equal(completed.status,'COMPLETED','one search over budget must not destroy an hour of research');
- assert.equal(completed.coverage.searches,6,'the honest count is stored, never clamped to look compliant');
+ assert.equal(completed.coverage.searches,9,'the honest count is stored, never clamped to look compliant');
  assert.deepEqual(completed.coverage.overBudget,{searches:1},'the overrun is recorded so it stays visible');
 });
 
@@ -83,10 +84,37 @@ test('a within-budget report records no overrun, and an implausible count is sti
 });
 
 test('a two-search overrun survives too, and sources over budget are recorded not refused',async()=>{
- // Raising only the server rule left the MCP input schema rejecting 7 searches,
- // so an overrun of two still cost the slot. The boundary now sits at the edge
- // of plausibility, not one past the budget.
- const completed=await completedWithSearches(7);
+ // Raising only the server rule once left the MCP input schema rejecting a
+ // two-search overrun, so it still cost the slot. The boundary sits at the edge
+ // of plausibility, not one past the budget -- which is why raising the budget
+ // from 5 to 8 moves these counts but changes no rule.
+ const completed=await completedWithSearches(10);
  assert.equal(completed.status,'COMPLETED');
  assert.deepEqual(completed.coverage.overBudget,{searches:2});
+});
+
+// The budget exists in two places that must agree: the prompt the model obeys
+// and the server that scores it. They drifted apart once already -- the packaged
+// skill still states an hourly 200 words/3 sources/2 searches/3 opens that the
+// task prompt overrides -- and the failure mode is silent: a run that follows
+// its instructions is flagged overBudget for it, or leaves budget unspent
+// because nobody told it the budget grew. Nothing compared the two until here.
+function statedBudget(file){
+ const text=readFileSync(new URL('../integrations/'+file,import.meta.url),'utf8');
+ const m=text.match(/Max (\d+) searches\/(\d+) attempted opens\/(\d+) compact market calls\/(\d+) sources\/(\d+)-word report/);
+ assert.ok(m,`${file} must state its budget in the canonical shape`);
+ return {webSearches:+m[1],sourceOpens:+m[2],market:+m[3],sources:+m[4],reportWords:+m[5]};
+}
+test('the budget the prompts state is the budget the server issues',async()=>{
+ // Each hour is started on a clock inside its own slot: the lease refuses to
+ // relabel delayed work as another hour, which is the rule being relied on here.
+ for(const [file,hour,at] of [['claude-intraday-instructions.txt',10,NOW],['claude-morning-instructions.txt',9,Date.parse('2026-11-16T14:05:00.000Z')]]){
+  const db=database(),runs=createResearchRuns(db,{now:()=>at,calendarForDate});
+  try{
+   const lease=await runs.start({runKey:scheduledResearchSlot(at,hour).runKey,scheduledHour:hour,attemptKey:'budget-agreement'});
+   const stated=statedBudget(file);
+   for(const field of ['webSearches','sourceOpens','market','sources','reportWords'])
+    assert.equal(lease.limits[field],stated[field],`${file} states ${field}=${stated[field]} but the server issues ${lease.limits[field]}`);
+  }finally{db.close();}
+ }
 });
