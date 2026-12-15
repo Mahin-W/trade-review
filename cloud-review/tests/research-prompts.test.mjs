@@ -37,8 +37,9 @@ test('canonical scheduled prompts stay compact without extra model cadence',()=>
 // that says to spend opens rather than searches, which is what the measured
 // coverage counts showed the runs getting wrong. Raised again to 14500 the same
 // day for the SHORTS line and the unhedged-protection rule, both of which the
-// server enforces and a run cannot infer.
- for(const [file,max] of [['claude-intraday-instructions.txt',14500],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
+// server enforces and a run cannot infer. Raised to 15600 the same day for the
+// INTRADAY STYLE line (owner asked for day trading) and the today-session fields.
+ for(const [file,max] of [['claude-intraday-instructions.txt',15600],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
 });
@@ -88,7 +89,12 @@ test('source timing, coverage and honest partial evidence remain explicit',()=>{
  each([/Coverage=review period, not publication window/,/separate publishedAt\/event\/period\/accessedAt/,/No new release alone is no failure/,/old\/stale\/undated pages\/empty searches cannot prove coverage/,/Access\/publication model-reported\/unverified/,/current asOf\/UTC ISO coverage windows\/counts\/sources\[\{url,accessedAt\}\]/,/ALL sourceOpens count, unavailableSources=failures, sources=accessed support/,/sources\.length \+ unavailableSources <= sourceOpens/,/Require current opened support\/disclose peripheral failures/,/Essential evidence\/data stale\/gap => SOURCE_UNAVAILABLE\/DATA_UNAVAILABLE; quota=>TOOL_LIMIT/]);
 });
 test('practical supported setups do not invent prerequisites or indicators',()=>{
- each([/momentum\/rebounds\/affordable names\/ETFs/,/1\/5\/20-day returns\/SPY/,/supported rationale\/plausible failure condition/,/address counterevidence\/unknowns/,/negative long-term returns\/uncertainty alone no veto/,/No news\/catalyst\/exhaustive fundamentals\/counterthesis\/probability\/indicator prerequisite/,/One current primary source\+prices can suffice/,/drop unsupported claims/,/Essential identity\/rationale\/price\/sizing\/stop gaps block card/,/disclose peripheral gaps in report\/card risk/,/lastBar=completed adjusted IEX daily, not intraday; IEX=one exchange/,/Keep freshness\/quality; missing not zero\/news may lag15min/,/Never invent VWAP\/ATR\/RSI\/intraday bars\/volume averages/]);
+ each([/momentum\/rebounds\/affordable names\/ETFs/,/1\/5\/20-day returns\/SPY/,/supported rationale\/plausible failure condition/,/address counterevidence\/unknowns/,/negative long-term returns\/uncertainty alone no veto/,/No news\/catalyst\/exhaustive fundamentals\/counterthesis\/probability\/indicator prerequisite/,/One current primary source\+prices can suffice/,/drop unsupported claims/,/Essential identity\/rationale\/price\/sizing\/stop gaps block card/,/disclose peripheral gaps in report\/card risk/,/Keep freshness\/quality; missing not zero\/news may lag15min/]);
+ // The morning run is premarket, so it has no session yet; the hourly runs now
+ // receive today's partial IEX session and are told to use only those fields.
+ assert.match(morning,/lastBar=completed adjusted IEX daily, not intraday; IEX=one exchange/);assert.match(morning,/Never invent VWAP\/ATR\/RSI\/intraday bars\/volume averages/);
+ eachHourly([/today=live partial IEX session on every get_market_data symbol and holding/,/Use returned today fields only; unavailable today is unknown, not flat/,/Never invent ATR\/RSI\/intraday bars\/volume averages/]);
+ for(const text of hourlyFiles)assert.doesNotMatch(text,/Never invent VWAP/,'VWAP is now returned, not invented');
 });
 test('optional Caruso FOMO and JNK never consume unbounded budget or block supported trading',()=>{
  each([/OPTIONAL: Caruso FOMO\/JNK credit context only if sourced\/dated within budget/,/no invented readings\/proxies\/EMA from returns/,/Missing never blocks trades/]);
@@ -277,6 +283,12 @@ test('the exit pair is explained with its economics, not just its syntax',()=>{
 // server enforces, or every short a run drafts is refused at approval, and it
 // has to say that a short's stop is mandatory even while longs are unhedged --
 // the opposite of what it tells the run about buys.
+// Owner, 2026-12-15: "a little more aggressive and day trading like".
+test('hourly prompts trade today\u2019s tape, exit first, bank one daily move and flatten intraday-only positions at 15:00',()=>{
+ eachHourly([/INTRADAY STYLE \(owner, 2026-12-15\): Lean day-trader/,/Default horizon is the current session/,/today\.excessVsSPYPercentagePoints>0, last above vwap, rangePositionPercent>=60/,
+  /EXITS first every hour/,/bank a gain of about one daily move \(volatility20d\/15\.87\)/,/15:00 slot: flatten positions held only for an intraday thesis/,/No ping-pong/,/pays the spread twice/,/negative today\/5d\/20d excess vs SPY, last below today's vwap/]);
+ assert.doesNotMatch(morning,/INTRADAY STYLE/,'the morning run drafts nothing');
+});
 test('hourly prompts permit shorts only under the enforced rules, with a mandatory buy-stop',()=>{
  eachHourly([/SHORTS: Only when trading\.shorting\.enabled/,/shortMaximumNotional>0 \(shortBlockers empty\)/,
   /loss has no ceiling/,/Require evidence of decline, not merely a big rise/,

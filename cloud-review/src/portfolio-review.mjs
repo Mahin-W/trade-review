@@ -16,16 +16,24 @@ const windows=shape=>z.object(Object.fromEntries(['1d','5d','20d'].map(key=>[key
 const returnSchema=windows({valuePercent:numeric,startDate:date,endDate:date,reason:reasons});
 const relativeSchema=windows({excessPercentagePoints:numeric,startDate:date,endDate:date,reason:reasons});
 const quoteSchema=z.object({status:z.enum(['available','unavailable']),reason:reasons,bid:numeric,ask:numeric,timestamp:timestamp.nullable(),isFresh:z.boolean(),ageSeconds:z.number().finite().nonnegative().nullable()});
+// Today's partial IEX session (see market-data.mjs). Optional so a snapshot
+// saved before it existed still verifies; an unreadable block is reported as
+// unavailable rather than failing the whole holdings review.
+const pct=z.number().finite().min(-1e6).max(1e6).nullable(),price=z.number().finite().positive().max(1e9).nullable();
+const todaySchema=z.object({status:z.enum(['available','unavailable']),reason:z.string().max(40).regex(/^[A-Z_]+$/).nullable(),sessionDate:date,asOf:timestamp.nullable(),
+ open:price,high:price,low:price,last:price,vwap:price,iexVolume:z.number().finite().nonnegative().max(1e13).nullable(),previousClose:price,
+ changePercent:pct,fromOpenPercent:pct,rangePositionPercent:z.number().finite().min(0).max(100).nullable(),excessVsSPYPercentagePoints:pct});
+const UNAVAILABLE_TODAY={status:'unavailable',reason:'INVALID_RESPONSE',sessionDate:null,asOf:null,open:null,high:null,low:null,last:null,vwap:null,iexVolume:null,previousClose:null,changePercent:null,fromOpenPercent:null,rangePositionPercent:null,excessVsSPYPercentagePoints:null};
 const positionSchema=z.object({symbol,qty:signed,qtyAvailable:signed,marketValue:signed,
  protection:z.object({coverage:z.enum(['none','partial','full','unknown']),protectedQty:decimal.nullable(),unprotectedQty:decimal.nullable()}),
  quote:quoteSchema,history:z.object({status:z.enum(['complete','partial','unavailable']),reason:reasons,asOfDate:date,expectedThroughDate:date}),
- returns:returnSchema,relativeToSPY:relativeSchema,usableForExitReview:z.boolean()});
+ returns:returnSchema,relativeToSPY:relativeSchema,usableForExitReview:z.boolean(),today:todaySchema.optional()});
 export const portfolioReviewSchema=z.object({schemaVersion:z.literal(1),id:z.string().uuid(),asOf:timestamp,contextAsOf:timestamp,validUntil:timestamp,
  scope:z.literal('private_portfolio_research'),canExecute:z.literal(false),status:z.enum(['complete','partial','empty']),
  source:z.object({title:z.string().min(1).max(160),url:z.string().url().max(2048)}),
  coverage:z.object({holdingsCount:z.number().int().min(0).max(50),returnedCount:z.number().int().min(0).max(50),usableCount:z.number().int().min(0).max(50),unavailableSymbols:z.array(symbol).max(50),quoteIssueSymbols:z.array(symbol).max(50)}),
  positions:z.array(positionSchema).max(50),
- interpretation:z.literal('Dated Alpaca IEX observations; completed adjusted sessions, not today’s intraday returns, original entry thesis, forecasts, or execution authority. Source access is private; selected-symbol context and owner approval remain required.')});
+ interpretation:z.enum(['Dated Alpaca IEX observations; completed adjusted sessions, not today’s intraday returns, original entry thesis, forecasts, or execution authority. Source access is private; selected-symbol context and owner approval remain required.','Dated Alpaca IEX observations: completed adjusted sessions plus today’s partial IEX session where available; not original entry thesis, forecasts, or execution authority. Source access is private; selected-symbol context and owner approval remain required.'])});
 function clock(now){const at=now();if(!Number.isSafeInteger(at)||at<0)fail(503,'Private portfolio review clock is unavailable.');return at;}
 function binding(env){
  if(env?.ALPACA_READ_MODE!=='live'||typeof env.ALPACA_EXPECTED_ACCOUNT_ID!=='string'||!env.ALPACA_EXPECTED_ACCOUNT_ID||env.ALPACA_EXPECTED_ACCOUNT_ID.length>128)fail(503,'Private portfolio review account binding is unavailable.');
@@ -72,7 +80,8 @@ function compactPosition(position,raw,context,asOf){
    const a=returns[key],b=relativeToSPY[key];return a.reason===null&&b.reason===null&&a.valuePercent!==null&&b.excessPercentagePoints!==null&&a.startDate!==null&&a.endDate===history.expectedThroughDate&&a.startDate===b.startDate&&a.endDate===b.endDate;
   });
   const protection=context.protection?.positions?.find(p=>p.symbol===position.symbol)??{coverage:'unknown',protectedQty:null,unprotectedQty:null};
-  return positionSchema.parse({...position,protection,quote,history,returns,relativeToSPY,usableForExitReview:usable});
+  const parsedToday=todaySchema.safeParse(raw.today),today=parsedToday.success?parsedToday.data:UNAVAILABLE_TODAY;
+  return positionSchema.parse({...position,protection,quote,history,returns,relativeToSPY,usableForExitReview:usable,today});
  }catch{fail(503,'A private portfolio observation could not be verified.');}
 }
 
@@ -92,7 +101,7 @@ export async function createPortfolioReview(env,{runKey,runToken,context},{now=D
  const output=portfolioReviewSchema.parse({schemaVersion:1,id,asOf:new Date(observed).toISOString(),contextAsOf:context.asOf,validUntil:new Date(validUntil).toISOString(),scope:'private_portfolio_research',canExecute:false,
   status:!rows.length?'empty':rows.some(p=>!p.quote.isFresh||p.history.status!=='complete'||Object.values(p.returns).some(r=>r.reason!==null||r.valuePercent===null)||Object.values(p.relativeToSPY).some(r=>r.reason!==null||r.excessPercentagePoints===null))?'partial':'complete',source:{title:`Private Alpaca portfolio review — ${new Date(observed).toISOString()}`,url:`${env.APP_ORIGIN}/api/trading/portfolio-reviews/${id}`},
   coverage:{holdingsCount:rows.length,returnedCount:rows.length,usableCount:rows.length-unavailableSymbols.length,unavailableSymbols,quoteIssueSymbols},positions:rows,
-  interpretation:'Dated Alpaca IEX observations; completed adjusted sessions, not today’s intraday returns, original entry thesis, forecasts, or execution authority. Source access is private; selected-symbol context and owner approval remain required.'});
+  interpretation:'Dated Alpaca IEX observations: completed adjusted sessions plus today’s partial IEX session where available; not original entry thesis, forecasts, or execution authority. Source access is private; selected-symbol context and owner approval remain required.'});
  const payload=JSON.stringify(output);if(new TextEncoder().encode(payload).length>150000)fail(503,'Private portfolio evidence exceeds its storage bound.');
  await env.DB.batch([
   env.DB.prepare('DELETE FROM portfolio_reviews WHERE id IN (SELECT id FROM portfolio_reviews WHERE created_at<? ORDER BY created_at LIMIT 32)').bind(at-90*DAY),

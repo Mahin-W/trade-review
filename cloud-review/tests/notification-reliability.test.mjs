@@ -285,3 +285,24 @@ test('health alerts are held on a confirmed non-trading day; the owner\'s own tr
   assert.equal(sent.some(m=>m.healthAlertId),true);
  }finally{db.close();}
 });
+
+// 2026-12-15: the owner tapped "Enable shorting" and the watchdog, still
+// demanding cash-only settings, reported the account READINESS_BLOCKED.
+test('watchdog judges broker settings by the owner shorting activation, not cash-only alone',async()=>{
+ const run=async({activated,config,shortValue='0'})=>{const db=database();try{
+  const now=Date.now(),env={DB:db,ALPACA_READ_KEY:'synthetic',ALPACA_READ_SECRET:'synthetic',ALPACA_READ_MODE:'live',ALPACA_EXPECTED_ACCOUNT_ID:'synthetic'};
+  if(activated)await db.prepare('INSERT INTO live_trading_activation(account_id,policy_version,activated_at) VALUES(?,?,?)').bind('synthetic','live-shorting-v1-20261215',new Date(now-60000).toISOString()).run();
+  const clientFactory=()=>({getCalendar:async date=>[{date,open:'09:30',close:'16:00'}],getAccount:async()=>({id:'synthetic',status:'ACTIVE',currency:'USD',trading_blocked:false,account_blocked:false,trade_suspended_by_user:false,short_market_value:shortValue,cash:'1000'}),
+   getClock:async()=>({timestamp:new Date(now).toISOString(),is_open:false}),getAccountConfiguration:async()=>config,getLatestQuotes:async()=>({})});
+  await createWatchdog(env,{now:()=>now,clientFactory}).runChecks({reconcile:async()=>({intents:[]})});
+  const row=async subject=>(await db.prepare("SELECT ok,code FROM health_observations WHERE component='broker' AND subject=?").bind(subject).first());
+  return {configuration:await row('configuration'),account:await row('')};
+ }finally{db.close();}};
+ const shorting={max_margin_multiplier:'2',no_shorting:false},cash={max_margin_multiplier:'1',no_shorting:true};
+ assert.equal((await run({activated:false,config:cash})).configuration.ok,1);
+ assert.equal((await run({activated:true,config:cash})).configuration.ok,1,'shorting off again is still accepted');
+ assert.equal((await run({activated:true,config:shorting})).configuration.ok,1,'the owner-enabled shorting setup is not a blocked account');
+ assert.equal((await run({activated:false,config:shorting})).configuration.ok,0,'2x without the owner tap stays blocked');
+ const held=await run({activated:true,config:shorting,shortValue:'-120.50'});assert.equal(held.account.ok,1,'an open short under activated shorting is not ACCOUNT_BLOCKED');
+ assert.equal((await run({activated:false,config:cash,shortValue:'-120.50'})).account.ok,0,'a short without activation is still flagged');
+});

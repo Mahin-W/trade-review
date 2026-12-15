@@ -49,6 +49,7 @@ for(const scenario of ['buy-accepted','sell-accepted','buy-unknown','sell-unknow
   if(url.pathname==='/v2/calendar')return Response.json([{date:url.searchParams.get('start'),open:'09:30',close:'16:00'}]);
   if(url.pathname.startsWith('/v2/assets/'))return Response.json({symbol:url.pathname.split('/').at(-1),class:'us_equity',exchange:'NASDAQ',status:'active',tradable:true,fractionable:true});
   if(url.pathname==='/v2/stocks/quotes/latest')return Response.json({quotes:Object.fromEntries(url.searchParams.get('symbols').split(',').map(symbol=>[symbol,{bp:99.99,ap:100,t:stamp(approvedRequest&&scenario.endsWith('risk-rejected')?-900001:0)}]))});
+  if(url.pathname==='/v2/stocks/snapshots')return Response.json(Object.fromEntries(url.searchParams.get('symbols').split(',').map(symbol=>[symbol,{dailyBar:{t:stamp(0),o:100,h:101,l:99,c:100,v:1000,vw:100}}])));
   if(url.pathname==='/v2/stocks/bars')return Response.json({bars:Object.fromEntries(url.searchParams.get('symbols').split(',').map(symbol=>[symbol,[]])),next_page_token:null});
   unexpected.push(url.pathname);throw Error('Unexpected broker route');
  });

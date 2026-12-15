@@ -114,6 +114,7 @@ test('a newly fetched result contains no account data and revocation blocks the 
   if(path==='/v2/calendar')return Response.json([{date:'2026-11-16',open:'09:30',close:'16:00'}]);
   if(path==='/v2/stocks/quotes/latest')return Response.json({quotes:{AAPL:{t:'2026-11-17T14:59:59Z',bp:99,ap:100},SPY:{t:'2026-11-17T14:59:59Z',bp:200,ap:201}}});
   if(path==='/v2/stocks/bars')return Response.json({bars:{AAPL:[{t:'2026-11-16T05:00:00Z',o:100,h:101,l:99,c:100,v:1000}]},next_page_token:null});
+  if(path==='/v2/stocks/snapshots')return Response.json({AAPL:{dailyBar:{t:'2026-11-17T05:00:00Z',o:100,h:102,l:99,c:101,v:500,vw:100.5},prevDailyBar:{t:'2026-11-16T05:00:00Z',o:100,h:101,l:99,c:100,v:1000},minuteBar:{t:'2026-11-17T14:59:00Z',o:101,h:101,l:101,c:101,v:10}}});
   assert.fail('Unexpected intercepted route');
  };
  let callback;
@@ -121,10 +122,10 @@ test('a newly fetched result contains no account data and revocation blocks the 
   env:{ALPACA_READ_MODE:'live',ALPACA_READ_KEY:'fixture-key',ALPACA_READ_SECRET:'fixture-secret',ALPACA_EXPECTED_ACCOUNT_ID:'PRIVATE_ACCOUNT'},
   runGuard:async()=>{},now:()=>Date.parse('2026-11-17T15:00:00Z'),requireAccess:async()=>{if(!allowed)throw new ReviewError(403,'PRIVATE_ACCESS_ERROR');}
  });
- const result=await callback({symbols:['AAPL']});assert.equal(result.isError,false);assert.equal(reads,3);
- assert.equal(result.structuredContent.symbols[0].quote.isFresh,true);assert.equal(result.structuredContent.symbols[0].metrics.returns['1d'].valuePercent,null);
+ const result=await callback({symbols:['AAPL']});assert.equal(result.isError,false);assert.equal(reads,4);
+ assert.equal(result.structuredContent.symbols[0].quote.isFresh,true);assert.equal(result.structuredContent.symbols[0].today.changePercent,1);assert.equal(result.structuredContent.symbols[0].today.rangePositionPercent,66.6667);assert.equal(result.structuredContent.benchmark.today.reason,'NO_SESSION_DATA');assert.equal(result.structuredContent.symbols[0].metrics.returns['1d'].valuePercent,null);
  assert.doesNotMatch(JSON.stringify(result),/fixture-key|fixture-secret|PRIVATE_ACCOUNT/);
- allowed=false;const denied=await callback({symbols:['AAPL']});assert.equal(denied.isError,true);assert.equal(reads,3);
+ allowed=false;const denied=await callback({symbols:['AAPL']});assert.equal(denied.isError,true);assert.equal(reads,4);
  assert.doesNotMatch(JSON.stringify(denied),/PRIVATE_ACCESS_ERROR/);
 });
 

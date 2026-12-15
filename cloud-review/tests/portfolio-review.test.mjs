@@ -187,3 +187,12 @@ test('a holding whose available shares contradict its sign is still refused',asy
   await assert.rejects(f.create(),e=>e.status===503,JSON.stringify(change));
  }
 });
+
+test('holdings carry today’s session for intraday exits, and a bad block degrades instead of failing',async t=>{
+ const f=await fixture(t),today={status:'available',reason:null,sessionDate:'2026-11-17',asOf:iso(AT-60000),open:100,high:104,low:99,last:103,vwap:101.5,iexVolume:5000,previousClose:100,changePercent:3,fromOpenPercent:3,rangePositionPercent:80,excessVsSPYPercentagePoints:2.5};
+ const saved=await f.create({readMarket:async()=>({retrievedAt:iso(AT),calendar:{status:'available'},symbols:[{...available('AAPL'),today},{...available('MSFT'),today:{status:'available',last:'not a number'}}],benchmark:available('SPY')})});
+ assert.deepEqual(saved.positions.find(p=>p.symbol==='AAPL').today,today);
+ const bad=saved.positions.find(p=>p.symbol==='MSFT').today;assert.equal(bad.status,'unavailable');assert.equal(bad.last,null);
+ assert.match(saved.interpretation,/today’s partial IEX session/);
+ assert.ok(api.portfolioReviewSchema.safeParse({...saved,interpretation:'Dated Alpaca IEX observations; completed adjusted sessions, not today’s intraday returns, original entry thesis, forecasts, or execution authority. Source access is private; selected-symbol context and owner approval remain required.'}).success,'a review saved before this change still verifies');
+});

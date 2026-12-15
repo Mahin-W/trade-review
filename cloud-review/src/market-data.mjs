@@ -177,6 +177,26 @@ function newsFor(result,requested,symbols,retrievedAt,asOf){
  }catch{return {...base,reason:'INVALID_RESPONSE'};}
 }
 
+// Today's partial session, so an hourly run can see what the stock is doing
+// NOW rather than only how yesterday closed. One snapshots request covers every
+// symbol. Before the open the provider's daily bar is still yesterday's, which
+// is reported as SESSION_NOT_STARTED, never passed off as today.
+const four=value=>Number.isFinite(value)?Number(value.toFixed(4)):null;
+const positive=value=>typeof value==='number'&&Number.isFinite(value)&&value>0;
+function emptyToday(reason){return {status:'unavailable',reason,sessionDate:null,asOf:null,open:null,high:null,low:null,last:null,vwap:null,iexVolume:null,previousClose:null,changePercent:null,fromOpenPercent:null,rangePositionPercent:null,excessVsSPYPercentagePoints:null};}
+function todayFor(raw,reason,today,retrievedAt){
+ if(reason)return emptyToday(reason);
+ if(!object(raw))return emptyToday('NO_SESSION_DATA');
+ const d=raw.dailyBar,p=raw.prevDailyBar,m=raw.minuteBar;
+ if(!object(d)||!instant(d.t))return emptyToday('NO_SESSION_DATA');
+ if(dateInNewYork(Date.parse(d.t))!==today)return emptyToday('SESSION_NOT_STARTED');
+ if(![d.o,d.h,d.l,d.c].every(positive)||d.h<d.l||d.o<d.l||d.o>d.h||d.c<d.l||d.c>d.h||typeof d.v!=='number'||!Number.isFinite(d.v)||d.v<0)return emptyToday('INVALID_RESPONSE');
+ const previousClose=object(p)&&instant(p.t)&&dateInNewYork(Date.parse(p.t))<today&&positive(p.c)?p.c:null;
+ const asOf=object(m)&&instant(m.t)&&dateInNewYork(Date.parse(m.t))===today&&Date.parse(m.t)<=Date.parse(retrievedAt)+2000?new Date(Date.parse(m.t)).toISOString():null;
+ return {status:'available',reason:null,sessionDate:today,asOf,open:d.o,high:d.h,low:d.l,last:d.c,vwap:positive(d.vw)&&d.vw>=d.l&&d.vw<=d.h?d.vw:null,iexVolume:d.v,previousClose,
+  changePercent:previousClose?four((d.c/previousClose-1)*100):null,fromOpenPercent:four((d.c/d.o-1)*100),rangePositionPercent:d.h>d.l?four((d.c-d.l)/(d.h-d.l)*100):null,excessVsSPYPercentagePoints:null};
+}
+
 /** Read-only bounded observations. No cache, strategy, account read or order path. */
 export async function readMarketData(env,input,options={}){
  return readDataset(env,validateInput(input),options);
@@ -207,23 +227,26 @@ async function readDataset(env,{symbols,includeNews,includeBars},{now=Date.now,f
   const response=await fetchImpl(url,init),value=await boundedJSON(response,init.signal);
   return new Response(JSON.stringify(value),{status:response.status,headers:{'Content-Type':'application/json'}});
  }:fetchImpl;
- const [quotes,bars,calendar,news]=symbols.length?await Promise.all([
+ const [quotes,bars,calendar,news,snapshots]=symbols.length?await Promise.all([
   capture(async()=>{const value=await request('/v2/stocks/quotes/latest',{symbols:allSymbols.join(','),feed:'iex',currency:'USD'});
    check(object(value)&&own(value,'quotes')&&(value.quotes===null||object(value.quotes))&&Object.keys(value.quotes??{}).every(symbol=>allSymbols.includes(symbol)));return value.quotes??{};}),
   capture(()=>historical(request,allSymbols,startDate,today,portfolioLimits)),
   capture(async()=>{const client=createAlpacaClient({keyId:env.ALPACA_READ_KEY,secretKey:env.ALPACA_READ_SECRET,mode:'live',fetchImpl:calendarFetch,timeoutMs:requestTimeout(timeoutMs,deadlineAt),now});
    const value=await client.getCalendar(startDate,dateAdd(today,-1));check(Array.isArray(value)&&value.length>0);return value;}),
-  includeNews?capture(()=>request('/v1beta1/news',{symbols:symbols.join(','),start:new Date(started-7*DAY).toISOString(),end:newsEnd,sort:'desc',limit:'10',include_content:'false'})):Promise.resolve({value:null,reason:null})
- ]):Array.from({length:4},()=>({value:null,reason:null}));
+  includeNews?capture(()=>request('/v1beta1/news',{symbols:symbols.join(','),start:new Date(started-7*DAY).toISOString(),end:newsEnd,sort:'desc',limit:'10',include_content:'false'})):Promise.resolve({value:null,reason:null}),
+  capture(async()=>{const value=await request('/v2/stocks/snapshots',{symbols:allSymbols.join(','),feed:'iex',currency:'USD'});
+   check(object(value)&&Object.keys(value).every(symbol=>allSymbols.includes(symbol)));return value;})
+ ]):Array.from({length:5},()=>({value:null,reason:null}));
  const retrievedAt=new Date(clock(now)).toISOString(),dates=(calendar.value??[]).map(session=>session.date).sort().slice(-60);
  const records=new Map(allSymbols.map(symbol=>{
   const history=historyFor(symbol,bars,calendar,dates),metrics=metricsFor(history,dates,bars.reason||(!calendar.value?'CALENDAR_UNAVAILABLE':null));
   // Calculate on the full validated series, then omit raw rows unless requested.
   const {bars:rows,...quality}=history;
   const summary={...quality,barCount:rows.length,lastBar:rows.at(-1)??null,...(includeBars?{bars:rows}:{})};
-  return [symbol,{symbol,quote:quoteFor(quotes.value?.[symbol],quotes.reason,retrievedAt),history:summary,metrics}];
+  return [symbol,{symbol,quote:quoteFor(quotes.value?.[symbol],quotes.reason,retrievedAt),today:todayFor(snapshots.value?.[symbol],snapshots.reason,today,retrievedAt),history:summary,metrics}];
  }));
  const benchmark=records.get('SPY')??null;
+ for(const [symbol,record] of records)if(symbol!=='SPY'&&record.today.changePercent!==null&&benchmark?.today.changePercent!==null&&benchmark)record.today.excessVsSPYPercentagePoints=four(record.today.changePercent-benchmark.today.changePercent);
  return {schemaVersion:1,canExecute:false,...(!symbols.length?{status:'empty'}:{}),requestedAt:new Date(started).toISOString(),retrievedAt,
   provider:{name:'Alpaca',feed:'iex',currency:'USD',coverage:'IEX single-exchange observations; prices can differ from consolidated US-market data.',
    volumeCoverage:'IEX-only adjusted share volume, not total US-market volume.',sessionDateTimeZone:'America/New_York'},
@@ -231,6 +254,7 @@ async function readDataset(env,{symbols,includeNews,includeBars},{now=Date.now,f
    bars:'Daily OHLCV with split, dividend and spin-off adjustment=all. The current New York date is excluded, including after the regular close; later provider corrections remain possible.',
    returns:'Percent change of adjusted closes over exactly 1, 5 or 20 calendar-confirmed trading sessions. Every intervening daily bar is required; missing sessions are never filled or skipped.',
    volatility20d:'Annualized sample standard deviation of 20 daily log close-to-close returns, using 21 consecutive session closes and sqrt(252), expressed as percent. Historical, not a forecast.',
+   today:'Today\u2019s partial regular session from IEX only: open, high, low, last, VWAP and volume of IEX trades so far, change versus the previous close, from the open, position within today\u2019s range (0 = low, 100 = high) and change minus SPY\u2019s. asOf is the start of the latest minute bar. SESSION_NOT_STARTED before the first trade. Not a quote, not consolidated volume, not a forecast.',
    benchmark:'SPY uses the same IEX feed, adjustment and exact start/end sessions; excess is the difference in percentage points, not a trading signal.'},
   window:{startDate,currentDateExcluded:today,expectedThroughDate:dates.at(-1)??null,sessionCount:dates.length,...(includeBars?{expectedSessionDates:dates}:{}),targetSessions:60},
   calendar:{status:!symbols.length?'not_requested':calendar.value?'available':'unavailable',reason:!symbols.length||calendar.value?null:'CALENDAR_UNAVAILABLE'},

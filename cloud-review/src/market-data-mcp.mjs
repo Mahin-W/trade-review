@@ -56,7 +56,7 @@ export async function registerMarketDataTool(server,{env,now=Date.now,requireAcc
   if(output.news.requested===true)await observe(output.news.status==='available','market-data.news');
  }
  server.registerTool('get_market_data',{
-  description:'Read fresh Alpaca IEX quotes, latest completed OHLCV, defined returns/volatility and SPY comparisons for up to three symbols using an active runKey/runToken lease before private context. Scheduled calls are compact; includeBars:true adds daily history. IEX is single-exchange; missing/stale data is explicit. Optional news excludes the latest 15 minutes. Cannot rank, approve or execute trades.',
+  description:'Read fresh Alpaca IEX quotes, today\u2019s partial session (open/high/low/last/VWAP, range position, change vs SPY), latest completed OHLCV, defined returns/volatility and SPY comparisons for up to three symbols using an active runKey/runToken lease before private context. Scheduled calls are compact; includeBars:true adds daily history. IEX is single-exchange; missing/stale data is explicit. Optional news excludes the latest 15 minutes. Cannot rank, approve or execute trades.',
   inputSchema:z.strictObject({runKey:z.string().max(80).refine(validResearchRunKey),runToken:z.string().uuid(),symbols:z.array(z.string().regex(/^[A-Z][A-Z0-9.-]{0,14}$/)).min(1).max(3).refine(values=>new Set(values).size===values.length),includeNews:z.boolean().optional(),includeBars:z.boolean().optional()}),
   annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}
  },async input=>{

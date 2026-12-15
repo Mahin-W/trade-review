@@ -1893,7 +1893,7 @@ function renderHealth() {
   if(h.readiness&&typeof h.readiness==='object'){
     const readinessFresh=state.renderedReadinessFresh;
     if(!readinessFresh)target.append(element('p','tiny-note','Account configuration has not been verified recently. Refreshing this page alone does not reverify it.'));
-    for(const [key,label] of readinessFresh?[['accountEligible','Broker account'],['cashOnlyConfiguration','Cash-only settings'],['ownerActivated','Owner activation'],['claudeDraftsEnabled','Claude draft access'],['executionConfigured','Execution configuration']]:[]){
+    for(const [key,label] of readinessFresh?[['accountEligible','Broker account'],['cashOnlyConfiguration','Account settings'],['ownerActivated','Owner activation'],['claudeDraftsEnabled','Claude draft access'],['executionConfigured','Execution configuration']]:[]){
       const value=h.readiness[key];if(typeof value==='boolean')target.append(element('p','tiny-note',`${label}: ${value?'ready':'not ready'}.`));
     }
     target.append(element('p','tiny-note','Claude schedule and tool-permission settings live outside this service. Missing research completion is monitored; infrastructure health alone does not verify those settings.'));

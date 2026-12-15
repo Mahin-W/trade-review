@@ -590,6 +590,21 @@ The account is a **margin account held at 1×** — Alpaca reports `admin_config
 
 The scheduled prompts state all of this explicitly, because the models running those tasks were trained before the rule changed and would otherwise refuse same-session round trips they are free to make.
 
+### Intraday style and today's session data
+
+**Added 2026-12-15 at the owner's request ("a little more aggressive and day trading like").** Until then a "day trade" was judged on yesterday's close: `get_market_data` and the private holdings review returned only completed daily bars, and the prompts forbade inventing VWAP or intraday figures, so a run could not see what a stock was doing that hour.
+
+Both now carry a `today` block per symbol from **one** Alpaca `/v2/stocks/snapshots` request (IEX feed): today's open, high, low, last, VWAP and IEX volume, change versus the previous close, from the open, position in today's range (0 = low, 100 = high), and the change minus SPY's. It is IEX-only, not consolidated. Before the first trade the provider's daily bar is still yesterday's; that is reported as `SESSION_NOT_STARTED` and never passed off as today. A bar that cannot be real (last outside the day's range, high below low), a payload naming an unrequested symbol, or a provider failure leaves `today` unavailable **without failing the read**. An unreadable block on one holding does not fail the holdings review either. The extra request keeps each tool call inside Cloudflare's 50-subrequest budget, which `tests/mcp-query-budget.test.mjs` measures.
+
+The hourly prompts gained an `INTRADAY STYLE:` rule:
+- The default horizon is the current session. A position is held overnight only on stated multi-day evidence.
+- Entries follow today's tape: strength being bought (beating SPY today, above VWAP, in the top 40% of the range), or a reversal that has reclaimed VWAP. Shorts are the mirror image, under the short rules.
+- Exits come first every hour. A holding whose day has turned is sold or covered (below VWAP and losing to SPY, or in the bottom quarter of its range), unless its 5- and 20-day record gives a reason to hold. A gain of about one daily move is banked rather than waited on.
+- The 15:00 run flattens anything held only for an intraday thesis.
+- No reversing a same-day card without new evidence, since every round trip pays the spread twice.
+
+No limit was raised; the 150% daily turnover cap already allows several round trips. Exits are hourly, because longs run unhedged and therefore carry no attached take-profit/stop pair. The 09:00 brief is premarket and unchanged.
+
 ### Stranded tiny positions
 
 The dust allowance that lets a sub-$60 full exit cross a wider spread is now bounded twice and must satisfy both bounds: a percentage ceiling (25%) that still refuses a broken book, and an absolute ceiling on what crossing costs against the midpoint ($4). The percentage alone was the wrong instrument — an ILMN stub of 0.1747 shares quoted 191.79/212.76 on November 25, a 10.4% spread the old 8% cap refused, although crossing it costs $1.83 on a $33 position.
@@ -848,4 +863,6 @@ without the field hiding the whole page.
 **Found along the way:** the guard that keeps the pre-dispatch refusal list complete matched at most one comma before the code. So `INSUFFICIENT_CASH` (behind `Math.min(cash,…)`) and `TRANSITION_INVENTORY` had never been checked, and both were missing from `PREFLIGHT_REJECTIONS`. A buy refused for cash would have been audited as a missing broker order, the failure mode that once blocked every proposal. Production had no such row. Both codes and the guard are fixed.
 
 **Verified:** 39 planted regressions, one per rule above, each caught by a test. One was missed at first: skipping the cash-only prerequisite slipped through because the test account failed a different check first. That test now isolates the rule. The native runtime smoke does not exercise shorts; they are covered by unit tests and planted regressions only.
+
+**Fixed after activation:** the one-minute watchdog still demanded cash-only broker settings, so the owner's Enable shorting tap made the health page report `broker/configuration READINESS_BLOCKED` within three minutes. An open short would also have read as `ACCOUNT_BLOCKED`. Neither gated a proposal, since the order path already used the shorting-aware rule, but both raised false alarms. The watchdog now applies that same rule (`accountSetupAccepted` and `eligibleLiveAccount` with the owner's shorting activation), and a test pins all four combinations of activation and broker settings.
 

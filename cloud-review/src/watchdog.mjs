@@ -3,7 +3,7 @@ import {sendNotification,safePushFailures} from './push.mjs';
 import {createNotificationOutbox} from './notification-outbox.mjs';
 import {researchRunKey} from './research-store.mjs';
 import {ReviewError} from './errors.mjs';
-import {eligibleLiveAccount,cashOnlyConfiguration,CASH_ONLY_ACTIVATION_VERSION} from './live-risk.mjs';
+import {eligibleLiveAccount,accountSetupAccepted,CASH_ONLY_ACTIVATION_VERSION,SHORTING_ACTIVATION_VERSION} from './live-risk.mjs';
 const MINUTE=60000,DAY=86400000;
 // These three tables are sorted on expressions no index can cover, so every
 // read scans all of them. Their retention is therefore not a storage decision
@@ -198,7 +198,12 @@ export function createWatchdog(env,{now=Date.now,clientFactory=createAlpacaClien
     await observe({component:'reconciliation',subject:'execution-audit',ok:!discrepancy,code:'RECONCILIATION_FAILED'});
    }catch{await observe({component:'reconciliation',ok:false,code:'RECONCILIATION_FAILED'});}
   }
-  let client,session,accountEligible=null,configurationSafe=null;
+  let client,session,accountEligible=null,configurationSafe=null,shortingActive=false;
+  // The owner's "Enable shorting" tap moves the broker to 2x with shorting on
+  // and records it here. The watchdog must judge the account by the same rule
+  // the order path does, or that tap reads as a blocked account forever.
+  try{const row=await db.prepare('SELECT activated_at FROM live_trading_activation WHERE account_id=? AND policy_version=?').bind(env.ALPACA_EXPECTED_ACCOUNT_ID??'',SHORTING_ACTIVATION_VERSION).first();
+   const activated=Date.parse(row?.activated_at);shortingActive=Number.isFinite(activated)&&activated<=at;}catch{shortingActive=false;}
   try{
    if(env.ALPACA_READ_MODE!=='live'||!env.ALPACA_EXPECTED_ACCOUNT_ID)throw Error('config');
    client=clientFactory({keyId:env.ALPACA_READ_KEY,secretKey:env.ALPACA_READ_SECRET,mode:'live',expectedAccountId:env.ALPACA_EXPECTED_ACCOUNT_ID,allowLiveSubmission:false});
@@ -210,7 +215,7 @@ export function createWatchdog(env,{now=Date.now,clientFactory=createAlpacaClien
     if(account?.id!==env.ALPACA_EXPECTED_ACCOUNT_ID)throw Error('account');
     if(!fresh(market?.timestamp,clock(),10000)){await observe({component:'broker',ok:false,code:'STALE_CLOCK'});}
     else{
-     accountEligible=eligibleLiveAccount(account);await observe({component:'broker',ok:accountEligible,code:'ACCOUNT_BLOCKED'});
+     accountEligible=eligibleLiveAccount(account,{shortingActive});await observe({component:'broker',ok:accountEligible,code:'ACCOUNT_BLOCKED'});
      const failedQuotes=await db.prepare("SELECT subject,code FROM health_observations WHERE component='quotes' AND ok=0 AND subject LIKE 'market-data.quote.%' ORDER BY last_attempt LIMIT 2").all();
      const retryQuotes=failedQuotes.results.map(row=>({...row,symbol:row.subject.slice('market-data.quote.'.length)})).filter(row=>/^[A-Z][A-Z0-9.-]{0,14}$/.test(row.symbol));
      if(market.is_open===true){
@@ -230,7 +235,7 @@ export function createWatchdog(env,{now=Date.now,clientFactory=createAlpacaClien
    }catch{await observe({component:'broker',ok:false,code:'BROKER_UNAVAILABLE'});}
   }
   if(client&&typeof client.getAccountConfiguration==='function'){
-   try{configurationSafe=cashOnlyConfiguration(await client.getAccountConfiguration());}catch{configurationSafe=false;}
+   try{configurationSafe=accountSetupAccepted(await client.getAccountConfiguration(),{shortingActive});}catch{configurationSafe=false;}
    await observe({component:'broker',subject:'configuration',ok:configurationSafe,code:'READINESS_BLOCKED'});
   }
   const [activationRows,accessRows]=await db.batch([
