@@ -505,7 +505,9 @@ test('Claude context is bounded, sanitized and read-only even before live activa
 test('snapshot tolerates equivalent decimal encodings and changing market marks',async()=>{
  const h=harness();try{
   await h.service().activate();const created=await h.service().create(payload());
-  let orders=0;h.state.onOrders=()=>{orders++;if(orders===1){h.state.account.cash='10000.00';h.state.account.equity='9999.99';}};
+  // Margin accounts re-mark these on every tick (2026-12-16: 1412.20 then
+  // 1412.17 a second later); they are not an account change.
+  let orders=0;h.state.onOrders=()=>{orders++;if(orders===1){h.state.account.cash='10000.00';h.state.account.equity='9999.99';h.state.account.non_marginable_buying_power='9999.97';}};
   const result=await h.service().decide(created.intent.id,{decision:'approve',payloadHash:created.intent.payloadHash});
   assert.equal(result.intent.state,'ACKNOWLEDGED');assert.equal(h.writes().filter(c=>c.method==='POST').length,1);
  }finally{h.close();}

@@ -110,7 +110,16 @@ export const PREFLIGHT_REJECTIONS = Object.freeze([
   // refused for cash would have been audited as a missing broker order.
   'INSUFFICIENT_CASH','TRANSITION_INVENTORY',
   // Short-side refusals, all decided before the POST.
-  'LONG_POSITION','NO_SHORT_POSITION','NOT_SHORTABLE','SHORT_EQUITY','SHORT_LIMIT','SHORT_POSITION','SHORTING_DISABLED']);
+  'LONG_POSITION','NO_SHORT_POSITION','NOT_SHORTABLE','SHORT_EQUITY','SHORT_LIMIT','SHORT_POSITION','SHORTING_DISABLED',
+  // Raised by the worker's own snapshot and gate checks (live-trading.mjs),
+  // all before markDispatchStarted. The guard used to scan live-risk.mjs only,
+  // so an ACCOUNT_CHANGED refusal was audited as a missing broker order and
+  // blocked every new order on 2026-12-16.
+  'ACCOUNT_CHANGED','INCOMPLETE_SNAPSHOT','INVALID_BROKER_DATA','ACTIVATION_REQUIRED','DEPLOYMENT_GATE',
+  'OWNER_PAUSED','EXECUTION_DISCREPANCY','RECONCILIATION_STALE','RESTING_POOL_INCONSISTENT',
+  'PACING_HISTORY_INCOMPLETE','PACING_HISTORY_INVALID','PACING_HISTORY_UNVERIFIED',
+  // freshApproval in live-execution.mjs re-runs after the claim, before the POST.
+  'APPROVAL_EXPIRED','CONTEXT_EXPIRED']);
 // A refusal that provably never reached the broker: a pre-POST reason AND no
 // trace of a dispatch or a fill. Both halves are required. The browser kept a
 // looser copy of the structural half as well; this is the one definition.

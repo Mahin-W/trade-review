@@ -134,6 +134,26 @@ test('every pre-POST refusal code is in the shared list, and the list is the onl
  for(const code of new Set(raised))
   assert.ok(contract.PREFLIGHT_REJECTIONS.includes(code),
    `live-risk.mjs can raise ${code} before the POST, but PREFLIGHT_REJECTIONS omits it; that refusal would be recorded as a missing broker order and block every new proposal.`);
+ // The worker's own snapshot, gate and pacing checks run between the claim and
+ // markDispatchStarted as well. Scanning only live-risk.mjs missed them, and an
+ // ACCOUNT_CHANGED refusal was audited as a missing order on 2026-12-16.
+ const worker=read('src/live-trading.mjs');
+ const region=(start,end)=>{const a=worker.indexOf(start),b=worker.indexOf(end,a+1);assert.ok(a>=0&&b>a,`live-trading.mjs region ${start} moved`);return worker.slice(a,b);};
+ const preDispatch=[region('function material(','\nfunction cents('),region(' const requireGates=',' const client='),
+  region(' async function requireCritical(',' async function recordReconciliation('),region(' async function pacing(','\n }\n'),
+  region(' async function restingOrderIds(',' function engine('),region(' function engine(',' async function recoveryJournal(')].join('\n');
+ const workerRaised=[...preDispatch.matchAll(/fail\('([A-Z][A-Z0-9_]{3,})'/g)].map(m=>m[1]);
+ assert.ok(workerRaised.includes('ACCOUNT_CHANGED')&&workerRaised.includes('RECONCILIATION_STALE'),'expected to find the worker pre-dispatch codes');
+ for(const code of new Set(workerRaised))
+  assert.ok(contract.PREFLIGHT_REJECTIONS.includes(code),
+   `live-trading.mjs can raise ${code} before the POST, but PREFLIGHT_REJECTIONS omits it; that refusal would be recorded as a missing broker order and block every new proposal.`);
+ // The engine re-checks the approval after the claim, before the POST. An
+ // integrity failure is deliberately left out: a tampered row stays a lock.
+ const engineSrc=read('src/live-execution.mjs'),fa=engineSrc.indexOf('async function freshApproval('),faEnd=engineSrc.indexOf('\n  }\n',fa);
+ assert.ok(fa>=0&&faEnd>fa,'freshApproval moved');
+ const approvalCodes=[...engineSrc.slice(fa,faEnd).matchAll(/(?:requireThat\([^;]*?|LiveExecutionError\()'([A-Z][A-Z0-9_]{3,})'/g)].map(m=>m[1]);
+ assert.ok(approvalCodes.includes('APPROVAL_EXPIRED'),'expected the approval freshness code');
+ for(const code of new Set(approvalCodes))assert.ok(contract.PREFLIGHT_REJECTIONS.includes(code),`freshApproval can raise ${code} before the POST, but PREFLIGHT_REJECTIONS omits it.`);
  // The module that makes the safety decision must hold no list of its own.
  assert.doesNotMatch(read('src/live-execution.mjs'),/'WIDE_QUOTE'/,
   'src/live-execution.mjs keeps its own rejection-reason list. Use the shared contract.');
@@ -147,7 +167,7 @@ test('every pre-POST refusal code is in the shared list, and the list is the onl
   assert.ok(contract.PREFLIGHT_REJECTIONS.includes(quoteReason),`${quoteReason} is explained in the browser but is not a pre-POST reason.`);
  const sent={state:'REJECTED',reason:'ASSET_UNAVAILABLE',dispatchStartedAt:null,brokerOrderId:null,brokerStatus:null,
   filledQty:0,reservedCash:0,remainingQty:0,filledAveragePrice:null,filledNotionalCents:null};
- for(const reason of ['ASSET_UNAVAILABLE','WIDE_QUOTE','PRICE_MOVED','STALE_DATA','RESTING_MARKETABLE','RESTING_EXPIRED','PROTECTION_UNRESOLVED','PACING_WINDOW','MARKET_CLOSED'])
+ for(const reason of ['ASSET_UNAVAILABLE','WIDE_QUOTE','PRICE_MOVED','STALE_DATA','RESTING_MARKETABLE','RESTING_EXPIRED','PROTECTION_UNRESOLVED','PACING_WINDOW','MARKET_CLOSED','ACCOUNT_CHANGED','RECONCILIATION_STALE'])
   assert.equal(contract.localPreflightRejection({...sent,reason}),true,`${reason} is refused before the POST`);
  // A reason that is not provably pre-POST stays unresolved, however clean the
  // row looks. This is the safety property the reason list exists for.

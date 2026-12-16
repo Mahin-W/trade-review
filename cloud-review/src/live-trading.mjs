@@ -41,7 +41,12 @@ function material({account,positions,orders}){
  if(!account||!Array.isArray(positions)||!Array.isArray(orders)||orders.length>=500)fail('INCOMPLETE_SNAPSHOT');
  const a={};
  for(const key of ['id','status','currency','trading_blocked','account_blocked','trade_suspended_by_user'])a[key]=account[key]??null;
- for(const key of ['cash','non_marginable_buying_power','short_market_value','multiplier'])a[key]=decimal(account[key]);
+ // Only figures that move when the account itself changes. On a margin
+ // account non_marginable_buying_power and short_market_value are re-marked
+ // with every price tick, so comparing them made two reads a second apart
+ // differ and refused every order as ACCOUNT_CHANGED. A fill, deposit or new
+ // order still shows up here as cash, a position quantity or an order row.
+ for(const key of ['cash','multiplier'])a[key]=decimal(account[key]);
  const p=positions.map(value=>({symbol:value.symbol,qty:decimal(value.qty),available:decimal(value.qty_available)})).sort((a,b)=>a.symbol.localeCompare(b.symbol));
  if(new Set(p.map(value=>value.symbol)).size!==p.length)fail('INVALID_BROKER_DATA');
  const o=orders.map(value=>{
