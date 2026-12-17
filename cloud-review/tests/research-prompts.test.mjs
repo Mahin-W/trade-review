@@ -214,8 +214,11 @@ test('both sides are priced with slack, because the limit is rechecked when the 
  eachHourly([/LIMIT PRICING/,
   // Both sides, because a buy had no pricing rule at all and four of them were
   // refused for the same reason the exits were.
-  /SELL\/TRIM limit=FRESH BID minus max\(1c,0\.20%\), round DOWN \(needs bid>=limit\)/,
-  /BUY limit=FRESH ASK plus max\(1c,0\.20%\), round UP \(needs ask<=limit\)/,
+  /SELL\/TRIM limit=FRESH BID minus max\(1c,0\.50%\), round DOWN \(needs bid>=limit\)/,
+  /BUY limit=FRESH ASK plus max\(1c,0\.50%\), round UP \(needs ask<=limit\)/,
+  // 0.50% since 2026-12-16 (owner asked to widen it for day trading): a
+  // 3%-a-day name like MU drifts ~0.4% in the six minutes before approval.
+  // The fill is at the opposing quote, so the slack costs only in a fast tape.
   // The slack is the whole point: pricing at the touch is marketable for an
   // instant and the owner approves a median six minutes later.
   /must STILL be marketable when the owner approves, a median 6 minutes later, so never price at the touch/,

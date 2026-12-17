@@ -3251,8 +3251,8 @@ test('"retry with fresh data" reprices off the live book instead of reusing the 
  const retry=tradeNodes(h).find(node=>node.dataset?.retryBlocked==='1');
  assert.ok(retry,'a refused card offers a retry');
  retry.events.get('click')();await h.settle();
- // 100.10 ask + max(1c, 0.20%) = 100.31, rounded UP so it cannot fall back in.
- assert.equal(h.elements.get('trade-limit').value,'100.31','the limit comes from the current ask, not the refused one');
+ // 100.10 ask + max(1c, 0.50%) = 100.61, rounded UP so it cannot fall back in.
+ assert.equal(h.elements.get('trade-limit').value,'100.61','the limit comes from the current ask, not the refused one');
  assert.notEqual(h.elements.get('trade-limit').value,'90.00');
  assert.equal(h.elements.get('trade-symbol').value,'AAPL');
  assert.equal(h.elements.get('trade-qty').value,'4');

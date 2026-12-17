@@ -3421,7 +3421,7 @@ async function overrideProtectionBlock(){
 // were pricing from a number they could not see, and the server requires the
 // limit to be marketable at that instant: a buy needs ask <= limit, a sell
 // needs bid >= limit. Every refusal today came from that gap.
-const LIMIT_BUFFER_PERCENT=0.20;
+const LIMIT_BUFFER_PERCENT=0.50;
 function bufferedLimit(side,bid,ask){
   const touch=buysShares(side)?ask:bid;
   if(!Number.isFinite(touch)||touch<=0)return null;
