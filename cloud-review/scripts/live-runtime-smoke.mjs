@@ -127,7 +127,7 @@ try{
     assert.equal((await client.listTools()).tools.length,5,'research token alone cannot access trades');
     const opted=await call('/api/trading/claude-access',{enabled:true});assert.equal(opted.status,200);assert.equal(opted.body.trading.claudeDraftsEnabled,true);
    }
-   assert.equal((await client.listTools()).tools.length,9);
+   assert.equal((await client.listTools()).tools.length,10);
    if(!runLease){
     const policy=(await client.callTool({name:'get_research_policy',arguments:{}})).structuredContent;
     const started=await client.callTool({name:'start_research_run',arguments:{runKey:policy.runKey,attemptKey:'native-trade-fixture'}});assert.equal(started.isError,false,JSON.stringify(started));

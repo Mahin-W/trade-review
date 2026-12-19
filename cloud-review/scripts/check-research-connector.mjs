@@ -14,10 +14,10 @@ for(const mode of ['legacy','auto']) {
     await client.connect(transport);
     const definitions=(await client.listTools()).tools;
     const names=definitions.map(tool=>tool.name).sort();
-    for(const name of ['create_research_draft','complete_research_run',...names.filter(name=>['get_market_data','get_trade_context','create_trade_proposal'].includes(name))])for(const field of ['runKey','runToken'])assert.ok(definitions.find(tool=>tool.name===name).inputSchema.required.includes(field));
+    for(const name of ['create_research_draft','complete_research_run',...names.filter(name=>['get_market_data','get_pair_signals','get_trade_context','create_trade_proposal'].includes(name))])for(const field of ['runKey','runToken'])assert.ok(definitions.find(tool=>tool.name===name).inputSchema.required.includes(field));
     assert.ok(definitions.find(tool=>tool.name==='start_research_run').inputSchema.required.includes('attemptKey'));
     const base=['complete_research_run','create_research_draft','get_research_draft_status','get_research_policy','start_research_run'];
-    const opted=['create_trade_proposal','get_market_data','get_trade_context','get_trade_proposal_receipt'];
+    const opted=['create_trade_proposal','get_market_data','get_pair_signals','get_trade_context','get_trade_proposal_receipt'];
     assert.deepEqual(names,names.length===5?base:[...base,...opted].sort());
     const policy=await client.callTool({name:'get_research_policy',arguments:{}});
     assert.equal(policy.isError,false);

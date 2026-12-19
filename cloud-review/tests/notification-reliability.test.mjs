@@ -30,7 +30,7 @@ test('a saved one-hour card precedes older six-hour report and health notices wi
   assert.equal(first.accepted,1);
   // The alert names the reviewed trade, so the phone says what it is for.
   assert.deepEqual(sent,[{tradeIntentId:intent.id,tradeSymbol:'DEMO',tradeSide:'sell',tradeQty:'1'}]);
-  assert.equal((await db.prepare('SELECT expires_at FROM notification_events WHERE id=?').bind('trade:'+intent.id).first()).expires_at,NOW+3600000);
+  assert.equal((await db.prepare('SELECT expires_at FROM notification_events WHERE id=?').bind('trade:'+intent.id).first()).expires_at,NOW+5400000);
   assert.equal((await outbox.summary()).pending,2);
   await outbox.dispatch({maxDeliveries:1});await outbox.dispatch({maxDeliveries:1});await outbox.dispatch({maxDeliveries:1});
   assert.equal(sent.length,3);assert.ok(sent.some(message=>message.researchId==='older-report'));assert.ok(sent.some(message=>message.healthComponent==='broker'&&message.healthState==='problem'));
@@ -174,7 +174,7 @@ test('trade lifecycle events are transactional, distinguish real fills, and reti
   const at=NOW+999,stamp=delta=>new Date(at+delta).toISOString(),scope={owner:'owner',accountId:'synthetic',mode:'live',policyVersion:'v1'};
   const proof=await mintProof(db,scope,'DEMO',at),store=createTradeIntentStore(db,scope);
   const intent=await store.createPending({order:{symbol:'DEMO',side:'buy',qty:'1',limitPrice:'100',timeInForce:'day'},rationale:'Synthetic test.',risk:'Synthetic risk.',sources:[{title:'SEC',url:'https://www.sec.gov/'}]},{now:at,contextReceiptId:proof.contextReceiptId}),id=intent.id,hash=intent.payloadHash;
-  const card=await db.prepare("SELECT * FROM notification_events WHERE kind='trade'").first();assert.equal(card.created_at,at);assert.equal(card.expires_at,at+3600000);
+  const card=await db.prepare("SELECT * FROM notification_events WHERE kind='trade'").first();assert.equal(card.created_at,at);assert.equal(card.expires_at,at+5400000);
   await store.decideExplicit(id,{payloadHash:hash,reviewerId:'owner',decision:'approve',now:at+1});
   assert.notEqual((await db.prepare('SELECT completed_at FROM notification_events WHERE id=?').bind(card.id).first()).completed_at,null);
   await db.prepare("UPDATE trade_intents SET state='SUBMITTING',client_order_id='synthetic-order',reserved_cash=1,remaining_qty=1,updated_at=? WHERE id=?").bind(stamp(2),id).run();

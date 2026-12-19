@@ -40,19 +40,19 @@ async function fixture(value = order, dates = {}) {
 test('exports a live engine whose transport and validation are explicit dependencies', () => {
   assert.equal(typeof createLiveExecutionEngine, 'function');
 });
-test('new one-hour tickets execute at forty-five minutes and just before expiry only with a fresh individual approval and snapshot',async()=>{
- for(const delta of [45*60000,3599999]){
+test('new ninety-minute tickets execute at forty-five and eighty-nine minutes and just before expiry only with a fresh individual approval and snapshot',async()=>{
+ for(const delta of [45*60000,89*60000,5399999]){
  const approvedAt=NOW+delta;
  const f=await fixture(order,{createdAt:NOW,approvedAt});try{
   f.setNow(approvedAt);f.options.validateSnapshot=async()=>({validUntil:approvedAt+10000});
-  assert.equal(Date.parse(f.item.expiresAt)-Date.parse(f.item.createdAt),3600000);
+  assert.equal(Date.parse(f.item.expiresAt)-Date.parse(f.item.createdAt),5400000);
   const result=await createLiveExecutionEngine(f.options).execute(f.item.id);
   assert.equal(result.state,'ACKNOWLEDGED');assert.equal(f.posts.length,1);
  }finally{f.db.close();}
  }
 });
-test('exact persisted review deadlines block dispatch for legacy fifteen/thirty-minute and new one-hour tickets',async()=>{
- for(const [duration,legacy] of [[900000,900000],[1800000,1800000],[3600000,false]]){
+test('exact persisted review deadlines block dispatch for legacy fifteen/thirty/sixty-minute and new ninety-minute tickets',async()=>{
+ for(const [duration,legacy] of [[900000,900000],[1800000,1800000],[3600000,3600000],[5400000,false]]){
   const f=await fixture(order,{createdAt:NOW,approvedAt:NOW+duration-1,legacy});try{
    f.setNow(NOW+duration);f.options.validateSnapshot=async()=>({validUntil:NOW+duration+10000});
    const result=await createLiveExecutionEngine(f.options).execute(f.item.id);
@@ -124,7 +124,7 @@ test('wrong broker mode/account, missing validator and stale policy/approval can
     [f => { f.broker.accountId = 'other'; }, 'WRONG_ACCOUNT'],
     [f => { f.options.validateSnapshot = null; }, 'INVALID_CONFIG'],
     [f => { f.options.policyVersion = 'policy-v2'; }, 'POLICY_CHANGED'],
-    [f => { f.setNow(NOW + 60000); }, 'APPROVAL_EXPIRED']
+    [f => { f.setNow(NOW + 300000); }, 'APPROVAL_EXPIRED']
   ]) {
     const f = await fixture();
     try {
@@ -133,6 +133,23 @@ test('wrong broker mode/account, missing validator and stale policy/approval can
       assert.equal(f.posts.length, 0);
     } finally { f.db.close(); }
   }
+});
+
+// 2026-12-18: the approval-to-dispatch window is 300 s (was 60 s). The fixture's
+// approval is at NOW-1, so +299 s is inside it and +300 s is outside.
+test('an approval 299 seconds old still dispatches; one 300 seconds old is APPROVAL_EXPIRED with no POST', async () => {
+  const inside = await fixture();
+  try {
+    inside.setNow(NOW + 299000); inside.options.validateSnapshot = async () => ({ validUntil: NOW + 399000 });
+    assert.equal((await createLiveExecutionEngine(inside.options).execute(inside.item.id)).state, 'ACKNOWLEDGED');
+    assert.equal(inside.posts.length, 1);
+  } finally { inside.db.close(); }
+  const outside = await fixture();
+  try {
+    outside.setNow(NOW + 300000); outside.options.validateSnapshot = async () => ({ validUntil: NOW + 400000 });
+    await assert.rejects(async () => createLiveExecutionEngine(outside.options).execute(outside.item.id), code('APPROVAL_EXPIRED'));
+    assert.equal(outside.posts.length, 0);
+  } finally { outside.db.close(); }
 });
 
 test('snapshot or trusted preflight rejection releases the unsent reservation without a broker request', async () => {
@@ -151,7 +168,7 @@ test('snapshot or trusted preflight rejection releases the unsent reservation wi
 test('approval freshness is rechecked after awaited validation and before submission', async () => {
   const f = await fixture();
   try {
-    f.options.validateSnapshot = async () => { f.setNow(NOW + 60000); };
+    f.options.validateSnapshot = async () => { f.setNow(NOW + 300000); };
     const result = await createLiveExecutionEngine(f.options).execute(f.item.id);
     assert.equal(result.state, 'REJECTED'); assert.equal(result.reason, 'APPROVAL_EXPIRED'); assert.equal(f.posts.length, 0);
   } finally { f.db.close(); }
@@ -357,15 +374,15 @@ test('expired pre-dispatch claim can be fenced and resolved but attempted or leg
   const clientOrderId=await tradeClientOrderIdFor(f.item);
   await f.store.claimIntent(f.item.id,{expectedHash:f.item.payloadHash,clientOrderId,reservedCash:200,remainingQty:2,claimedAt:iso(NOW)});
   await assert.rejects(f.store.resolveUnsubmitted(f.item.id,{payloadHash:f.item.payloadHash,reviewerId:'owner',note:'Inspected synthetic pre-dispatch claim.',now:NOW+1000}));
-  const result=await f.store.resolveUnsubmitted(f.item.id,{payloadHash:f.item.payloadHash,reviewerId:'owner',note:'Inspected synthetic pre-dispatch claim.',now:NOW+61000});
+  const result=await f.store.resolveUnsubmitted(f.item.id,{payloadHash:f.item.payloadHash,reviewerId:'owner',note:'Inspected synthetic pre-dispatch claim.',now:NOW+301000});
   assert.equal(result.state,'REJECTED');assert.equal(result.reservedCash,0);
-  assert.equal(await f.store.markDispatchStarted(f.item.id,{payloadHash:f.item.payloadHash,now:NOW+61000}),false);
+  assert.equal(await f.store.markDispatchStarted(f.item.id,{payloadHash:f.item.payloadHash,now:NOW+301000}),false);
   assert.equal(f.posts.length,0);
  }finally{f.db.close();}
  const g=await fixture();try{
-  await g.engine.execute(g.item.id);g.setNow(NOW+61000);
-  await assert.rejects(g.store.resolveUnsubmitted(g.item.id,{payloadHash:g.item.payloadHash,reviewerId:'owner',note:'An attempted POST cannot be cleared from a 404.',now:NOW+61000}));
-  assert.equal((await g.store.getIntent(g.item.id,{now:NOW+61000})).state,'ACKNOWLEDGED');
+  await g.engine.execute(g.item.id);g.setNow(NOW+301000);
+  await assert.rejects(g.store.resolveUnsubmitted(g.item.id,{payloadHash:g.item.payloadHash,reviewerId:'owner',note:'An attempted POST cannot be cleared from a 404.',now:NOW+301000}));
+  assert.equal((await g.store.getIntent(g.item.id,{now:NOW+301000})).state,'ACKNOWLEDGED');
  }finally{g.db.close();}
 });
 test('terminal audit records a correction discrepancy without regressing fills or releasing a new reservation',async()=>{

@@ -10,12 +10,12 @@ const nowait={wait:async()=>{}};
 const crossed=()=>({...quote(0),bp:101,ap:100});
 test('refreshes stale quote responses up to three total reads and returns the actual fresh response',async()=>{
  assert.equal(typeof readCurrentQuotes,'function');
- let calls=0;const result=await readCurrentQuotes(async symbols=>{assert.deepEqual(symbols,['AAPL']);calls++;return {AAPL:quote(calls<3?900001:0)};},['AAPL'],()=>now,nowait);
+ let calls=0;const result=await readCurrentQuotes(async symbols=>{assert.deepEqual(symbols,['AAPL']);calls++;return {AAPL:quote(calls<3?1800001:0)};},['AAPL'],()=>now,nowait);
  assert.equal(calls,3);assert.equal(result.AAPL.t,new Date(now).toISOString());
 });
 test('all three old quote responses still fail the quote freshness budget',async()=>{
  assert.equal(typeof readCurrentQuotes,'function');
- let calls=0;await assert.rejects(readCurrentQuotes(async()=>{calls++;return {AAPL:quote(900001)};},['AAPL'],()=>now,nowait),e=>e.code==='STALE_DATA');assert.equal(calls,3);
+ let calls=0;await assert.rejects(readCurrentQuotes(async()=>{calls++;return {AAPL:quote(1800001)};},['AAPL'],()=>now,nowait),e=>e.code==='STALE_DATA');assert.equal(calls,3);
 });
 test('an invalid price never triggers repeated reads or becomes valid data',async()=>{
  assert.equal(typeof readCurrentQuotes,'function');
@@ -63,5 +63,5 @@ test('the reread actually pauses, or refetching just returns the same tick',asyn
 });
 test('freshness is measured again on every response and cannot use the initial request time',async()=>{
  assert.equal(typeof readCurrentQuotes,'function');
- let calls=0,clock=now;await assert.rejects(readCurrentQuotes(async()=>{calls++;clock+=900001;return {AAPL:quote(0)};},['AAPL'],()=>clock,nowait),e=>e.code==='STALE_DATA');assert.equal(calls,3);
+ let calls=0,clock=now;await assert.rejects(readCurrentQuotes(async()=>{calls++;clock+=1800001;return {AAPL:quote(0)};},['AAPL'],()=>clock,nowait),e=>e.code==='STALE_DATA');assert.equal(calls,3);
 });

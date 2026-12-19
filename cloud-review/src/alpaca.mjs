@@ -115,7 +115,7 @@ function limitOrder(input) {
     !validQuantity(input.qty)||
     !decimal(input.limit_price)||Number(input.limit_price)<=0||Number(input.limit_price)>1_000_000_000||
     String(input.limit_price).split('.')[1]?.length>(Number(input.limit_price)>=1?2:4)||
-    input.type!=='limit'||!['day','gtc'].includes(input.time_in_force)||input.extended_hours!==false) throw invalid('INVALID_ORDER');
+    input.type!=='limit'||!['day','gtc','ioc'].includes(input.time_in_force)||input.extended_hours!==false) throw invalid('INVALID_ORDER');
   // Exact caller quantity and limit are retained as decimal strings; no sizing,
   // rounding, notional conversion or market-price fallback occurs here. A GTC
   // life is only ever the caller's own; this never widens 'day' into 'gtc'.

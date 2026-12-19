@@ -1,8 +1,8 @@
 import { createAlpacaClient } from './alpaca.mjs';
 import { ReviewError } from './errors.mjs';
-import { createTradeIntentStore, buysShares, tradeOrderAmounts, normalizeTradePayload, validateProtectivePlan, validateProtectHolding, isProtectCard, intentSymbol, isRestingOrder, RESTING_POOL_LIMIT } from './trade-intents.mjs';
+import { createTradeIntentStore, buysShares, tradeOrderAmounts, normalizeTradePayload, isPairCard, pairLegs, pairSymbols, derivePairChildPayloads, PAIR_ENTRY_Z, validateProtectivePlan, validateProtectHolding, isProtectCard, intentSymbol, isRestingOrder, RESTING_POOL_LIMIT } from './trade-intents.mjs';
 import { createLiveExecutionEngine } from './live-execution.mjs';
-import { LIVE_POLICY, nativeProtectiveStop, nativeCoverStop, shortableAsset, CASH_ONLY_ACTIVATION_VERSION, SHORTING_ACTIVATION_VERSION, cashOnlyConfiguration, shortingConfiguration, accountSetupAccepted, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveOrderQuote, validateLiveProtectQuote, validateLiveSnapshot,transitionInventoryAllows } from './live-risk.mjs';
+import { LIVE_POLICY, nativeProtectiveStop, nativeCoverStop, shortableAsset, CASH_ONLY_ACTIVATION_VERSION, SHORTING_ACTIVATION_VERSION, cashOnlyConfiguration, shortingConfiguration, accountSetupAccepted, eligibleLiveAccount, easternParts, livePacingAllowance, liveRestingAllowance, liveApprovalSpacingMinutes, validateLiveOrderQuote, validateLiveProtectQuote, validateLiveSnapshot,transitionInventoryAllows,WORKING_ORDER_STATES } from './live-risk.mjs';
 import { activationFailure } from './activation-diagnostics.mjs';
 import { createContextProofStore } from './context-proof.mjs';
 import {createProtectionStore,protectedParentQty} from './protection-store.mjs';
@@ -12,6 +12,10 @@ import {tradeValuation} from './position-valuation.mjs';
 import {effectiveLivePolicy,publicTransition} from './transition-policy.mjs';
 import {readCurrentQuotes} from './current-quotes.mjs';
 import {standaloneBrokerStops,journaledClientIds} from './broker-stops.mjs';
+import {createPairStore} from './pair-store.mjs';
+import {computePairSignals} from './pair-signals.mjs';
+import {watchlistEntry} from './pair-watchlist.mjs';
+import {createReadTransport} from './market-data.mjs';
 
 // Reconciliation and protection health are refreshed by cron. These windows
 // must exceed the cron period with room for a missed run, or trading blocks
@@ -68,7 +72,7 @@ function cents(order){
 
 /** Human routes provide authentication/CSRF. This service has no scheduler that
  * approves, resumes an unclaimed approval, retries a POST, or activates itself. */
-export function createLiveTradingService(env,{now=Date.now,clientFactory=createAlpacaClient,owner=OWNER}={}){
+export function createLiveTradingService(env,{now=Date.now,clientFactory=createAlpacaClient,owner=OWNER,pairSignals=computePairSignals,pairTransport=createReadTransport,pairSleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))}={}){
  if(owner!==OWNER)fail('OWNER_REQUIRED',403);
  const time=()=>{const value=now();if(!Number.isSafeInteger(value)||value<0||value>Date.parse('9999-12-31T23:44:59.999Z'))fail('CLOCK_UNAVAILABLE',503);return value;};
  const policy=()=>effectiveLivePolicy(env,time());
@@ -306,21 +310,24 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   const start=new Date(Date.parse(day+'T00:00:00.000Z')).toISOString(),end=new Date(Date.parse(day+'T00:00:00.000Z')+2*86400000).toISOString();
   // D1 executes a batch in order: the immutable daily reference is inserted
   // before it and both bounded fill histories are read in the same transaction.
-  const [,referenceRows,rows,claudeRows,protective,restingFills,restingOpen]=await env.DB.batch([
+  const [,referenceRows,rows,claudeRows,protective,restingFills,restingOpen,pairOpen]=await env.DB.batch([
    env.DB.prepare("INSERT INTO live_daily_reference(account_id,mode,trading_date,reference_equity,captured_at) VALUES(?,'live',?,?,?) ON CONFLICT(account_id,mode,trading_date) DO NOTHING").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,day,equity,snapshot.capturedAt),
    env.DB.prepare("SELECT reference_equity FROM live_daily_reference WHERE account_id=? AND mode='live' AND trading_date=?").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,day),
    // The daily turnover allowance paces CLAUDE's churn. Orders the owner wrote
    // themselves are approved one by one by a human and are outside it: they
    // neither consume the allowance nor are capped by it.
-   env.DB.prepare("SELECT payload,approved_at,resting,filled_qty,filled_average_price,filled_notional_cents,(SELECT MAX(CAST(a.notional_cents AS INTEGER)) FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id) AS audited_cents FROM trade_intents WHERE account_id=? AND mode='live' AND client_order_id IS NOT NULL AND EXISTS(SELECT 1 FROM claude_trade_receipts c WHERE c.intent_id=trade_intents.id) AND (state!='REJECTED' OR filled_qty>0 OR EXISTS(SELECT 1 FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id AND CAST(a.notional_cents AS INTEGER)>0)) AND id!=? AND approved_at>=? AND approved_at<? ORDER BY approved_at DESC LIMIT 500").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,intent.id,start,end),
-   env.DB.prepare("SELECT 1 AS present FROM claude_trade_receipts WHERE intent_id=?").bind(intent.id),
+   env.DB.prepare("SELECT payload,approved_at,resting,filled_qty,filled_average_price,filled_notional_cents,(SELECT MAX(CAST(a.notional_cents AS INTEGER)) FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id) AS audited_cents FROM trade_intents WHERE account_id=? AND mode='live' AND client_order_id IS NOT NULL AND (EXISTS(SELECT 1 FROM claude_trade_receipts c WHERE c.intent_id=trade_intents.id) OR json_extract(trade_intents.payload,'$.pairLeg.pairId') IS NOT NULL) AND (state!='REJECTED' OR filled_qty>0 OR EXISTS(SELECT 1 FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id AND CAST(a.notional_cents AS INTEGER)>0)) AND id!=? AND approved_at>=? AND approved_at<? ORDER BY approved_at DESC LIMIT 500").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,intent.id,start,end),
+   // A pair child is Claude-originated through its parent, so it counts too.
+   env.DB.prepare("SELECT 1 AS present FROM claude_trade_receipts WHERE intent_id=? UNION ALL SELECT 1 FROM trade_intents WHERE id=? AND json_extract(payload,'$.pairLeg.pairId') IS NOT NULL LIMIT 1").bind(intent.id,intent.id),
    env.DB.prepare('SELECT filled_notional_cents,last_fill_at FROM trade_protective_orders WHERE account_id=? AND filled_qty>0 AND last_fill_at>=? AND last_fill_at<? LIMIT 500').bind(env.ALPACA_EXPECTED_ACCOUNT_ID,start,end),
    // A resting order is charged on the Eastern day it filled, which is not its
    // approval day, so this is keyed on the first observed fill rather than on
    // approval. Both reads cover every resting order regardless of who wrote it:
    // the budget bounds resting capital, not only Claude's share of it.
    env.DB.prepare("SELECT payload,filled_at,filled_qty,filled_average_price,filled_notional_cents,(SELECT MAX(CAST(a.notional_cents AS INTEGER)) FROM trade_execution_audits a WHERE a.intent_id=trade_intents.id) AS audited_cents FROM trade_intents WHERE account_id=? AND mode='live' AND resting=1 AND filled_at IS NOT NULL AND filled_at>=? AND filled_at<? AND id!=? ORDER BY filled_at DESC LIMIT 100").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,start,end,intent.id),
-   env.DB.prepare("SELECT payload FROM trade_intents WHERE account_id=? AND mode='live' AND resting=1 AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED') AND id!=? LIMIT ?").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,intent.id,RESTING_POOL_LIMIT+2)
+   env.DB.prepare("SELECT payload FROM trade_intents WHERE account_id=? AND mode='live' AND resting=1 AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED') AND id!=? LIMIT ?").bind(env.ALPACA_EXPECTED_ACCOUNT_ID,intent.id,RESTING_POOL_LIMIT+2),
+   // Open pair rows ride in this batch so supplying pair context costs no extra D1 invocation.
+   pairStore().listOpenStatement()
   ]);
   const reference=referenceRows.results[0];
   if(rows.results.length>=500)fail('PACING_HISTORY_INCOMPLETE');
@@ -360,7 +367,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   for(const row of restingOpen.results)restingCommitted+=cents(JSON.parse(row.payload).order);
   if(restingUsed>BigInt(Number.MAX_SAFE_INTEGER)||restingCommitted>BigInt(Number.MAX_SAFE_INTEGER))fail('PACING_HISTORY_INVALID');
   return {referenceEquity:decimal(reference?.reference_equity),spent:Number(used)/100,protectiveSpent:Number(protectiveNotional)/100,
-   restingSpent:Number(restingUsed)/100,restingCommitted:Number(restingCommitted)/100,lastApprovalAt,pacedByTurnover:claudeRows.results.length>0};
+   restingSpent:Number(restingUsed)/100,restingCommitted:Number(restingCommitted)/100,lastApprovalAt,pacedByTurnover:claudeRows.results.length>0,pairRows:pairOpen.results};
  }
  // The journal's own record of which open broker orders it placed and still
  // owns. The risk check needs this to tell a reviewed resting order apart from
@@ -376,8 +383,9 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   if(rows.results.length>RESTING_POOL_LIMIT+1)fail('RESTING_POOL_INCONSISTENT',503);
   return rows.results.map(row=>row.client_order_id);
  }
+
  function engine(journal,privileged=false){
-  const transport=client(privileged),selected=policy();
+  const transport=client(privileged),selected=policy(),pair=pairHelpers();
   const broker={...transport,mode:'live',accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,
    submitLimitOrder(order){
     // Recheck immediately before entering the transport, including a policy
@@ -396,8 +404,8 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     const quotes=await readCurrentQuotes(s=>transport.getLatestQuotes(s),[symbol],time);
     return {...after,asset,quote:quotes[symbol],clock,configuration,mode:'live',capturedAt:new Date(started).toISOString(),coherent:true,writerVerified:true};
    }};
-  return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,protectionRequired:selected.protectionRequired!==false,now,
-   async validateSnapshot(input){input.snapshot.pacing=await pacing(input.intent,input.snapshot,input.now);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.protectiveExitClientOrderIds=await protectiveExitIds();input.snapshot.shortingActive=await shortingActive();if(['buy','short'].includes(input.intent.payload.order.side)){const state=await protectionState(input.snapshot.orders);input.snapshot.protectionReady=state.protectionReady;input.snapshot.shortProtectionReady=state.shortProtectionReady;}requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
+  return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,protectionRequired:selected.protectionRequired!==false,now,pairLegCheck:pair.check,
+   async validateSnapshot(input){const {pairRows,...pace}=await pacing(input.intent,input.snapshot,input.now);input.snapshot.pacing=pace;input.snapshot.pairContext=await pair.context(input.intent,pairRows);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.protectiveExitClientOrderIds=await protectiveExitIds();input.snapshot.shortingActive=await shortingActive();if(['buy','short'].includes(input.intent.payload.order.side)){const state=await protectionState(input.snapshot.orders);input.snapshot.protectionReady=state.protectionReady;input.snapshot.shortProtectionReady=state.shortProtectionReady;}requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
  }
  async function recoveryJournal(intent){
   if(intent.accountId!==env.ALPACA_EXPECTED_ACCOUNT_ID||intent.mode!=='live')fail('WRONG_ACCOUNT');
@@ -431,7 +439,15 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
    }
    const recent=await journal.listAuditIntents({now:time(),limit:1});
    for(const intent of recent){if(intents.some(value=>value.id===intent.id))continue;const result=await engine(await recoveryJournal(intent)).audit(intent.id);audits.push({intentId:intent.id,...result.audit});}
-   await recordReconciliation(true);return {intents,audits};
+   await recordReconciliation(true);
+   // Budget-safe pair bookkeeping for the cron: no broker reads and no dispatch, only for a pair whose
+   // leg the pass above just reconciled (zero extra queries otherwise). Failures never touch the
+   // reconciliation result, and leg 2 is never sent from here.
+   const pairs=[];
+   for(const pairId of [...new Set(intents.map(value=>value?.payload?.pairLeg?.pairId).filter(Boolean))].slice(0,1)){
+    try{pairs.push(await advancePair(pairId,{reads:0,dispatch:false}));}catch{/* the next pass retries */}
+   }
+   return {intents,audits,pairs};
   }catch(error){await recordReconciliation(false);throw error;}
  }
  function exactInput(input,keys){if(!input||Object.getPrototypeOf(input)!==Object.prototype||Reflect.ownKeys(input).length!==keys.length||keys.some(key=>!Object.hasOwn(input,key)))fail('INVALID_OPERATOR_ACTION',400);}
@@ -498,8 +514,309 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   return {intents:intents.map(intent=>({...intent,valuation:tradeValuation(intent,{position:positions.find(p=>p.symbol===intentSymbol(intent.payload)),brokerOrder:candidates.find(order=>order?.client_order_id===intent.clientOrderId&&order?.id===intent.brokerOrderId),checkedAt})})),trading:await status(),protection:{...protectionSummary(positions,orders),...await protectionState(orders),reviewedChildren:(await protectionStore().list()).map(safeChild)},
    executionAudits:audits.results.map(row=>({id:row.id,intentId:row.intent_id,observedAt:row.observed_at,observation:JSON.parse(row.observation),discrepancy:true}))};
  }
+ // ---- Pair trades -------------------------------------------------------
+ // One owner approval of ONE pair parent creates two child intents in a single
+ // D1 batch. Leg 1 is dispatched at once; leg 2 only after leg 1 filled in full
+ // and within ten minutes of the approval. Nothing here starts a pair except
+ // decide(approve) under the owner's session, and nothing trades to repair one.
+ // A short's protective buy-stop is "live" only when its protection child is ACKNOWLEDGED at the broker (not merely
+ // claimed, uncertain, filled or refused), is the stop the owner approved on this leg (same symbol, side, trigger) and
+ // covers the leg's whole filled quantity. Leg 2 of an entry depends on this, and so does stop placement's idempotency.
+ const stopProof=new Map();
+ async function pairStopLive(leg1,{reuse=false}={}){
+  // reuse: the leg-2 gate may trust a positive that advancePair read moments ago in this same request (a per-request
+  // service instance), which keeps the leg-2 advance at its old cost. Never trusted for more than 5 s, never across requests.
+  if(reuse&&time()-(stopProof.get(leg1?.id)??-Infinity)<=5000)return true;
+  const need=Number(leg1?.payload?.order?.qty),stop=leg1?.payload?.protection?.stopPrice;
+  if(!(need>0)||typeof stop!=='string')return false;
+  const kids=await protectionStore().list(leg1.id);
+  const covered=kids.filter(c=>c.state==='ACKNOWLEDGED'&&c.symbol===leg1.payload.order.symbol&&c.side==='buy'&&c.stopPrice===stop&&c.parentPayloadHash===leg1.payloadHash).reduce((n,c)=>n+Number(c.qty),0);
+  if(covered>=need){stopProof.set(leg1.id,time());return true;}
+  return false;
+ }
+ const pairStore=()=>createPairStore(env.DB,{accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,now:time});
+ const TERMINAL_STATES=['FILLED','CANCELED','EXPIRED','REJECTED'],LIVE_LOOKUP_STATES=['ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN'];
+ // Leg 1 may be sent within the 300 s approval window, leg 2 within 600 s of the parent approval;
+ // these mirror TRADE_INTENT_LIMITS.claimMilliseconds / pairLeg2ClaimMilliseconds.
+ const PAIR_LEG1_MS=300000,PAIR_LEG2_MS=600000;
+ // One request may spend about 45 of Workers Free's 50 subrequests. A leg dispatch measures about 43 (D1 + broker),
+ // so a second dispatch never fits after the first: leg 1 and leg 2 are sent by separate calls.
+ const PAIR_REQUEST_BUDGET=45,PAIR_DISPATCH_COST=43;
+ const usd=value=>{const text=value.toString().padStart(3,'0');return `${text.slice(0,-2)}.${text.slice(-2)}`;};
+ const legAsPayload=leg=>({order:leg.order,...(leg.protection?{protection:leg.protection}:{})});
+ const safePair=row=>row?{id:row.id,watchlistId:row.watchlist_id,parentIntentId:row.parent_intent_id,leg1IntentId:row.leg1_intent_id,leg2IntentId:row.leg2_intent_id,
+  shortSymbol:row.short_symbol,longSymbol:row.long_symbol,shortQty:row.short_qty,longQty:row.long_qty,shortFilledQty:row.short_filled_qty,longFilledQty:row.long_filled_qty,state:row.state,reason:row.reason,createdAt:row.created_at,updatedAt:row.updated_at}:null;
+ // The stored parent a child names, found by its hash and re-verified by integrity.
+ async function pairParent(pairLeg){
+  const found=await env.DB.prepare("SELECT id FROM trade_intents WHERE owner=? AND account_id=? AND mode='live' AND payload_hash=?").bind(OWNER,env.ALPACA_EXPECTED_ACCOUNT_ID,pairLeg.parentHash).first();
+  if(!found)fail('PAIR_PARENT_MISMATCH');
+  const parent=await store().getIntent(found.id,{now:time()});
+  if(!parent||parent.payloadHash!==pairLeg.parentHash||!isPairCard(parent.payload))fail('PAIR_PARENT_MISMATCH');
+  return parent;
+ }
+ // Per-engine helpers. Immutable facts (the parent, a FILLED leg 1) are memoised
+ // for the few awaited milliseconds of one execute(); the pair row is re-read
+ // on every call so a concurrent state change still stops dispatch.
+ function pairHelpers(){
+  const memo={};
+  const parentOf=async pl=>{if(!memo.parent||memo.parent.payloadHash!==pl.parentHash)memo.parent=await pairParent(pl);return memo.parent;};
+  const check=async intent=>{
+   const pl=intent?.payload?.pairLeg;if(!pl)fail('PAIR_UNVERIFIED');
+   const ps=pairStore(),row=await ps.byLegIntent(intent.id);
+   if(!row||row.id!==pl.pairId||(pl.leg===1?row.leg1_intent_id:row.leg2_intent_id)!==intent.id)fail('PAIR_PARENT_MISMATCH');
+   const parent=await parentOf(pl),kind=parent.payload.pair.kind;
+   if(parent.state!=='APPROVED'||parent.approval?.decision!=='approve'||parent.approval.reviewerId!==OWNER||parent.approval.payloadHash!==parent.payloadHash)fail('PAIR_PARENT_MISMATCH');
+   if(kind==='entry'?(row.state!=='OPENING'||parent.id!==row.parent_intent_id):(row.state!=='CLOSING'||parent.payload.pair.watchlistId!==row.watchlist_id))fail('PAIR_PARENT_MISMATCH');
+   let expected;try{expected=derivePairChildPayloads(parent.payload,{parentHash:parent.payloadHash,pairId:pl.pairId})[pl.leg-1];}catch{fail('PAIR_UNVERIFIED');}
+   if(!expected||canonical(expected)!==canonical(intent.payload)||canonical(parent.evidence)!==canonical(intent.evidence)||intent.approval?.approvedAt!==parent.approval.approvedAt)fail('PAIR_PARENT_MISMATCH');
+   if(pl.leg===2){
+    if(memo.leg1!==intent.id+':'+row.leg1_intent_id){
+     const first=await store().getIntent(row.leg1_intent_id,{now:time()});
+     if(!first||first.payload?.pairLeg?.pairId!==pl.pairId||first.payload.pairLeg.leg!==1||first.approval?.approvedAt!==parent.approval.approvedAt)fail('PAIR_PARENT_MISMATCH');
+     const need=Number(first.payload.order.qty),got=Number(first.filledQty??0);
+     // Only a FILLED journal row, derived from the broker's own observation, for the FULL quantity passes.
+     if(first.state==='FILLED'&&got===need&&need>0){memo.leg1=intent.id+':'+row.leg1_intent_id;memo.first=first;}
+     else if(TERMINAL_STATES.includes(first.state)&&got>0)fail('PAIR_LEG1_INCOMPLETE');
+     else fail('PAIR_LEG1_UNFILLED');
+    }
+    // The owner's rule: every short carries its buy-stop. Leg 2 of an ENTRY waits until that stop is live at the broker.
+    // (An exit's cover removes the short, so it needs none.) A positive answer is memoised; a negative one never is.
+    if(kind==='entry'&&memo.stopLive!==row.leg1_intent_id){
+     if(!await pairStopLive(memo.first,{reuse:true}))fail('PAIR_STOP_PENDING');
+     memo.stopLive=row.leg1_intent_id;
+    }
+   }
+   return {ok:true,parentApprovedAt:parent.approval.approvedAt};
+  };
+  const context=async(intent,rows)=>{
+   const pl=intent?.payload?.pairLeg;
+   if(!pl)return {rows,intentPair:null};
+   const parent=await parentOf(pl),legs=pairLegs(parent.payload),kind=parent.payload.pair.kind;
+   const intentPair={pairId:pl.pairId,kind,leg:pl.leg,partnerSymbol:legs[2-pl.leg].order.symbol};
+   if(kind==='entry'&&pl.leg===1)intentPair.newPairGross=usd(cents(legs[0].order)+cents(legs[1].order));
+   return {rows,intentPair};
+  };
+  return {check,context};
+ }
+ // Refusals that depend on the pair book. Shared by creation and approval.
+ function pairBookChecks(pair,legs,rows){
+  const same=rows.filter(row=>row.watchlist_id===pair.watchlistId);
+  if(pair.kind==='entry'){
+   if(rows.some(row=>row.state==='ORPHAN_SHORT'))fail('ORPHAN_PAIR');
+   if(same.length)fail('PAIR_ALREADY_OPEN');
+   return null;
+  }
+  const row=same.find(value=>value.state==='OPEN');
+  if(!row)fail('PAIR_NOT_OPEN');
+  if(legs[0].order.symbol!==row.short_symbol||legs[1].order.symbol!==row.long_symbol||Number(legs[0].order.qty)!==Number(row.short_qty)||Number(legs[1].order.qty)!==Number(row.long_qty))fail('PAIR_EXIT_MISMATCH');
+  return row;
+ }
+ // An exit cover is refused while a working buy order (the short's reviewed buy-stop) still reserves the short, exactly as
+ // an ordinary cover is (live-risk INSUFFICIENT_SHARES). Nothing here cancels that stop: the owner cancels it with the
+ // existing cancel-protection tap, then approves the exit. Checking now keeps the approval unspent.
+ async function pairExitStopLive(legs){
+  const symbol=legs[0].order.symbol;
+  let orders;
+  try{orders=await client().getOrders();}catch{fail('PAIR_UNVERIFIED',503);}
+  if(!Array.isArray(orders))fail('PAIR_UNVERIFIED',503);
+  if(orders.some(order=>order?.symbol===symbol&&order.side==='buy'&&WORKING_ORDER_STATES.includes(order.status)))fail('PAIR_EXIT_STOP_LIVE');
+ }
+ async function createPairProposal(payload,options={}){
+  payload=normalizeTradePayload(payload);
+  if(!isPairCard(payload))fail('INVALID_REQUEST',400);
+  if(!options||Object.getPrototypeOf(options)!==Object.prototype||Object.keys(options).some(key=>!['requestKey','requestHash','contextReceiptId'].includes(key)))fail('INVALID_REQUEST_KEY',400);
+  const selected=policy(),journal=store(selected);
+  if(Object.hasOwn(options,'requestKey')&&await env.DB.prepare("SELECT 1 AS found FROM claude_trade_receipts WHERE owner=? AND account_id=? AND mode='live' AND request_key=?").bind(OWNER,env.ALPACA_EXPECTED_ACCOUNT_ID,options.requestKey).first()){
+   const result=await journal.createPendingOnce(payload,{...options,now:time()});return {...result,trading:await status()};
+  }
+  const trading=await requireEnabled();
+  requirePolicy(selected);if(trading.policyVersion!==selected.version)fail('POLICY_CHANGED');
+  const pair=payload.pair,legs=pairLegs(payload),entry=pair.kind==='entry';
+  if(entry&&!trading.shorting?.enabled)fail('SHORTING_DISABLED');
+  // A pair's buy leg carries no stop of its own (the card format forbids one), so while policy demands a stop on
+  // every buy it could never pass the engine. Refuse the pair now rather than strand leg 1 without its hedge.
+  if(entry&&stopsRequired())fail('PAIR_STOPS_REQUIRED');
+  for(const leg of legs)validateProtectivePlan(legAsPayload(leg),{required:false});
+  pairBookChecks(pair,legs,await pairStore().listOpen());
+  if(pair.kind==='exit')await pairExitStopLive(legs);
+  if(entry){
+   // Re-score the pair NOW. Reads exactly this pair's two symbols: one D1 read and one
+   // snapshots call, two subrequests (budget three). Anything doubtful refuses.
+   let scored;
+   try{
+    const entryMeta=watchlistEntry(pair.watchlistId);
+    const result=await pairSignals({db:env.DB,request:pairTransport(env),now:time(),grossBudget:null,watchlist:[entryMeta]});
+    scored=result.pairs.find(row=>row.id===pair.watchlistId);
+   }catch{fail('PAIR_SIGNAL_GONE');}
+   const z=scored?.z;
+   if(!scored||scored.status!=='ok'||typeof z!=='number'||!Number.isFinite(z)||Math.abs(z)<PAIR_ENTRY_Z)fail('PAIR_SIGNAL_GONE');
+   const meta=watchlistEntry(pair.watchlistId),shouldShort=z>0?meta.a:meta.b;
+   if(legs[0].order.symbol!==shouldShort)fail('PAIR_SIGNAL_GONE');
+  }
+  await journal.listIntents({now:time(),limit:100});
+  const symbols=pairSymbols(payload),legPayloads=legs.map(legAsPayload);
+  const receiptPath=Object.hasOwn(options,'requestKey');
+  let contextReceiptId=options.contextReceiptId,observed;
+  if(receiptPath){
+   if(typeof contextReceiptId!=='string')fail('CONTEXT_REQUIRED');
+   const quoteReader=client(),quotes=await readCurrentQuotes(s=>quoteReader.getLatestQuotes(s),symbols,time);
+   observed=symbols.map(symbol=>quotes[symbol]);
+  }else{
+   const fresh=await context(symbols);contextReceiptId=fresh.contextReceipt.contextReceiptId;
+   observed=symbols.map(symbol=>{const q=fresh.quotes.find(row=>row.symbol===symbol);return {bp:q?.bid,ap:q?.ask,t:q?.timestamp};});
+  }
+  requirePolicy(selected);
+  legPayloads.forEach((leg,index)=>validateLiveOrderQuote(leg,observed[index],time(),{policy:selected}));
+  try{
+   if(receiptPath){const result=await journal.createPendingOnce(payload,{requestKey:options.requestKey,requestHash:options.requestHash,contextReceiptId,now:time()});return {...result,trading};}
+   return {intent:await journal.createPending(payload,{now:time(),contextReceiptId}),trading,created:true};
+  }catch(error){
+   if(error instanceof ReviewError)throw error;
+   if(String(error?.message).includes('live_pending_limit'))fail('PENDING_LIMIT',429);
+   fail('JOURNAL_UNAVAILABLE',503);
+  }
+ }
+ async function decidePairApprove(intent,input,trading){
+  if(Object.hasOwn(input,'restUntil'))fail('INVALID_DECISION',400);
+  const selected=policy(),pair=intent.payload.pair,legs=pairLegs(intent.payload),entry=pair.kind==='entry',ps=pairStore(),journal=store(selected);
+  if(entry){
+   if(!trading.shorting?.enabled)fail('SHORTING_DISABLED');
+   if(stopsRequired()&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');
+  }
+  // A pair's buy leg carries no stop of its own (the card format forbids one), so while policy demands a stop on
+  // every buy it could never pass the engine. Refuse the pair now rather than strand leg 1 without its hedge.
+  if(entry&&stopsRequired())fail('PAIR_STOPS_REQUIRED');
+  for(const leg of legs)validateProtectivePlan(legAsPayload(leg),{required:false});
+  const at=time();
+  // Leg 2 may be sent up to ten minutes after approval, so the evidence must outlive that.
+  if(!intent.evidence||!(Date.parse(intent.evidence.validUntil)>at+PAIR_LEG2_MS+60000))fail('PAIR_CONTEXT_EXPIRING');
+  const existing=pairBookChecks(pair,legs,await ps.listOpen());
+  if(!entry)await pairExitStopLive(legs);
+  const pairId=entry?crypto.randomUUID():existing.id;
+  const repeatNow=async()=>{const current=await journal.getIntent(intent.id,{now:time()});
+   return current?.payloadHash===input.payloadHash&&current.approval?.payloadHash===input.payloadHash&&current.approval?.reviewerId===OWNER&&current.approval?.decision==='approve'?current:null;};
+  let prepared;
+  try{
+   prepared=await journal.preparePairApproval(intent.id,{payloadHash:input.payloadHash,reviewerId:OWNER,now:at,pairId,
+    lead:ctx=>entry
+     ?ps.openingStatement({id:pairId,watchlistId:pair.watchlistId,parentIntentId:intent.id,leg1IntentId:ctx.leg1IntentId,leg2IntentId:ctx.leg2IntentId,
+       shortSymbol:legs[0].order.symbol,longSymbol:legs[1].order.symbol,shortQty:legs[0].order.qty,longQty:legs[1].order.qty},{guard:ctx.guard})
+     :ps.closingStatement(pairId,{leg1IntentId:ctx.leg1IntentId,leg2IntentId:ctx.leg2IntentId,guard:ctx.guard})});
+   await env.DB.batch(prepared.statements);
+  }catch(error){
+   const current=await repeatNow();
+   if(current)return {intent:current,pair:safePair(await ps.byParent(current.id)),trading};
+   throw error;
+  }
+  const saved=await journal.getIntent(intent.id,{now:time()}),row=await ps.get(pairId);
+  if(!saved||saved.state!=='APPROVED'||saved.approval?.approvedAt!==new Date(prepared.approvedAt).toISOString()||!row||row.leg1_intent_id!==prepared.childIds[0]||row.leg2_intent_id!==prepared.childIds[1]||row.state!==(entry?'OPENING':'CLOSING'))fail('PAIR_STATE_CHANGED');
+  // Nothing is sent from this request: approving is only the atomic batch, which keeps it far inside the
+  // per-invocation subrequest budget. Leg 1 is dispatched by advancePair, through the same engine and gates as any
+  // order, from the owner's poll (POST /api/pairs/:id/advance, within seconds) or the minute cron (the fallback).
+  return {intent:saved,pair:safePair(row),trading};
+ }
+ // Idempotent and safe under concurrency: every state change is an optimistic transition and
+ // leg 2 can only leave APPROVED through the journal's single atomic claim.
+ // reads: broker lookups of leg 1 (spaced 3 s apart, so 3 reads span about 6 s).
+ // dispatch: whether leg 2 may be sent from this call (a full dispatch needs its own request budget).
+ async function advancePair(pairId,{reads=1,dispatch=true}={}){
+  const ps=pairStore(),journal=store();
+  let row=await ps.get(pairId);
+  if(!row||!['OPENING','CLOSING'].includes(row.state)||!row.leg1_intent_id||!row.leg2_intent_id)return {pair:safePair(row),action:'NONE'};
+  const from=row.state,entry=from==='OPENING',orphan=entry?'ORPHAN_SHORT':'DRIFT';
+  const done=async(action,to,reason)=>{const moved=to?await ps.transition(pairId,{from:[from],to,patch:{reason:reason??null}}):false;return {pair:safePair(await ps.get(pairId)),action,moved};};
+  const refresh=id=>journal.getIntent(id,{now:time()});
+  let leg1=await refresh(row.leg1_intent_id);
+  if(!leg1)return {pair:safePair(row),action:'NONE'};
+  for(let i=0;i<reads&&LIVE_LOOKUP_STATES.includes(leg1.state);i++){
+   if(i>0)await pairSleep(3000);
+   leg1=await engine(journal).reconcile(leg1.id);
+   if(TERMINAL_STATES.includes(leg1.state))break;
+  }
+  let spent=0;
+  if(leg1.state==='APPROVED'){
+   // Never sent: the 300 second claim window passed, so nothing is, or can ever be, at the broker.
+   if(time()>Date.parse(leg1.approval.approvedAt)+PAIR_LEG1_MS)return done('LEG1_NOT_SENT',entry?'CLOSED':'OPEN','LEG1_NOT_SENT');
+   if(!dispatch)return {pair:safePair(row),action:'LEG1_PENDING'};
+   // Leg 1 goes out here, through the same engine and gates as any order. The journal's single atomic
+   // APPROVED -> SUBMITTING claim means concurrent callers produce exactly one POST; the losers see an error and wait.
+   let sent=null,failure;
+   try{sent=await engine(journal,true).execute(leg1.id);spent+=PAIR_DISPATCH_COST;}
+   catch(error){failure=typeof error?.code==='string'?error.code:'DISPATCH_FAILED';spent+=PAIR_DISPATCH_COST;}
+   leg1=sent??await refresh(leg1.id)??leg1;
+   // A short leg's protective stop is NOT attached in this request: that costs about 30 more subrequests, which a
+   // request that has just dispatched cannot afford. The NEXT advance places it in its own request (see below) and leg 2
+   // is refused PAIR_STOP_PENDING until it is live; the protection crons place it as well.
+   // A refusal is journalled on the child as terminal; anything still unsent or in flight waits for the next call.
+   if(!TERMINAL_STATES.includes(leg1.state))return {pair:safePair(await ps.get(pairId)),action:leg1.state==='APPROVED'?'LEG1_PENDING':'WAIT',...(failure?{error:failure}:{}),dispatched:Boolean(sent)};
+   // Only a leg 1 the POST itself returned FILLED may go on, and only if a second dispatch still fits this request's budget.
+   if(leg1.state==='FILLED'&&(entry||spent+PAIR_DISPATCH_COST>PAIR_REQUEST_BUDGET))return {pair:safePair(await ps.get(pairId)),action:entry?'STOP_PENDING':'LEG2_PENDING',dispatched:true};
+  }
+  const q1=Number(leg1.payload.order.qty),f1=Number(leg1.filledQty??0);
+  if(f1>0&&entry)await ps.recordFill(pairId,{leg:'short',filledQty:String(f1)});
+  if(!TERMINAL_STATES.includes(leg1.state))return {pair:safePair(row),action:'WAIT'};
+  if(f1===0)return done('LEG1_UNFILLED',entry?'CLOSED':'OPEN','LEG1_UNFILLED');
+  if(leg1.state!=='FILLED'||f1<q1)return done('LEG1_PARTIAL',orphan,'LEG1_PARTIAL');
+  let leg2=await refresh(row.leg2_intent_id);
+  if(!leg2)return {pair:safePair(row),action:'WAIT'};
+  if(entry&&leg2.state==='APPROVED'&&!await pairStopLive(leg1)){
+   // Fail closed: leg 2 is never sent while the short has no live protective stop. Placing the stop is a request of its
+   // own (about 30 subrequests, never beside a dispatch). If the leg-2 window lapses without one, the short is an orphan
+   // the owner must look at; the */3 and */5 crons keep trying to protect it, and nothing is ever bought or covered here.
+   if(time()>=Date.parse(leg2.approval.approvedAt)+PAIR_LEG2_MS)return done('STOP_NOT_PLACED',orphan,'STOP_NOT_PLACED');
+   if(!dispatch||spent>0)return {pair:safePair(await ps.get(pairId)),action:'STOP_PENDING'};
+   let placement;
+   try{placement=await protectionCoordinator().protectHolding(leg1);}catch(error){placement={placed:false,reason:typeof error?.code==='string'?error.code:'PROTECTION_UNAVAILABLE'};}
+   return {pair:safePair(await ps.get(pairId)),action:placement.placed?'STOP_PLACED':'STOP_PENDING',...(placement.placed||!placement.reason?{}:{error:placement.reason})};
+  }
+  if(leg2.state==='APPROVED'){
+   if(time()>=Date.parse(leg2.approval.approvedAt)+PAIR_LEG2_MS)return done('LEG2_WINDOW_LAPSED',orphan,'LEG2_WINDOW_LAPSED');
+   if(!dispatch)return {pair:safePair(row),action:'LEG2_PENDING'};
+   try{leg2=await engine(journal,true).execute(leg2.id);}
+   catch(error){return {pair:safePair(row),action:'WAIT',error:typeof error?.code==='string'?error.code:'DISPATCH_FAILED'};}
+  }else if(LIVE_LOOKUP_STATES.includes(leg2.state)&&reads>0)leg2=await engine(journal).reconcile(leg2.id);
+  const q2=Number(leg2.payload.order.qty),f2=Number(leg2.filledQty??0);
+  if(f2>0&&entry)await ps.recordFill(pairId,{leg:'long',filledQty:String(f2)});
+  if(leg2.state==='FILLED'&&f2===q2)return done('COMPLETE',entry?'OPEN':'CLOSED',null);
+  if(TERMINAL_STATES.includes(leg2.state))return done('LEG2_FAILED',orphan,f2>0?'LEG2_INCOMPLETE':`LEG2_${leg2.state}`);
+  return {pair:safePair(await ps.get(pairId)),action:'WAIT'};
+ }
+ // Reconciles pair rows against the broker's positions. It only edits the pair ledger and never trades:
+ //  - a row whose legs are all flat (stop hit, manual sale, finished unwind) becomes CLOSED;
+ //  - an OPEN row whose broker quantity fell below what the pair filled becomes DRIFT, so the owner is told.
+ // A row touched in the last two minutes is skipped: a fill can reach the positions feed a moment after the order.
+ const PAIR_DRIFT_SETTLE_MS=120000;
+ async function reconcilePairDrift(rows,positionsList){
+  if(!Array.isArray(positionsList))return [];
+  const positions=Object.fromEntries(positionsList.map(p=>[p.symbol,p.qty])),ps=pairStore(),moved=[];
+  for(const row of rows){
+   if(!['OPEN','ORPHAN_SHORT','DRIFT'].includes(row.state)||time()-Date.parse(row.updated_at)<PAIR_DRIFT_SETTLE_MS)continue;
+   // Flat means the broker holds NOTHING on either pair side, whatever the ledger's fill figures say.
+   const shortHeld=Math.max(0,-Number(positions[row.short_symbol]??0)),longHeld=Math.max(0,Number(positions[row.long_symbol]??0)),flat=shortHeld===0&&longHeld===0;
+   if(flat){if(await ps.transition(row.id,{from:[row.state],to:'CLOSED',patch:{reason:'BOTH_LEGS_FLAT'}}))moved.push({pairId:row.id,to:'CLOSED'});continue;}
+   if(row.state!=='OPEN')continue;
+   if(shortHeld<Number(row.short_filled_qty)||longHeld<Number(row.long_filled_qty))
+    if(await ps.transition(row.id,{from:['OPEN'],to:'DRIFT',patch:{reason:'LEG_BELOW_FILLED'}}))moved.push({pairId:row.id,to:'DRIFT'});
+  }
+  return moved;
+ }
+ // Cron entry. The only read on an idle book is the pair table (indexed, one query). In-flight pairs are advanced; every
+ // fifth minute, and only while a pair exists, ONE broker positions read checks the ledger for drift.
+ async function advanceOpenPairs({dispatch=true,limit=3}={}){
+  if(!configured())return [];
+  const rows=await pairStore().listOpen(),out=[];
+  for(const row of rows.filter(value=>['OPENING','CLOSING'].includes(value.state)).slice(0,limit))out.push(await advancePair(row.id,{dispatch}).catch(()=>({pair:safePair(row),action:'ERROR'})));
+  if(Math.floor(time()/60000)%5===0&&rows.some(row=>['OPEN','ORPHAN_SHORT','DRIFT'].includes(row.state))){
+   try{
+    const fresh=await pairStore().listOpen(),moved=await reconcilePairDrift(fresh,await client().getPositions());
+    for(const item of moved)out.push({pair:safePair(await pairStore().get(item.pairId)),action:'DRIFT_RECONCILED',moved:true});
+   }catch{/* the next fifth minute retries; the ledger is only ever edited by confirmed reads */}
+  }
+  return out;
+ }
  async function create(payload,options={}){
   payload=normalizeTradePayload(payload);
+  if(isPairCard(payload))return createPairProposal(payload,options);
   if(!options||Object.getPrototypeOf(options)!==Object.prototype||Object.keys(options).some(key=>!['requestKey','requestHash','contextReceiptId'].includes(key)))fail('INVALID_REQUEST_KEY',400);
   const selected=policy(),journal=store(selected);
   if(Object.hasOwn(options,'requestKey')&&await env.DB.prepare("SELECT 1 AS found FROM claude_trade_receipts WHERE owner=? AND account_id=? AND mode='live' AND request_key=?").bind(OWNER,env.ALPACA_EXPECTED_ACCOUNT_ID,options.requestKey).first()){
@@ -508,6 +825,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   const trading=await requireEnabled();
   requirePolicy(selected);if(trading.policyVersion!==selected.version)fail('POLICY_CHANGED');
   const protecting=isProtectCard(payload),symbol=intentSymbol(payload);
+  if(symbol===undefined)fail('INVALID_REQUEST',400); // a pair parent has no single symbol; it is not created through this path
   // A protect card is deliberately NOT gated on protectionReady. It is the
   // remedy for unresolved protection, so refusing it while protection is
   // unresolved would leave the owner no route back except selling the holding.
@@ -566,7 +884,14 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     return {intent,protection:placement.protection?safeChild(placement.protection):null,
      placed:placement.placed,placementReason:placement.reason,trading:await status()};
    }
+   if(isPairCard(intent.payload))return {intent,pair:safePair(await pairStore().byParent(intent.id)),trading:await status()};
    return {intent,trading:await status()};
+  }
+  // A pair parent's approval is one atomic batch that creates both children; it
+  // never reaches the single-order path below. Declining it falls through and
+  // declines the parent alone.
+  if(input.decision==='approve'&&isPairCard(intent.payload)){
+   return decidePairApprove(intent,input,await requireEnabled());
   }
   if(input.decision==='approve'){
    // The deployment and activation gates apply to a protect card exactly as to
@@ -751,5 +1076,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   }catch{return intents.map(intent=>({...intent,origin:null}));}
  }
  const ownerResult=operation=>async(...args)=>{const result=await operation(...args);if(!result?.intent)return result;return {...result,intent:(await withOrigins([result.intent]))[0]};};
- return {status,activate,list,create:ownerResult(create),decide:ownerResult(decide),reconcileAll,reconcile:ownerResult(reconcile),recover:ownerResult(recover),cancel:ownerResult(cancel),cancelProtection:ownerResult(cancelProtection),cancelBrokerStop:ownerResult(cancelBrokerStop),enableShorting,overrideProtectionBlock:ownerResult(overrideProtectionBlock),maintainProtection,pause,context};
+ return {status,activate,list,create:ownerResult(create),decide:ownerResult(decide),reconcileAll,reconcile:ownerResult(reconcile),recover:ownerResult(recover),cancel:ownerResult(cancel),cancelProtection:ownerResult(cancelProtection),cancelBrokerStop:ownerResult(cancelBrokerStop),enableShorting,overrideProtectionBlock:ownerResult(overrideProtectionBlock),maintainProtection,pause,context,createPairProposal:ownerResult(createPairProposal),advancePair,advanceOpenPairs,
+ // The same hook the engine calls before every pair-leg POST, exposed read-only so it can be tested on its own.
+ pairLegCheck:intent=>pairHelpers().check(intent)};
 }

@@ -30,7 +30,7 @@ test('transition immediately releases120%, retains conservative reference and al
  // release rather than the transition's.
  assert.equal(livePacingAllowance({equity:10000,referenceEquity:10000,spent:3000,clock,now:END,policy:LIVE_POLICY}).remaining,12000);
  assert.equal(livePacingAllowance({equity:10000,referenceEquity:10000,spent:15000,clock,now:END,policy:LIVE_POLICY}).remaining,0);
- const early={is_open:true,next_close:'2026-11-18T16:30:00.000Z'};
+ const early={is_open:true,next_close:'2026-11-18T16:15:00.000Z'};
  assert.equal(livePacingAllowance({equity:10000,referenceEquity:10000,spent:0,clock:early,now:Date.parse('2026-11-18T16:00:00Z'),policy}).inWindow,false);
 });
 function snapshot(){const now=START+60000,iso=new Date(now).toISOString(),policy=selected();return {policy,now,intent:{accountId:'account',mode:'live',policyVersion:policy.version,payload:{order:{symbol:'AAPL',side:'buy',qty:'9',limitPrice:'100',timeInForce:'day'},protection:{type:'stop',stopPrice:'95',timeInForce:'gtc',extendedHours:false}}},snapshot:{mode:'live',capturedAt:iso,coherent:true,writerVerified:true,account:{id:'account',status:'ACTIVE',currency:'USD',cash:'10000',equity:'10000',non_marginable_buying_power:'10000',short_market_value:'0',trading_blocked:false,account_blocked:false,trade_suspended_by_user:false},configuration:{max_margin_multiplier:'1',no_shorting:true},clock:{is_open:true,timestamp:iso,next_close:'2026-11-18T21:00:00.000Z'},positions:[],orders:[],asset:{symbol:'AAPL',class:'us_equity',status:'active',tradable:true,fractionable:true,exchange:'NASDAQ'},quote:{bp:100,ap:100,t:iso},pacing:{referenceEquity:10000,spent:0,lastApprovalAt:null}}};}
@@ -50,7 +50,9 @@ test('transition sells only remaining original inventory and blocks repurchasing
  f.intent.payload.order={...f.intent.payload.order,symbol:'AAPL',qty:'1'};f.snapshot.asset.symbol='AAPL';f.snapshot.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='TRANSITION_INVENTORY');
 });
 test('transition retains the base gross and50% sector caps while holding new names to10%',()=>{
- const f=snapshot();f.intent.payload.order.qty='10';assert.doesNotThrow(()=>validateLiveSnapshot(f));f.intent.payload.order.qty='11';assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='NAME_LIMIT');
+ const f=snapshot();
+ // Lift only the 50% swing-long cap (copy, the policy is frozen): with no pairs it would refuse before the gross and sector caps under test are reached.
+ f.policy=Object.freeze({...f.policy,swingLongPercent:100});f.intent.payload.order.qty='10';assert.doesNotThrow(()=>validateLiveSnapshot(f));f.intent.payload.order.qty='11';assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='NAME_LIMIT');
  f.intent.payload.order.qty='9';f.snapshot.positions=[{symbol:'SPY',qty:'81',qty_available:'81',market_value:'8100'}];assert.doesNotThrow(()=>validateLiveSnapshot(f));f.snapshot.positions[0].market_value='8100.01';assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='GROSS_LIMIT');
  f.snapshot.positions=[{symbol:'PLTR',qty:'41',qty_available:'41',market_value:'4100'}];assert.doesNotThrow(()=>validateLiveSnapshot(f));f.snapshot.positions[0].market_value='4100.01';assert.throws(()=>validateLiveSnapshot(f),e=>e.code==='SECTOR_LIMIT');
 });

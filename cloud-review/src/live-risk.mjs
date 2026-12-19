@@ -1,28 +1,8 @@
 import { ReviewError } from './errors.mjs';
 import { tradeOrderAmounts, buysShares, meetsMinimumBuy, validateProtectivePlan, validateProtectHolding, isProtectCard, isRestingOrder, MIN_STOP_DISTANCE_BASIS_POINTS, RESTING_MAX_DAYS, RESTING_POOL_LIMIT } from './trade-intents.mjs';
+import { ALLOWED_ASSETS } from './allowed-assets.mjs';
+import { pairOwnedQuantity, sleeveGross, reducesRemainingLeg } from './pair-store.mjs';
 import { QUOTE_MAX_AGE_MS, SYSTEM_MAX_AGE_MS, FUTURE_SKEW_MS, ABSOLUTE_MAX_AGE_MS } from './freshness.mjs';
-
-// Server-owned classifications, never supplied by a proposal. Unknown holdings
-// count against every sector cap; unknown purchases are rejected. This bounded
-// initial universe is a risk policy, not a recommendation or a stock ranking.
-const groups={
- technology:'AAPL MSFT NVDA AVGO AMD INTC MU CSCO ORCL CRM ADBE IBM QCOM TXN AMAT LRCX KLAC ASML TSM CRWD DDOG DELL ESTC FROG FTNT HPE PAYC TEAM PANW PLTR NOW SNOW NET',
- communication:'GOOG GOOGL META NFLX DIS FOXA GSAT T VZ TMUS',
- discretionary:'AMZN TSLA HD LOW MCD SBUX BKNG NKE',
- staples:'WMT COST PG KO PEP PM MO',
- financials:'JPM BAC WFC C GS MS V MA AXP BLK SCHW BPOP CFR SLF ARCC',
- healthcare:'JNJ UNH LLY ABBV MRK PFE AMGN GILD TMO ABT CORT GH ILMN TECH TWST TXG',
- industrials:'CAT DE GE RTX LMT UNP UPS BA HON',
- utilities:'AEE AES EVRG FTS NEE DUK SO',
- real_estate:'AMH EGP SPG PLD WELL EQIX',
- energy:'XOM CVX COP SLB',
- materials:'LIN APD FCX NEM',
- diversified_equity:'SPY VOO IVV VTI QQQ DIA IWM VT',
- government_bonds:'SGOV SHY IEF TLT',
- gold:'GLD IAU'
-};
-const etfGroups=new Set(['diversified_equity','government_bonds','gold']);
-const assets=Object.fromEntries(Object.entries(groups).flatMap(([sector,symbols])=>symbols.split(' ').map(symbol=>[symbol,Object.freeze({sector,kind:etfGroups.has(sector)?'unleveraged_etf':'equity',leveraged:false})])));
 export const CASH_ONLY_ACTIVATION_VERSION='phone-live-v1-20261116';
 // Shorting is a separate, owner-tapped activation on top of the cash-only one.
 // Alpaca lets only a margin account short, so it moves the broker multiplier
@@ -67,14 +47,18 @@ export const SHORTING_ACTIVATION_VERSION='live-shorting-v1-20261215';
 // flag and not a deletion so the invariant is one deploy setting away, and it
 // is read as !=='false' so a missing or misspelt value keeps protection on.
 export const protectionRequiredFrom=env=>env?.AUTOMATIC_PROTECTION_ENABLED!=='false';
-export const LIVE_POLICY=Object.freeze({version:'phone-live-v6-20261126',protectionRequired:true,grossPercent:90,namePercent:35,sectorPercent:50,
+export const LIVE_POLICY=Object.freeze({version:'phone-live-v8-20261218',protectionRequired:true,grossPercent:90,namePercent:35,sectorPercent:50,
+ // Owner allocation (2026-12-18): swing (non-pair) longs at most half the account
+ // and pair trades at most 30% GROSS (both legs, all open pairs), leaving about
+ // 20% cash. grossPercent stays as the account-wide backstop and counts pair longs.
+ swingLongPercent:50,pairSleevePercent:30,
  restingTurnoverPercent:30,restingMaxDays:RESTING_MAX_DAYS,restingPoolLimit:RESTING_POOL_LIMIT,
  dailyTurnoverPercent:150,initialTurnoverPercent:150,slicePercent:100,
  // The owner's short limits (2026-12-15): the whole short book stays within 20%
  // of equity, and no short opens below $2,100 equity -- a cushion over the
  // $2,000 Alpaca requires to short at all, below which margin switches off
  // with the position still open.
- shortGrossPercent:20,shortMinimumEquity:2100,openDelayMinutes:15,closeBufferMinutes:30,minIntervalMinutes:0,
+ shortGrossPercent:20,shortMinimumEquity:2100,openDelayMinutes:15,closeBufferMinutes:15,minIntervalMinutes:0,
  quoteMaxAgeMilliseconds:QUOTE_MAX_AGE_MS,systemMaxAgeMilliseconds:SYSTEM_MAX_AGE_MS,maxQuoteSpreadPercent:1,
  // A tiny leftover position can be permanently unsellable: on IEX an odd lot of
  // a high-priced name quotes several percent wide, so the 1% guard strands it.
@@ -108,7 +92,7 @@ export const LIVE_POLICY=Object.freeze({version:'phone-live-v6-20261126',protect
  // gate and the holdings view must refuse the same venues, or the desk offers a
  // Sell button that is guaranteed to fail.
  listedExchanges:Object.freeze(['NYSE','NASDAQ','ARCA','AMEX','BATS','TXSE']),
- allowedAssets:Object.freeze(assets)});
+ allowedAssets:ALLOWED_ASSETS});
 // Working broker states and the one definition of a native protective stop.
 // Both the review gate and the holdings view classify orders with these, so the
 // screen cannot offer a Sell the gate refuses, or hide one it would now allow.
@@ -190,6 +174,7 @@ function spreadCheck({bid,ask},maxPercent){
 // The reviewed limit is a maximum buy price or minimum sell price. A favorable
 // move does not change that authorization; the current quote must still make
 // the exact order marketable and keep a reviewed buy stop below the bid.
+const PROTECT_QUOTE_SPREAD_PERCENT=2;
 /** A protect-a-holding card places a stop over shares already owned, so there
  * is no limit price to make marketable. What must be true instead is that the
  * stop is not already triggered: a stop at or above the bid is not protection,
@@ -200,7 +185,10 @@ function spreadCheck({bid,ask},maxPercent){
 export function validateLiveProtectQuote(payload,quote,now){
  const plan=validateProtectHolding(payload);
  const {bid,ask}=quoteNumbers(quote,now);
- spreadCheck({bid,ask},spreadLimitFor(plan.qty,bid,ask));
+ // A stop placed over shares already held can tolerate a wider book than an
+ // order that must fill now: 2% (owner decision 2026-12-18; orders stay at 1%).
+ // The crossed-book refusal above is unchanged.
+ spreadCheck({bid,ask},Math.max(PROTECT_QUOTE_SPREAD_PERCENT,spreadLimitFor(plan.qty,bid,ask)));
  const stop=Number(plan.stopPrice);
  check(stop<bid,'PROTECTION_PRICE','The reviewed protective stop must be below the current bid.');
  check(bid-stop>=bid*MIN_STOP_DISTANCE_BASIS_POINTS/10000,'PROTECTION_PRICE',`The reviewed protective stop must sit at least ${MIN_STOP_DISTANCE_BASIS_POINTS/100}% below the current bid.`);
@@ -298,7 +286,30 @@ export function transitionInventoryAllows(policy,symbol,heldQty){
 }
 // A zero interval explicitly disables timed spacing. Positive intervals retain
 // the dispatch-latency allowance required by the base policy.
-export function liveApprovalSpacingMinutes(policy=LIVE_POLICY){return policy.minIntervalMinutes===0?0:policy.minIntervalMinutes+1;}
+export function liveApprovalSpacingMinutes(policy=LIVE_POLICY){return policy.minIntervalMinutes===0?0:policy.minIntervalMinutes+5;}
+// Pair context is supplied by the orchestration layer on every snapshot. A value
+// that is present but malformed is never trusted. Absent context is only
+// tolerated for an order with no pairLeg, and then no pair rows are assumed.
+const cents=value=>Math.round(value*100);
+function pairContextOf(snapshot,o,pairLeg){
+ const ctx=snapshot.pairContext;
+ if(ctx===undefined||ctx===null){
+  check(pairLeg===undefined,'PAIR_UNVERIFIED','Pair context is unavailable for a pair leg.');
+  return {rows:[],intentPair:null};
+ }
+ check(typeof ctx==='object'&&Array.isArray(ctx.rows)&&ctx.rows.every(r=>r&&typeof r==='object'&&typeof r.short_symbol==='string'&&typeof r.long_symbol==='string'&&typeof r.state==='string')
+  &&(ctx.intentPair===null||(typeof ctx.intentPair==='object'&&ctx.intentPair!==undefined)),'PAIR_UNVERIFIED','Pair context is malformed.');
+ const ip=ctx.intentPair;
+ if(pairLeg===undefined){check(ip===null,'PAIR_UNVERIFIED','Pair context names a pair for an order that is not a pair leg.');}
+ else{
+  const entry=ip?.kind==='entry',exit=ip?.kind==='exit';
+  const expected=ip?.leg===1?(entry?'short':'cover'):(entry?'buy':'sell');
+  check(ip&&typeof ip==='object'&&(entry||exit)&&(pairLeg.leg===1||pairLeg.leg===2)&&ip.leg===pairLeg.leg&&ip.pairId===pairLeg.pairId&&o.side===expected
+   &&typeof ip.partnerSymbol==='string'&&ip.partnerSymbol!==o.symbol,'PAIR_UNVERIFIED','Pair context does not match this pair leg.');
+  if(entry&&ip.leg===1)check(typeof ip.newPairGross==='string'&&/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(ip.newPairGross),'PAIR_UNVERIFIED','The new pair gross is unavailable.');
+ }
+ return {rows:ctx.rows.filter(r=>r.state!=='CLOSED'),intentPair:ip};
+}
 export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  const s=snapshot,a=s?.account,o=intent?.payload?.order;
  check((intent?.policyVersion===undefined&&policy===LIVE_POLICY)||intent?.policyVersion===policy.version,'POLICY_CHANGED','The reviewed trading policy is no longer active.');
@@ -389,6 +400,26 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
   if(sector)sectors.set(sector,(sectors.get(sector)||0)+value);else unknown+=value;
  }
  const position=positions.get(o.symbol),buffer=Math.max(5,equity*.005);
+ const pairLeg=intent.payload.pairLeg;
+ const {rows:pairRows,intentPair}=pairContextOf(s,o,pairLeg);
+ const entryLeg1=pairLeg?.leg===1&&intentPair?.kind==='entry';
+ // A symbol inside an open pair is managed only through that pair. Native
+ // protective stops and protect cards never reach this validator.
+ const inPair=symbol=>pairRows.some(r=>(r.short_symbol===symbol||r.long_symbol===symbol)&&!(entryLeg1&&r.id!==undefined&&r.id===pairLeg.pairId));
+ // The ONE exception: a plain cover or sell that strictly reduces what is left of an orphaned or drifted pair.
+ // Everything else on a pair symbol, including any buy or short, is still refused.
+ const unwinding=()=>{try{return reducesRemainingLeg(pairRows,o,Object.fromEntries(s.positions.map(p=>[p.symbol,p.qty])));}catch{return false;}};
+ if(pairLeg===undefined)check(!inPair(o.symbol)||unwinding(),'PAIR_SYMBOL','This symbol belongs to an open pair and can only be traded through that pair.');
+ if(entryLeg1){
+  check(!inPair(o.symbol)&&!inPair(intentPair.partnerSymbol),'PAIR_SYMBOL','A symbol of this pair already belongs to an open pair.');
+  const busy=symbol=>(positions.get(symbol)&&positions.get(symbol).held!==0)||s.orders.some(order=>order.symbol===symbol&&WORKING_ORDER_STATES.includes(order.status));
+  check(!busy(o.symbol)&&!busy(intentPair.partnerSymbol),'PAIR_SYMBOL_HELD','A symbol of this pair is already held or has an open order.');
+  check(Number.isFinite(policy.pairSleevePercent),'PAIR_UNVERIFIED','The pair sleeve limit is unavailable.');
+  const prices={},heldQtys={};
+  for(const p of s.positions){const h=Math.abs(Number(p.qty));if(h>0){prices[p.symbol]=String(Math.abs(Number(p.market_value))/h);heldQtys[p.symbol]=p.qty;}}
+  let sleeve;try{sleeve=sleeveGross(pairRows,prices,heldQtys);}catch{fail('PAIR_UNVERIFIED','The pair sleeve could not be measured.');}
+  check(cents(Number(sleeve))*100+cents(Number(intentPair.newPairGross))*100<=cents(equity)*policy.pairSleevePercent,'PAIR_SLEEVE_LIMIT',`The pair would exceed the ${policy.pairSleevePercent}% pair sleeve limit.`);
+ }
  if(o.side==='buy'){
   check(!(position?.held<0),'SHORT_POSITION','This symbol is held short; buy it back with a cover instead.');
   if(policy.transition)check(!policy.transition.inventory.some(row=>row.symbol===o.symbol),'TRANSITION_ORIGINAL_BUY','Original transition inventory cannot be repurchased during the transition.');
@@ -401,6 +432,17 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
   // spend them: that would be buying stock with borrowed money.
   check(notional<=Math.floor(Math.min(cash-shortExposure,nonMarginCapacity)*100)/100-buffer,'INSUFFICIENT_CASH','The order exceeds available cash after reservations and the cash buffer.');
   check(gross+notional<=equity*policy.grossPercent/100,'GROSS_LIMIT',`The order would exceed the ${policy.grossPercent}% stock exposure limit.`);
+  // Swing longs exclude what an open pair owns; a pair's own long leg skips this.
+  if(pairLeg===undefined){
+   check(Number.isFinite(policy.swingLongPercent),'PAIR_UNVERIFIED','The swing limit is unavailable.');
+   let swing=cents(notional);
+   for(const p of s.positions){
+    const held=positions.get(p.symbol);if(!(held.held>0))continue;
+    let owned;try{owned=Number(pairOwnedQuantity(pairRows,p.symbol,p.qty));}catch{fail('PAIR_UNVERIFIED','Pair ownership could not be measured.');}
+    swing+=Math.max(0,cents(held.value)-cents(held.value*Math.min(owned,held.held)/held.held));
+   }
+   check(swing*100<=cents(equity)*policy.swingLongPercent,'SWING_LIMIT',`The order would exceed the ${policy.swingLongPercent}% swing long limit.`);
+  }
   check((positions.get(o.symbol)?.value||0)+notional<=equity*policy.namePercent/100,'NAME_LIMIT',`The order would exceed the ${policy.namePercent}% per-name limit.`);
   check((sectors.get(meta.sector)||0)+unknown+notional<=equity*policy.sectorPercent/100,'SECTOR_LIMIT',`The order would exceed the ${policy.sectorPercent}% sector limit, including unclassified holdings.`);
  }else if(o.side==='short'){
@@ -435,8 +477,8 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  // rule is satisfied by the constraints that already exist.
  const pacing=s.pacing;check(pacing,'PACING_UNAVAILABLE','Trading pacing evidence is unavailable.');
  const allowance=livePacingAllowance({equity,referenceEquity:pacing.referenceEquity,spent:pacing.spent,clock:s.clock,now,policy});
- check(allowance.inWindow,'PACING_WINDOW','Trading pacing allows orders from 9:45 AM until the final 30 minutes of the session.');
- // Dispatch may follow approval by up to 60 seconds, so eleven minutes from
+ check(allowance.inWindow,'PACING_WINDOW','Trading pacing allows orders from 9:45 AM until the final 15 minutes of the session.');
+ // Dispatch may follow approval by up to 300 seconds, so fifteen minutes from
  // approval conservatively preserves ten minutes between actual submissions.
  if(pacing.lastApprovalAt!==null){const last=typeof pacing.lastApprovalAt==='string'&&/^\d{4}-\d{2}-\d{2}T/.test(pacing.lastApprovalAt)?Date.parse(pacing.lastApprovalAt):NaN;check(Number.isFinite(last)&&last<=now&&now-last>=liveApprovalSpacingMinutes(policy)*60000,'PACING_WAIT',`Trading pacing requires ${liveApprovalSpacingMinutes(policy)} minutes between approvals.`);}
  // Only Claude-drafted orders are paced by the daily turnover allowance; an

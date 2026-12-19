@@ -102,7 +102,7 @@ test('New York dates and DST determine the excluded daily interval, not the UTC 
 
 test('stale, missing, crossed, zero and future quotes stay explicit and are not replaced by historical closes',async()=>{
  for(const [quote,reason] of [
-  [{t:new Date(NOW-900001).toISOString(),bp:99,ap:100},'STALE_QUOTE'],[undefined,'NO_QUOTE'],
+  [{t:new Date(NOW-1800001).toISOString(),bp:99,ap:100},'STALE_QUOTE'],[undefined,'NO_QUOTE'],
   [{t:new Date(NOW).toISOString(),bp:101,ap:100},'INVALID_QUOTE'],[{t:new Date(NOW).toISOString(),bp:0,ap:100},'INVALID_QUOTE'],
   [{t:new Date(NOW+5000).toISOString(),bp:99,ap:100},'FUTURE_TIMESTAMP']]){
   const f=fixture();f.state.quotes.AAPL=quote;const result=(await f.read()).symbols[0];

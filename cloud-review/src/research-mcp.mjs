@@ -15,7 +15,7 @@ const OWNER = 'owner';
 const BODY_LIMIT = 65_536;
 const PROTOCOLS = new Set(['2025-03-26', '2025-06-18', '2025-11-25', '2026-07-28']);
 const PUBLIC_TOOL_NAMES = new Set(['get_research_policy','start_research_run','complete_research_run','create_research_draft','get_research_draft_status']);
-const TOOL_NAMES = new Set([...PUBLIC_TOOL_NAMES,'get_trade_context','create_trade_proposal','get_trade_proposal_receipt','get_market_data']);
+const TOOL_NAMES = new Set([...PUBLIC_TOOL_NAMES,'get_trade_context','create_trade_proposal','get_trade_proposal_receipt','get_market_data','get_pair_signals']);
 const CLIENT_PROTOCOL_ERRORS = new Set([-32700,-32600,-32601,-32602]);
 // This server is stateless, so it configures maxSubscriptions:0 and the SDK
 // answers subscriptions/listen with -32603 "Subscription limit reached". That

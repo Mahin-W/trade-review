@@ -109,8 +109,8 @@ test('journal work crossing exact noon cannot dispatch a previously validated tr
  }finally{h.close();}
 });
 for(const temporary of [false,true])test(`journal work crossing the official close buffer cannot dispatch a validated ${temporary?'transition':'base'} order`,async()=>{
- const boundary=Date.parse('2026-11-18T16:00:00.000Z'),h=temporary?await transitionHarness(boundary-1):harness({now:boundary-1,nextClose:'2026-11-18T16:30:00.000Z'});try{
-  if(!temporary)await h.service().activate();h.state.nextClose='2026-11-18T16:30:00.000Z';
+ const boundary=Date.parse('2026-11-18T16:00:00.000Z'),h=temporary?await transitionHarness(boundary-1):harness({now:boundary-1,nextClose:'2026-11-18T16:15:00.000Z'});try{
+  if(!temporary)await h.service().activate();h.state.nextClose='2026-11-18T16:15:00.000Z';
   const saved=await h.service().create(payload()),prepare=h.db.prepare.bind(h.db);let crossed=false;
   h.env.DB={...h.db,prepare(sql){const statement=prepare(sql);if(sql.startsWith('UPDATE trade_intents SET dispatch_started_at=')){const first=statement.first.bind(statement);statement.first=async()=>{const result=await first();crossed=true;h.state.now=boundary;return result;};}return statement;}};
   const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});assert.equal(crossed,true);assert.equal(result.intent.state,'REJECTED');assert.equal(result.intent.reason,'STALE_DATA');assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
@@ -132,10 +132,10 @@ test('transition fills remain lookup-reconcilable and protected after expiry wit
   await h.service().maintainProtection();assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
  }finally{h.close();}
 });
-test('temporary turnover does not expand ten pending cards',async()=>{
+test('temporary turnover does not expand twenty pending cards',async()=>{
  const h=await transitionHarness();try{
-  for(let i=0;i<10;i++)await h.service().create({...payload(),rationale:`Distinct transition card ${i}.`});
-  await assert.rejects(h.service().create({...payload(),rationale:'Eleventh transition card.'}),error=>error.code==='PENDING_LIMIT');assert.equal((await h.db.prepare("SELECT COUNT(*) AS n FROM trade_intents WHERE state='PENDING'").first()).n,10);assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+  for(let i=0;i<20;i++)await h.service().create({...payload(),rationale:`Distinct transition card ${i}.`});
+  await assert.rejects(h.service().create({...payload(),rationale:'Twenty-first transition card.'}),error=>error.code==='PENDING_LIMIT');assert.equal((await h.db.prepare("SELECT COUNT(*) AS n FROM trade_intents WHERE state='PENDING'").first()).n,20);assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
  }finally{h.close();}
 });
 
@@ -188,7 +188,7 @@ test('human creation binds fresh context automatically and stale context cannot 
  const h=harness();try{
   await h.service().activate();const result=await h.service().create(payload());
   assert.deepEqual(result.intent.evidence.symbols,['AAPL']);assert.equal(result.intent.evidence.sourceVerification,'unverified');
-  h.state.quoteTimestamp=new Date(NOW-900001).toISOString();
+  h.state.quoteTimestamp=new Date(NOW-1800001).toISOString();
   await assert.rejects(h.service().context(['AAPL']));
   await assert.rejects(h.service().create({...payload(),rationale:'new stale attempt'}));
   h.state.isOpen=false;const portfolio=await h.service().context([]);
@@ -318,7 +318,7 @@ test('machine creation rechecks a widened quote, saves no failed receipt, and im
   h.state.quoteValues={AAPL:{bp:100,ap:99}};
   await assert.rejects(h.service().create(input,options),error=>error.code==='WIDE_QUOTE');
   for(const table of ['trade_intents','claude_trade_receipts','notification_events'])assert.equal((await h.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first()).n,0);
-  h.state.quoteValues.AAPL={bp:99.99,ap:100};h.state.quoteTimestamp=new Date(NOW-900001).toISOString();
+  h.state.quoteValues.AAPL={bp:99.99,ap:100};h.state.quoteTimestamp=new Date(NOW-1800001).toISOString();
   await assert.rejects(h.service().create(input,options),error=>error.code==='STALE_DATA');
   assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n,0);
   h.state.quoteTimestamp=new Date(NOW).toISOString();const saved=await h.service().create(input,options);assert.equal(saved.created,true);
@@ -402,10 +402,10 @@ test('creating and listing proposals never submits and exact pending retries ded
 test('pending cap holds under concurrent distinct creation and does not count expired intents',async()=>{
  const h=harness();try{
   await h.service().activate();
-  const results=await Promise.allSettled(Array.from({length:12},(_,i)=>h.service().create({...payload(),rationale:'Synthetic '+i})));
-  assert.equal(results.filter(r=>r.status==='fulfilled').length,10);
+  const results=await Promise.allSettled(Array.from({length:24},(_,i)=>h.service().create({...payload(),rationale:'Synthetic '+i})));
+  assert.equal(results.filter(r=>r.status==='fulfilled').length,20);
   assert.ok(results.filter(r=>r.status==='rejected').every(r=>r.reason.status===429));
-  h.state.now+=3600001;await h.service().reconcileAll();await h.service().maintainProtection();
+  h.state.now+=5400001;await h.service().reconcileAll();await h.service().maintainProtection();
   assert.equal((await h.service().create(payload())).created,true);
   assert.deepEqual(h.writes().map(c=>c.method),['PATCH']);
  }finally{h.close();}
@@ -597,7 +597,7 @@ test('machine request receipts replay after expiry without creating or submittin
   await h.service().activate();const draft=payload(),contextReceiptId=(await h.service().context(['AAPL'])).contextReceipt.contextReceiptId,options={requestKey:'context-draft-1',contextReceiptId,requestHash:await hashTradeProposalPayload(draft,contextReceiptId)};
   const first=await h.service().create(draft,options);assert.equal(first.created,true);
   const second=await h.service().create(draft,options);assert.equal(second.created,false);assert.equal(second.intent.id,first.intent.id);
-  h.state.now+=3600001;
+  h.state.now+=5400001;
   const expired=await h.service().create(draft,options);assert.equal(expired.created,false);assert.equal(expired.intent.state,'EXPIRED');assert.equal(expired.intent.id,first.intent.id);
   assert.equal((await h.db.prepare('SELECT COUNT(*) AS total FROM trade_intents').first()).total,1);
   assert.equal(h.writes().filter(c=>c.method==='POST').length,0);
@@ -671,8 +671,11 @@ test('drafting and approval share one flat150% release, bounded per order by tha
   ['2026-11-16T14:45:00Z','2026-11-16T21:00:00Z','15000.00','3500.00'],
   ['2026-11-16T17:37:30Z','2026-11-16T21:00:00Z','15000.00','3500.00'],
   ['2026-11-16T16:07:30Z','2026-11-16T18:00:00Z','15000.00','3500.00'],
-  ['2026-11-16T20:30:00Z','2026-11-16T21:00:00Z','0.00','0.00'],
-  ['2026-11-16T17:30:00Z','2026-11-16T18:00:00Z','0.00','0.00']
+  // The window shuts 15 minutes before the close (was 30 until 2026-12-18).
+  ['2026-11-16T20:44:00Z','2026-11-16T21:00:00Z','15000.00','3500.00'],
+  ['2026-11-16T17:44:00Z','2026-11-16T18:00:00Z','15000.00','3500.00'],
+  ['2026-11-16T20:45:00Z','2026-11-16T21:00:00Z','0.00','0.00'],
+  ['2026-11-16T17:45:00Z','2026-11-16T18:00:00Z','0.00','0.00']
  ];
  for(const [date,nextClose,released,maximum] of rows){
   const h=harness({now:Date.parse(date),nextClose});try{
@@ -876,14 +879,14 @@ test('existing owner cash-only activation remains valid after a scheduling-only 
 
 test('actual broker snapshot validation refreshes a stale quote and sends the original reviewed order once',async()=>{
  const h=harness();try{
-  await h.service().activate();const saved=await h.service().create(payload());h.state.quoteSequence=[new Date(NOW-900001).toISOString(),new Date(NOW).toISOString()];const before=h.calls.filter(c=>c.method==='quotes').length;
+  await h.service().activate();const saved=await h.service().create(payload());h.state.quoteSequence=[new Date(NOW-1800001).toISOString(),new Date(NOW).toISOString()];const before=h.calls.filter(c=>c.method==='quotes').length;
   const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});assert.equal(result.intent.state,'ACKNOWLEDGED');assert.equal(h.calls.filter(c=>c.method==='quotes').length-before,2);assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
  }finally{h.close();}
 });
 
 test('draft context refreshes an old quote without creating a trade or spending a proposal',async()=>{
  const h=harness();try{
-  await h.service().activate();h.state.quoteSequence=[new Date(NOW-900001).toISOString(),new Date(NOW).toISOString()];const before=h.calls.filter(c=>c.method==='quotes').length;
+  await h.service().activate();h.state.quoteSequence=[new Date(NOW-1800001).toISOString(),new Date(NOW).toISOString()];const before=h.calls.filter(c=>c.method==='quotes').length;
   const context=await h.service().context(['AAPL']);assert.equal(context.quotes[0].timestamp,new Date(NOW).toISOString());assert.equal(h.calls.filter(c=>c.method==='quotes').length-before,2);assert.equal(h.calls.filter(c=>c.method==='POST').length,0);assert.equal((await h.db.prepare('SELECT COUNT(*) AS total FROM trade_intents').first()).total,0);
  }finally{h.close();}
 });
@@ -958,18 +961,18 @@ test('the daily turnover allowance paces Claude orders only, not the owner\'s ow
    for(let pass=0;pass<4;pass++)await h.service().maintainProtection();
    return result.intent;
   };
-  await spend('AAPL','35','First reviewed trade charged to the allowance.');
+  await spend('AAPL','20','First reviewed trade charged to the allowance.');
+  assert.equal((await h.service().context(['JPM'])).drafting.turnover.spent,'2000.00');
+  assert.equal((await h.service().context(['JPM'])).drafting.turnover.remaining,'13000.00');
+  await spend('MSFT','15','Second reviewed trade charged to the allowance.');
   assert.equal((await h.service().context(['JPM'])).drafting.turnover.spent,'3500.00');
   assert.equal((await h.service().context(['JPM'])).drafting.turnover.remaining,'11500.00');
-  await spend('MSFT','15','Second reviewed trade charged to the allowance.');
-  assert.equal((await h.service().context(['JPM'])).drafting.turnover.spent,'5000.00');
-  assert.equal((await h.service().context(['JPM'])).drafting.turnover.remaining,'10000.00');
   // The owner's own ticket, written and approved by hand, is outside the
   // allowance entirely: it executes and it charges nothing to it.
   const mine=payload();mine.order={...mine.order,symbol:'XOM',qty:'1',limitPrice:'100.00'};
   const manual=await h.service().create(mine);
   assert.equal((await h.service().decide(manual.intent.id,{decision:'approve',payloadHash:manual.intent.payloadHash})).intent.state,'ACKNOWLEDGED');
-  assert.equal((await h.service().context(['JPM'])).drafting.turnover.spent,'5000.00','an owner ticket spends none of it');
+  assert.equal((await h.service().context(['JPM'])).drafting.turnover.spent,'3500.00','an owner ticket spends none of it');
  }finally{h.close();}
 });
 
@@ -1007,7 +1010,7 @@ test('a wide quote no longer zeroes the sellable quantity, because the limit bou
   // readCurrentQuotes, not in the eligibility summary -- the context's own check
   // validates the timestamp's format, not its age. STALE_DATA specifically, so
   // a stale quote can never be published as eligibility.
-  h.state.quoteTimestamp=new Date(NOW-900001).toISOString();
+  h.state.quoteTimestamp=new Date(NOW-1800001).toISOString();
   await assert.rejects(h.service().context(['AAPL']),error=>error.code==='STALE_DATA');
  }finally{h.close();}
 });

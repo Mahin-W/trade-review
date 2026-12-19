@@ -77,7 +77,7 @@ test('empty holdings are explicitly empty with no network; malformed or oversize
 
 test('stale or missing quotes and missing sessions stay per-symbol gaps without shifting comparison dates',async()=>{
  const f=fixture(),gap=days.at(-11);
- f.state.quotes.H00.t=new Date(NOW-900001).toISOString();delete f.state.quotes.H01;
+ f.state.quotes.H00.t=new Date(NOW-1800001).toISOString();delete f.state.quotes.H01;
  f.state.bars.H02=f.state.bars.H02.filter(row=>!row.t.startsWith(gap));delete f.state.bars.H03;
  f.state.bars.H04.push(bar('2026-11-17',99));
  const data=await f.read(),by=new Map(data.symbols.map(row=>[row.symbol,row]));

@@ -1,4 +1,5 @@
 import { ReviewError } from './errors.mjs';
+import { watchlistEntry } from './pair-watchlist.mjs';
 import { createContextProofStore, validateContextEvidence, LIVE_REVIEW_MILLISECONDS } from './context-proof.mjs';
 
 /**
@@ -19,7 +20,7 @@ import { createContextProofStore, validateContextEvidence, LIVE_REVIEW_MILLISECO
 export const TRADE_INTENT_LIMITS = Object.freeze({
   rationaleCharacters: 4000, riskCharacters: 2000, sources: 12,
   sourceTitleCharacters: 160, sourceUrlCharacters: 2048, payloadBytes: 60000,
-  reviewMilliseconds: LIVE_REVIEW_MILLISECONDS, paperReviewMilliseconds: 900000, claimMilliseconds: 60000, listLimit: 100,
+  reviewMilliseconds: LIVE_REVIEW_MILLISECONDS, paperReviewMilliseconds: 900000, claimMilliseconds: 300000, pairLeg2ClaimMilliseconds: 600000, listLimit: 100,
   maximumQuantity: 999999999, maximumNotional: 1e12
 });
 const ACTIVE = ['SUBMITTING', 'UNKNOWN', 'ACKNOWLEDGED', 'PARTIALLY_FILLED'];
@@ -109,7 +110,8 @@ function journalQuantity(units) {
   return number;
 }
 
-const RESTING_TIF=['day','gtc'];
+// 'ioc' (immediate-or-cancel) exists ONLY as the first leg of a pair; validatePayload refuses it on any other card.
+const RESTING_TIF=['day','gtc','ioc'];
 /** The four sides a card may carry. `short` sells shares the account does not
  * own and `cover` buys them back. Alpaca knows only buy and sell, so each maps
  * to one of those at dispatch; everything that moves CASH or bounds a FILL
@@ -124,7 +126,16 @@ export const isShortSide=side=>side==='short'||side==='cover';
 /** A GTC limit order the broker holds across sessions until it fills or this
  * app cancels it at the owner's approved expiry. Nothing else distinguishes it
  * from a same-session card: the same hashed envelope, review and approval. */
-export const isRestingOrder=payload=>payload?.order?.timeInForce==='gtc';
+/** The order of an ORDER card. Protect cards and pair parents carry no `order`
+ * key by design; anything that needs one must fail loudly rather than read
+ * `undefined` or treat a two-legged parent as a single order. */
+export function orderOf(payload){
+  if(isPairCard(payload))bad('A pair card is not a single order; act on its derived child orders.');
+  if(isProtectCard(payload))bad('A protect card carries no order.');
+  if(payload==null||typeof payload!=='object'||payload.order==null)bad('This card carries no order.');
+  return payload.order;
+}
+export const isRestingOrder=payload=>!isPairCard(payload)&&payload?.order?.timeInForce==='gtc';
 // Ten days is the ceiling on how long an approval may outlive its reasoning.
 export const RESTING_MAX_DAYS=10;
 // Matches the journal's own pool trigger. Bounded so one read always sees every
@@ -197,7 +208,7 @@ export const MIN_STOP_DISTANCE_BASIS_POINTS=200;
 // recommendation; the distance that suits the name is the model's judgement.
 export const MIN_TAKE_PROFIT_BASIS_POINTS=100;
 export function validateProtectivePlan(payload,{required=true}={}) {
-  const order=payload?.order;tradeOrderAmounts(order);
+  const order=orderOf(payload);tradeOrderAmounts(order);
   const plan=payload.protection;
   if(order.side==='sell'||order.side==='cover'){if(plan!==undefined)bad(`A ${order.side} cannot attach a new protective stop.`);return null;}
   // A short's stop is a BUY stop above the entry, and it is never optional:
@@ -253,7 +264,12 @@ function validateShortStop(order,plan){
  * nobody approved. */
 export const isProtectCard=payload=>payload!=null&&typeof payload==='object'&&own(payload,'protect');
 /** The single symbol a card concerns, whichever kind of card it is. */
-export const intentSymbol=payload=>isProtectCard(payload)?payload.protect.symbol:payload?.order?.symbol;
+export const intentSymbol=payload=>{
+  // A pair parent has two symbols and no `order` key: like any other order-less
+  // payload it has no single symbol. Use pairSymbols for its two.
+  if(isPairCard(payload))return undefined;
+  return isProtectCard(payload)?payload.protect.symbol:payload?.order?.symbol;
+};
 // The market sits BETWEEN a stop and its take-profit, so an exit pair on a
 // holding must span at least both one-sided minimums; narrower and ordinary
 // noise fills one end immediately.
@@ -276,27 +292,137 @@ export function validateProtectHolding(payload) {
   return {...base,takeProfitPrice:plan.takeProfitPrice};
 }
 
-function validatePayload(input) {
+function assertShortSideRules(order, hasProtection, allowIoc = false) {
+  if (isShortSide(order.side)) {
+    if (order.timeInForce !== 'day' && !(allowIoc && order.timeInForce === 'ioc')) bad(`A ${order.side} must be a same-session DAY order.`);
+    if (!/^[1-9]\d{0,8}$/.test(order.qty)) bad(`A ${order.side} requires whole shares.`);
+    if (order.side === 'short' && !hasProtection) bad('A short requires an exact reviewed buy-stop above its entry.');
+  }
+}
+
+// ---- PAIR cards: one approval, two legs ---------------------------------
+// pair-watchlist.mjs imports only allowed-assets.mjs, so this static import is cycle-free.
+/** A parent card holding both legs of a pair trade. Like a protect card it has
+ * no `order` key, so nothing can dispatch it as a single order; after approval
+ * derivePairChildPayloads makes two ordinary order payloads. */
+export const isPairCard=payload=>payload!=null&&typeof payload==='object'&&own(payload,'pair');
+export const PAIR_ENTRY_Z=2, PAIR_MAX_Z=20;
+const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function normalizeSignal(signal){
+  shape(signal,['z','asOf']);
+  if(typeof signal.z!=='string'||!/^-?(?:0|[1-9]\d{0,2})(?:\.\d{1,4})?$/.test(signal.z)||/^-0(?:\.0+)?$/.test(signal.z))bad('The signal z-score must be a decimal string with at most 4 decimal places.');
+  const units=decimalUnits(signal.z.replace('-',''),4);
+  if(units>BigInt(PAIR_MAX_Z)*10000n)bad(`The signal z-score magnitude cannot exceed ${PAIR_MAX_Z}.`);
+  return {z:signal.z,asOf:timestamp(signal.asOf),units:signal.z.startsWith('-')?-units:units};
+}
+
+function validatePairLegOrder(leg,{side,protected:needsStop,timeInForce}){
+  shape(leg,['order'],['protection']);
+  const order=leg.order;
+  tradeOrderAmounts(order);
+  if(order.side!==side)bad(`This pair leg must be a ${side} order.`);
+  if(needsStop!==own(leg,'protection'))bad(needsStop?'A short pair leg requires an exact reviewed buy-stop above its entry.':`A pair ${side} leg cannot carry a protective stop.`);
+  assertShortSideRules(order,own(leg,'protection'),timeInForce==='ioc');
+  if(order.timeInForce!==timeInForce)bad(timeInForce==='ioc'?'Pair leg 1 must be an immediate-or-cancel (ioc) order: it fills now or is cancelled.':'Pair leg 2 must be a same-session DAY order.');
+  const protection=needsStop?validateProtectivePlan(leg,{required:true}):null;
+  return {order:{symbol:order.symbol,side:order.side,qty:order.qty,limitPrice:order.limitPrice,timeInForce:order.timeInForce},
+    ...(protection?{protection}:{})};
+}
+
+/** [a, b] (the two leg symbols, leg order) of a pair parent; [] for anything else. */
+export const pairSymbols=payload=>{
+  if(!isPairCard(payload)||!Array.isArray(payload.pair?.legs))return [];
+  const symbols=payload.pair.legs.map(leg=>leg?.order?.symbol);
+  return symbols.length===2&&symbols.every(symbol=>typeof symbol==='string')?symbols:[];
+};
+
+/** `stored` re-validates a row that was already accepted at creation: STRUCTURAL
+ * checks only (shape, sides, whole-share short, stop rule, two different symbols,
+ * z format and bound). POLICY checks (current watchlist membership and legs,
+ * entry threshold and orientation) depend on mutable configuration and run only
+ * at creation, so a later watchlist or threshold change cannot fail an old row. */
+function validatePair(pair,{stored=false}={}){
+  shape(pair,['kind','watchlistId','legs'],['signal']);
+  if(pair.kind!=='entry'&&pair.kind!=='exit')bad("A pair card kind must be 'entry' or 'exit'.");
+  if(typeof pair.watchlistId!=='string')bad('A pair watchlist id is required.');
+  const entry=stored?null:watchlistEntry(pair.watchlistId);
+  if(!stored&&!entry)bad(`Pair ${pair.watchlistId} is not on the pair watchlist.`);
+  const entering=pair.kind==='entry';
+  if(entering&&!own(pair,'signal'))bad('A pair entry requires a signal.');
+  const signal=own(pair,'signal')?normalizeSignal(pair.signal):null;
+  if(!Array.isArray(pair.legs)||pair.legs.length!==2)bad('A pair card requires exactly two legs.');
+  const [l1,l2]=Array.from(pair.legs);
+  const leg1=validatePairLegOrder(l1,{side:entering?'short':'cover',protected:entering,timeInForce:'ioc'});
+  const leg2=validatePairLegOrder(l2,{side:entering?'buy':'sell',protected:false,timeInForce:'day'});
+  const s1=leg1.order.symbol,s2=leg2.order.symbol;
+  if(s1===s2)bad('The two pair legs must be different symbols.');
+  if(!stored&&!((s1===entry.a&&s2===entry.b)||(s1===entry.b&&s2===entry.a)))bad(`Pair legs must be exactly ${entry.a} and ${entry.b}.`);
+  if(entering&&!stored){
+    const abs=signal.units<0n?-signal.units:signal.units;
+    if(abs<BigInt(PAIR_ENTRY_Z)*10000n)bad(`A pair entry needs |z| of at least ${PAIR_ENTRY_Z}; this signal is ${signal.z}.`);
+    const shortSymbol=signal.units>0n?entry.a:entry.b;
+    if(s1!==shortSymbol)bad(`With z ${signal.z} a pair entry must short ${shortSymbol} and buy ${signal.units>0n?entry.b:entry.a}, not the reverse.`);
+  }
+  return {kind:pair.kind,watchlistId:pair.watchlistId,...(signal?{signal:{z:signal.z,asOf:signal.asOf}}:{}),legs:[leg1,leg2]};
+}
+
+function validatePairLeg(value){
+  shape(value,['pairId','leg','parentHash']);
+  if(typeof value.pairId!=='string'||!UUID.test(value.pairId))bad('A pair leg needs a UUID pair id.');
+  if(value.leg!==1&&value.leg!==2)bad('A pair leg number must be 1 or 2.');
+  if(typeof value.parentHash!=='string'||!/^[a-f0-9]{64}$/.test(value.parentHash))bad('A pair leg needs the 64-character parent hash.');
+  return {pairId:value.pairId,leg:value.leg,parentHash:value.parentHash};
+}
+
+/** The two legs of a pair parent, normalized: [leg1, leg2]. */
+export function pairLegs(payload){
+  if(!isPairCard(payload))bad('This card is not a pair card.');
+  return validatePair(payload.pair,{stored:true}).legs;
+}
+
+/** Two ordinary order payloads from an approved parent. Each is run through
+ * the normal validator, so a child can never be looser than a normal card. */
+export function derivePairChildPayloads(parentPayload,{parentHash,pairId}={}){
+  if(!isPairCard(parentPayload))bad('Only a pair card has child orders.');
+  const parent=validatePayload(parentPayload).value;
+  return parent.pair.legs.map((leg,index)=>validatePayload({
+    order:{...leg.order},
+    ...(leg.protection?{protection:{...leg.protection}}:{}),
+    rationale:parent.rationale,risk:parent.risk,sources:parent.sources.map(source=>({...source})),
+    pairLeg:{pairId,leg:index+1,parentHash}
+  },{allowPairLeg:true}).value);
+}
+
+/** Options are INTERNAL and explicit; the public normalizeTradePayload passes none.
+ *  stored: re-validating an already-accepted row (structural checks only, see validatePair).
+ *  allowPairLeg: only derivePairChildPayloads and the stored-row path may carry pairLeg. */
+export function validatePayload(input, { stored = false, allowPairLeg = false } = {}) {
   // Which kind of card this is decided ONCE, here, by the presence of the
   // `protect` key, and `shape` then forbids every field the other kind uses:
   // a protect card cannot smuggle in an order, a protection plan or a resting
   // expiry, and an order card cannot smuggle in a protect block.
   const protecting = input != null && Object.getPrototypeOf(input) === Object.prototype && own(input, 'protect');
+  // A pair parent is a third kind: `pair` replaces `order`, and no protection,
+  // restUntil or pairLeg may ride on it.
+  const pairing = input != null && Object.getPrototypeOf(input) === Object.prototype && own(input, 'pair');
   if (protecting) shape(input, ['protect', 'rationale', 'risk', 'sources']);
-  else shape(input, ['order', 'rationale', 'risk', 'sources'], ['protection', 'restUntil']);
-  const order = protecting ? null : input.order;
-  const resting = !protecting && order.timeInForce === 'gtc';
+  else if (pairing) shape(input, ['pair', 'rationale', 'risk', 'sources']);
+  else shape(input, ['order', 'rationale', 'risk', 'sources'], allowPairLeg ? ['protection', 'restUntil', 'pairLeg'] : ['protection', 'restUntil']);
+  const order = protecting || pairing ? null : input.order;
+  const resting = !protecting && !pairing && order.timeInForce === 'gtc';
   if (protecting) validateProtectHolding(input);
+  else if (pairing) validatePair(input.pair, { stored });
   else {
     tradeOrderAmounts(order);
     // Short-side cards are same-session and whole-share only. Alpaca does not
     // short fractions, and a resting short would open an uncapped position on
     // some later day with no fresh quote, borrow or margin check at all.
-    if (isShortSide(order.side)) {
-      if (order.timeInForce !== 'day') bad(`A ${order.side} must be a same-session DAY order.`);
-      if (!/^[1-9]\d{0,8}$/.test(order.qty)) bad(`A ${order.side} requires whole shares.`);
-      if (order.side === 'short' && !own(input, 'protection')) bad('A short requires an exact reviewed buy-stop above its entry.');
-    }
+    // Immediate-or-cancel is a pair-leg-1 instrument only: a plain card, a pair leg 2 and an
+    // unauthenticated route can never carry it, so every ordinary card keeps its exact old rules.
+    const ioc = order.timeInForce === 'ioc';
+    if (ioc && !(allowPairLeg && own(input, 'pairLeg') && input.pairLeg?.leg === 1)) bad('An immediate-or-cancel order exists only as pair leg 1.');
+    assertShortSideRules(order, own(input, 'protection'), ioc);
     if (resting !== own(input, 'restUntil')) bad(resting ? 'A GTC order requires a proposed resting expiry.' : 'A same-session order cannot carry a resting expiry.');
   }
   if (!Array.isArray(input.sources) || input.sources.length < 1 || input.sources.length > TRADE_INTENT_LIMITS.sources) bad('One to twelve sources are required.');
@@ -305,18 +431,21 @@ function validatePayload(input) {
     return { title: text(source.title, TRADE_INTENT_LIMITS.sourceTitleCharacters, 'Source title'), url: sourceURL(source.url),
       ...(own(source, 'publishedAt') ? { publishedAt: normalizeSourceTimestamp(source.publishedAt) } : {}) };
   });
-  const value = { ...(protecting ? { protect: validateProtectHolding(input) }
+  const value = { ...(protecting ? { protect: validateProtectHolding(input) } : pairing ? { pair: validatePair(input.pair, { stored }) }
       : { order: { symbol: order.symbol, side: order.side, qty: order.qty, limitPrice: order.limitPrice, timeInForce: order.timeInForce } }),
     ...(resting ? { restUntil: normalizeRestUntil(input.restUntil) } : {}),
     rationale: text(input.rationale, TRADE_INTENT_LIMITS.rationaleCharacters, 'Rationale', true),
     risk: text(input.risk, TRADE_INTENT_LIMITS.riskCharacters, 'Risk', true), sources,
-    ...(own(input,'protection')?{protection:validateProtectivePlan(input)}:{}) };
+    ...(!pairing && own(input,'protection')?{protection:validateProtectivePlan(input)}:{}),
+    ...(!pairing && !protecting && own(input,'pairLeg')?{pairLeg:validatePairLeg(input.pairLeg)}:{}) };
   const body = JSON.stringify(value);
   if (encoder.encode(body).length > TRADE_INTENT_LIMITS.payloadBytes) bad('Trade intent payload is too large.');
   return { value, body };
 }
 
 export const normalizeTradePayload = input => validatePayload(input).value;
+/** For a row read back from storage (integrity-path callers only). */
+export const normalizeStoredTradePayload = input => validatePayload(input, { stored: true, allowPairLeg: true }).value;
 
 function canonical(value) {
   if (value === null || typeof value === 'string' || typeof value === 'boolean' ||
@@ -371,6 +500,23 @@ export function createTradeIntentStore(db, binding) {
   if (!['live', 'paper'].includes(mode)) bad('A live or paper account scope is required.');
   const scope = [owner, accountId, mode];
   const proof = (id,symbol,now) => createContextProofStore(db,binding).get(id,{symbol,now});
+  // A pair parent trades two symbols, so its evidence must cover BOTH; a single
+  // symbol receipt can never vouch for a pair. Every other card is unchanged.
+  const proofFor = async (id,payload,now) => {
+    if (!isPairCard(payload)) return proof(id,intentSymbol(payload),now);
+    const symbols = pairSymbols(payload);
+    if (symbols.length !== 2) bad('A pair card needs both leg symbols.');
+    const evidence = await proof(id,symbols[0],now);
+    if (!evidence.symbols.includes(symbols[1])) throw new ReviewError(409, 'Fresh account-bound market context is required.');
+    return evidence;
+  };
+  const checkEvidence = (evidence,payload,now) => {
+    if (!isPairCard(payload)) return validateContextEvidence(evidence,{symbol:intentSymbol(payload),now});
+    const symbols = pairSymbols(payload);
+    if (symbols.length !== 2) bad('A pair card needs both leg symbols.');
+    for (const symbol of symbols) validateContextEvidence(evidence,{symbol,now});
+    return evidence;
+  };
   const sourceDates = (value,now) => {if(value.sources.some(source=>source.publishedAt&&Date.parse(source.publishedAt)>now))bad('Source publication time cannot be in the future.');};
   const read = async id => present(await db.prepare('SELECT * FROM trade_intents WHERE owner=? AND account_id=? AND mode=? AND id=?').bind(...scope, id).first());
   const expire = async now => db.prepare("UPDATE trade_intents SET state='EXPIRED',updated_at=? WHERE owner=? AND account_id=? AND mode=? AND state IN ('PENDING','APPROVED') AND (expires_at<=? OR (evidence IS NOT NULL AND json_extract(evidence,'$.validUntil')<=?))").bind(now, ...scope, now,now).run();
@@ -380,10 +526,11 @@ export function createTradeIntentStore(db, binding) {
   }
 
   return {
-    async createPending(payload, { now = Date.now(), contextReceiptId } = {}) {
-      const createdAt = clock(now), { value, body } = validatePayload(payload);
+    async createPending(payload, { now = Date.now(), contextReceiptId, allowPairLeg = false } = {}) {
+      // allowPairLeg is internal orchestration only; no HTTP/MCP route passes it.
+      const createdAt = clock(now), { value, body } = validatePayload(payload, { allowPairLeg: allowPairLeg === true });
       sourceDates(value,now);
-      const evidence=contextReceiptId===undefined?null:await proof(contextReceiptId,intentSymbol(value),now);
+      const evidence=contextReceiptId===undefined?null:await proofFor(contextReceiptId,value,now);
       const intent = { id: crypto.randomUUID(), owner, accountId, mode, policyVersion, payload: value,
         evidence, createdAt, expiresAt: clock(now + (mode==='live'?TRADE_INTENT_LIMITS.reviewMilliseconds:TRADE_INTENT_LIMITS.paperReviewMilliseconds)) };
       const payloadHash = await hashTradeIntent(intent);
@@ -413,7 +560,7 @@ export function createTradeIntentStore(db, binding) {
       const existing = await receipt();
       if (existing) return replay(existing);
       sourceDates(value,now);
-      const evidence=contextReceiptId===undefined?null:await proof(contextReceiptId,intentSymbol(value),now);
+      const evidence=contextReceiptId===undefined?null:await proofFor(contextReceiptId,value,now);
       const intent = { id: crypto.randomUUID(), owner, accountId, mode, policyVersion, payload: value,
         evidence,createdAt, expiresAt: clock(now + TRADE_INTENT_LIMITS.reviewMilliseconds) };
       const payloadHash = await hashTradeIntent(intent);
@@ -465,7 +612,7 @@ export function createTradeIntentStore(db, binding) {
       const at = clock(now);
       await expire(at);
       const item=await integrity(await read(id));
-      if(mode==='live'&&decision==='approve')validateContextEvidence(item?.evidence,{symbol:intentSymbol(item?.payload),now});
+      if(mode==='live'&&decision==='approve')checkEvidence(item?.evidence,item?.payload,now);
       // Claude's proposed expiry is only a recommendation. What binds the order
       // is the value in this approval record, which the owner may have edited,
       // so a resting card is authorized for exactly the life the owner chose.
@@ -481,6 +628,53 @@ export function createTradeIntentStore(db, binding) {
       return present(row);
     },
 
+    /** Pair orchestration only. Builds, but never runs, the statements that make ONE owner approval of a
+     *  pair parent atomic: [lead (the pair_positions write), parent PENDING->APPROVED, child 1, child 2].
+     *  Each later statement is conditional on the earlier ones having taken effect, so running them in a
+     *  single D1 batch leaves either everything or nothing, and a lost race changes no row. `lead` receives
+     *  {guard:{sql,args},pairId,leg1IntentId,leg2IntentId} and returns the statement. */
+    async preparePairApproval(id, { payloadHash, reviewerId, now = Date.now(), pairId, lead }) {
+      if (reviewerId !== owner) throw new ReviewError(403, 'The authenticated owner must make this decision.');
+      hash(payloadHash);
+      if (mode !== 'live') bad('Pair approval is live only.');
+      if (typeof pairId !== 'string' || !UUID.test(pairId) || typeof lead !== 'function') bad('A pair id and lead statement are required.');
+      const at = clock(now);
+      await expire(at);
+      const item = await integrity(await read(id));
+      if (!item || !isPairCard(item.payload) || item.payloadHash !== payloadHash || item.state !== 'PENDING' || item.policyVersion !== policyVersion)
+        throw new ReviewError(409, 'This intent expired, changed, was already reviewed, or uses an inactive policy.');
+      checkEvidence(item.evidence, item.payload, now);
+      if (Date.parse(item.evidence.validUntil) <= now + TRADE_INTENT_LIMITS.pairLeg2ClaimMilliseconds + 60000)
+        throw new ReviewError(409, 'Pair context expires too soon for both legs.');
+      const payloads = derivePairChildPayloads(item.payload, { parentHash: item.payloadHash, pairId });
+      const expiresAt = clock(now + TRADE_INTENT_LIMITS.reviewMilliseconds);
+      const children = [];
+      for (const payload of payloads) {
+        const child = { id: crypto.randomUUID(), owner, accountId, mode, policyVersion, payload, evidence: item.evidence, createdAt: at, expiresAt };
+        child.payloadHash = await hashTradeIntent(child);
+        children.push({ ...child, approval: { decision: 'approve', payloadHash: child.payloadHash, reviewerId, approvedAt: at } });
+      }
+      const guard = { sql: `EXISTS(SELECT 1 FROM trade_intents WHERE owner=? AND account_id=? AND mode=? AND id=? AND payload_hash=? AND state='PENDING' AND created_at<=? AND expires_at>? AND policy_version=?)`,
+        args: [...scope, id, payloadHash, at, at, policyVersion] };
+      const linked = `EXISTS(SELECT 1 FROM pair_positions WHERE id=? AND account_id=? AND leg1_intent_id=? AND leg2_intent_id=? AND state IN ('OPENING','CLOSING'))`;
+      const linkArgs = [pairId, accountId, children[0].id, children[1].id];
+      const approval = { decision: 'approve', payloadHash, reviewerId, approvedAt: at };
+      const statements = [
+        lead({ guard, pairId, leg1IntentId: children[0].id, leg2IntentId: children[1].id }),
+        db.prepare(`UPDATE trade_intents SET state='APPROVED',approval=?,approved_at=?,updated_at=?,rest_until=NULL
+          WHERE owner=? AND account_id=? AND mode=? AND id=? AND payload_hash=? AND state='PENDING'
+          AND created_at<=? AND expires_at>? AND policy_version=? AND ${linked}`)
+          .bind(JSON.stringify(approval), at, at, ...scope, id, payloadHash, at, at, policyVersion, ...linkArgs),
+        ...children.map(child => db.prepare(`INSERT INTO trade_intents
+          (id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,state,updated_at,evidence,resting,approval,approved_at)
+          SELECT ?,?,?,?,?,?,?,?,?,'APPROVED',?,?,0,?,?
+          WHERE EXISTS(SELECT 1 FROM trade_intents WHERE owner=? AND account_id=? AND mode=? AND id=? AND state='APPROVED' AND approved_at=?) AND ${linked}`)
+          .bind(child.id, ...scope, policyVersion, JSON.stringify(child.payload), child.payloadHash, at, expiresAt, at, JSON.stringify(child.evidence),
+            JSON.stringify(child.approval), at, ...scope, id, at, ...linkArgs))
+      ];
+      return { statements, approvedAt: at, childIds: children.map(child => child.id), pairId };
+    },
+
     async claimIntent(id, input) {
       shape(input, ['expectedHash', 'clientOrderId', 'reservedCash', 'remainingQty', 'claimedAt']);
       const { expectedHash, clientOrderId, reservedCash, remainingQty, claimedAt } = input;
@@ -493,26 +687,27 @@ export function createTradeIntentStore(db, binding) {
       // it here means the cash path cannot take it even by mistake.
       if (isProtectCard(item.payload)) bad('A protect-a-holding card is not a dispatchable order.');
       if(mode==='live')try{validateContextEvidence(item.evidence,{symbol:intentSymbol(item.payload),now:Date.parse(claimedAt)});}catch{return false;}
-      const { qty, notional } = tradeOrderAmounts(item.payload.order);
+      const { qty, notional } = tradeOrderAmounts(orderOf(item.payload));
       if (clientOrderId !== await tradeClientOrderIdFor(item) || remainingQty !== qty ||
-          reservedCash !== (buysShares(item.payload.order.side) ? notional : 0)) bad('Reservation must exactly match the reviewed order and stable client ID.');
+          reservedCash !== (buysShares(orderOf(item.payload).side) ? notional : 0)) bad('Reservation must exactly match the reviewed order and stable client ID.');
       if (item.resting !== isRestingOrder(item.payload)) bad('The stored resting classification does not match its reviewed order.');
       if (item.resting && (item.restUntil === null || item.approval?.restUntil !== item.restUntil ||
           Date.parse(item.restUntil) <= Date.parse(claimedAt))) return false;
       const earliest = new Date(Date.parse(claimedAt) - TRADE_INTENT_LIMITS.claimMilliseconds).toISOString();
+      const earliestPairLeg2 = new Date(Date.parse(claimedAt) - TRADE_INTENT_LIMITS.pairLeg2ClaimMilliseconds).toISOString();
       // Single conditional UPDATE owns the reservation. A preceding read does
       // not lock cash; a unique partial index independently enforces exclusivity.
       const row = await db.prepare(`UPDATE trade_intents SET state='SUBMITTING',client_order_id=?,reserved_cash=?,remaining_qty=?,updated_at=?
         WHERE owner=? AND account_id=? AND mode=? AND id=? AND state='APPROVED' AND payload_hash=?
         AND policy_version=?
-        AND approved_at>=? AND approved_at<=? AND expires_at>? AND created_at<=?
+        AND approved_at>=CASE WHEN json_extract(payload,'$.pairLeg.leg')=2 THEN ? ELSE ? END AND approved_at<=? AND expires_at>? AND created_at<=?
         AND json_extract(approval,'$.decision')='approve' AND json_extract(approval,'$.payloadHash')=payload_hash
         AND json_extract(approval,'$.reviewerId')=owner
         AND NOT EXISTS (SELECT 1 FROM trade_intents blocker WHERE blocker.account_id=? AND blocker.mode=?
           AND (blocker.state IN ('SUBMITTING','UNKNOWN')
             OR (blocker.resting=0 AND blocker.state IN ('ACKNOWLEDGED','PARTIALLY_FILLED')))) RETURNING id`)
         .bind(clientOrderId, reservedCash, remainingQty, claimedAt, ...scope, id, expectedHash,
-          policyVersion, earliest, claimedAt, claimedAt, claimedAt, accountId, mode).first();
+          policyVersion, earliestPairLeg2, earliest, claimedAt, claimedAt, claimedAt, accountId, mode).first();
       return Boolean(row);
     },
 
@@ -534,9 +729,9 @@ export function createTradeIntentStore(db, binding) {
       }
       const item = await integrity(await read(id));
       if (!item || !ACTIVE.includes(item.state)) return item;
-      const amounts = tradeOrderAmounts(item.payload.order), { qty, notional } = amounts;
-      const observedNotional=own(input,'filledAveragePrice')?filledNotionalCents(item.payload.order,numberDecimal(filled??item.filledQty),input.filledAveragePrice):null;
-      if (reservedCash > (buysShares(item.payload.order.side) ? notional : 0) || remainingQty > qty ||
+      const amounts = tradeOrderAmounts(orderOf(item.payload)), { qty, notional } = amounts;
+      const observedNotional=own(input,'filledAveragePrice')?filledNotionalCents(orderOf(item.payload),numberDecimal(filled??item.filledQty),input.filledAveragePrice):null;
+      if (reservedCash > (buysShares(orderOf(item.payload).side) ? notional : 0) || remainingQty > qty ||
           (filled !== null && filled > qty)) bad('Observation exceeds the reviewed envelope.');
       if (state === 'SUBMITTING' && item.state !== 'SUBMITTING') return item;
       if (state === 'SUBMITTING' && (remainingQty !== qty || reservedCash !== amounts.reservedCash || (filled ?? 0) !== 0)) bad('A submitting intent must retain its full reservation.');
@@ -545,7 +740,7 @@ export function createTradeIntentStore(db, binding) {
       if (state === 'PARTIALLY_FILLED' && !(filled > 0 && filled < qty)) bad('A partial fill must provide a nonterminal filled quantity.');
       const nextFilled = filled ?? item.filledQty;
       if (['ACKNOWLEDGED', 'PARTIALLY_FILLED'].includes(state)) {
-        const pending = tradeOrderAmounts(item.payload.order, nextFilled);
+        const pending = tradeOrderAmounts(orderOf(item.payload), nextFilled);
         if (remainingQty !== pending.remainingQty || reservedCash < pending.reservedCash) bad('Active observation understates its unfilled reservation.');
       }
       // Unknown cannot reduce a known reservation. Out-of-order observations,
@@ -575,9 +770,9 @@ export function createTradeIntentStore(db, binding) {
       hash(payloadHash);const at=clock(now);
       const row=await db.prepare(`UPDATE trade_intents SET dispatch_started_at=?,updated_at=?
         WHERE owner=? AND account_id=? AND mode=? AND id=? AND payload_hash=? AND state='SUBMITTING'
-        AND dispatch_started_at IS NULL AND approved_at>? AND approved_at<=? AND expires_at>?
+        AND dispatch_started_at IS NULL AND approved_at>CASE WHEN json_extract(payload,'$.pairLeg.leg')=2 THEN ? ELSE ? END AND approved_at<=? AND expires_at>?
         AND NOT EXISTS (SELECT 1 FROM live_trading_controls WHERE account_id=? AND paused=1) RETURNING id`)
-        .bind(at,at,...scope,id,payloadHash,clock(Math.max(0,now-60000)),at,at,accountId).first();
+        .bind(at,at,...scope,id,payloadHash,clock(Math.max(0,now-TRADE_INTENT_LIMITS.pairLeg2ClaimMilliseconds)),clock(Math.max(0,now-TRADE_INTENT_LIMITS.claimMilliseconds)),at,at,accountId).first();
       return Boolean(row);
     },
 
@@ -592,7 +787,7 @@ export function createTradeIntentStore(db, binding) {
           WHERE owner=? AND account_id=? AND mode=? AND id=? AND payload_hash=? AND state IN ('SUBMITTING','UNKNOWN')
           AND dispatch_started_at IS NULL AND broker_order_id IS NULL AND filled_qty=0 AND approved_at<?
           AND NOT EXISTS (SELECT 1 FROM trade_operator_actions WHERE id=?)`)
-          .bind(at,...scope,id,payloadHash,clock(Math.max(0,now-60000)),`legacy-dispatch:${id}`),
+          .bind(at,...scope,id,payloadHash,clock(Math.max(0,now-TRADE_INTENT_LIMITS.claimMilliseconds)),`legacy-dispatch:${id}`),
         db.prepare(`INSERT INTO trade_operator_actions(id,account_id,owner,intent_id,action,note,payload_hash,created_at)
           SELECT ?,account_id,owner,id,'confirm_not_submitted',?,payload_hash,? FROM trade_intents
           WHERE owner=? AND account_id=? AND mode=? AND id=? AND state='REJECTED' AND reason='OPERATOR_CONFIRMED_NOT_DISPATCHED'
@@ -638,7 +833,7 @@ export function createTradeIntentStore(db, binding) {
         AND state IN ('SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED')`).bind(accountId, mode).all();
       return rows.results.map(row => {
         const item = present(row);
-        return { id: item.id, state: item.state, symbol: item.payload.order.symbol, side: item.payload.order.side,
+        return { id: item.id, state: item.state, symbol: orderOf(item.payload).symbol, side: orderOf(item.payload).side,
           remainingQty: item.remainingQty, reservedCash: item.reservedCash, clientOrderId: item.clientOrderId,
           resting: item.resting, restUntil: item.restUntil };
       });

@@ -146,7 +146,7 @@
     "contextValiditySeconds": 3600,
     "ticketReviewSeconds": 3600,
     "executionQuoteAgeSeconds": 10,
-    "note": "Current review maximum is 60 minutes from evidence issuance; earlier returned deadlines apply. Proposal creation remains 120 seconds; execution quote age remains 10 seconds. Legacy saved deadlines do not change.",
+    "note": "Current review maximum is 90 minutes from evidence issuance; earlier returned deadlines apply. Proposal creation remains 120 seconds; execution quote age remains 10 seconds. Legacy saved deadlines do not change.",
     "legacySavedDeadlinesRemainUnchanged": true
   },
   "scheduledResearchIsContinuousMonitoring": false,
@@ -274,7 +274,7 @@
     "purpose": "Distinct ranked review options; each requires separate human approval and fresh execution checks",
     "combinedBudget": "Do not reuse available cash across candidates or count prospective sale proceeds",
     "liveLimitsChanged": false,
-    "executionNote": "An unresolved order, approval spacing, turnover allowance or shared 60-minute review expiry may prevent additional submissions. Three candidates are not three guaranteed fills."
+    "executionNote": "An unresolved order, approval spacing, turnover allowance or shared 90-minute review expiry may prevent additional submissions. Three candidates are not three guaranteed fills."
   },
   "multipleCandidatePromptsSavedInClaudeUi": true,
   "multipleCandidatePromptsVerifiedAt": "2026-11-17T01:29:22.662Z",

@@ -100,3 +100,29 @@ test('notification migration retains unannounced or partially failed active heal
   assert.ok(rows.every(row=>JSON.parse(row.payload).healthState==='problem'));
  }finally{db.close();}
 });
+
+test('0034 raises the live pending-card ceiling to 20 by replacing the one trigger, and nothing else',()=>{
+ const db=new DatabaseSync(':memory:');
+ try{
+  assert.ok(migrations.includes('0034_pending_limit_twenty.sql'));
+  for(const name of migrations.filter(name=>name<'0034'))db.exec(readFileSync(new URL(name,directory),'utf8'));
+  const trigger=()=>db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='live_pending_limit'").all();
+  assert.match(trigger()[0].sql,/\)>=10\b/);
+  const others=()=>db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name<>'live_pending_limit' ORDER BY name").all();
+  const before=others();
+  db.exec(readFileSync(new URL('0034_pending_limit_twenty.sql',directory),'utf8'));
+  assert.equal(trigger().length,1,'exactly one live_pending_limit trigger remains');
+  assert.match(trigger()[0].sql,/\)>=20\b/);assert.doesNotMatch(trigger()[0].sql,/>=10\b/);
+  assert.match(trigger()[0].sql,/BEFORE INSERT ON trade_intents/);
+  assert.deepEqual(others(),before,'no other trigger was touched');
+ }finally{db.close();}
+});
+test('0033 is the migration that admits 90-minute proofs and the full chain still applies in order',()=>{
+ const db=new DatabaseSync(':memory:');
+ try{
+  for(const name of migrations)db.exec(readFileSync(new URL(name,directory),'utf8'));
+  const table=db.prepare("SELECT sql FROM sqlite_master WHERE name='trade_context_proofs'").get().sql;
+  assert.match(table,/5400000/);assert.match(table,/3600000/);
+  assert.ok(migrations.indexOf('0033_ninety_minute_review.sql')<migrations.indexOf('0034_pending_limit_twenty.sql'));
+ }finally{db.close();}
+});

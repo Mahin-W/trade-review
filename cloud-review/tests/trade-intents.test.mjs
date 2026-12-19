@@ -49,8 +49,8 @@ test('legacy pending content cannot gain approval without evidence but may be de
   assert.equal((await store.decideExplicit(item.id,{decision:'decline',payloadHash:item.payloadHash,reviewerId:scope.owner,now:NOW+1})).state,'DECLINED');
  }finally{db.close();}
 });
-test('persisted fifteen- and thirty-minute live tickets and their request receipts never gain the one-hour deadline',async()=>{
- for(const duration of [900000,1800000]){
+test('persisted fifteen-, thirty- and sixty-minute live tickets and their request receipts never gain the ninety-minute deadline',async()=>{
+ for(const duration of [900000,1800000,3600000]){
  const db=database();try{
   const store=createTradeIntentStore(db,scope),item=await seedLegacyPending(db,scope,payload(),NOW,duration);
   const contextReceiptId=item.evidence.contextReceiptId,requestHash=await hashTradeProposalPayload(payload(),contextReceiptId),requestKey='legacy-immutable-retry';
@@ -81,10 +81,10 @@ test('context evidence binds the hash and exact request identity, expires withou
   await assert.rejects(createTradeIntentStore(db,{...scope,accountId:'another'}).createPending(payload(),{contextReceiptId,now:NOW+1}),fail(409));
   const duringReview=await store.createPendingOnce(payload(),{...options,now:NOW+45*60000});
   assert.equal(duringReview.created,false);assert.equal(duringReview.intent.state,'PENDING');assert.equal(duringReview.intent.expiresAt,first.intent.expiresAt);assert.equal(duringReview.intent.payloadHash,first.intent.payloadHash);
-  const replay=await store.createPendingOnce(payload(),{...options,now:NOW+3600001});
+  const replay=await store.createPendingOnce(payload(),{...options,now:NOW+5400001});
   assert.equal(replay.created,false);assert.equal(replay.intent.state,'EXPIRED');assert.equal(replay.intent.expiresAt,first.intent.expiresAt);assert.equal(replay.intent.payloadHash,first.intent.payloadHash);
-  const next=(await mintProof(db,scope,'DEMO',NOW+3600001)).contextReceiptId;
-  await assert.rejects(store.createPendingOnce(payload(),{requestKey:options.requestKey,contextReceiptId:next,requestHash:await hashTradeProposalPayload(payload(),next),now:NOW+3600001}),fail(409));
+  const next=(await mintProof(db,scope,'DEMO',NOW+5400001)).contextReceiptId;
+  await assert.rejects(store.createPendingOnce(payload(),{requestKey:options.requestKey,contextReceiptId:next,requestHash:await hashTradeProposalPayload(payload(),next),now:NOW+5400001}),fail(409));
   await assert.rejects(store.createPending(payload({rationale:'new stale context'}),{contextReceiptId,now:NOW+600000}),fail(409));
  }finally{db.close();}
 });
@@ -97,7 +97,7 @@ test('new source dates cannot claim the future and old sources remain explicitly
  }finally{db.close();}
 });
 
-test('stores exact reviewed live content with server-bound account, mode, policy and one-hour expiry', async () => {
+test('stores exact reviewed live content with server-bound account, mode, policy and ninety-minute expiry', async () => {
   const db = database();
   try {
     const store = createTradeIntentStore(db, scope), input = payload(), item = await create(store, input);
@@ -105,7 +105,7 @@ test('stores exact reviewed live content with server-bound account, mode, policy
     assert.equal(item.policyVersion, scope.policyVersion);
     assert.equal(item.accountId, scope.accountId);
     assert.equal(item.mode, 'live');
-    assert.equal(item.createdAt, at(0)); assert.equal(item.expiresAt, at(3600000));
+    assert.equal(item.createdAt, at(0)); assert.equal(item.expiresAt, at(5400000));
     assert.equal(item.state, 'PENDING'); assert.equal(item.approval, null);
     assert.equal(item.payloadHash, await hashTradeIntent(item));
     input.order.qty = '200';
@@ -368,14 +368,14 @@ test('recreating a current-policy store cannot refresh stale approval or extend 
     let store = createTradeIntentStore(db, scope);
     const stale = await approved(store), pending = await create(store), late = await create(store, payload({ rationale: 'Near-deadline fixture.' }));
     store = createTradeIntentStore(db, scope);
-    assert.equal(await claim(store, stale, 60002), false);
-    assert.equal((await store.getIntent(stale.id, { now: NOW + 60002 })).approval.approvedAt, at(1));
+    assert.equal(await claim(store, stale, 300002), false);
+    assert.equal((await store.getIntent(stale.id, { now: NOW + 300002 })).approval.approvedAt, at(1));
     const almostExpired = await store.decideExplicit(late.id, { payloadHash: late.payloadHash,
-      reviewerId: scope.owner, decision: 'approve', now: NOW + 3599999 });
-    assert.equal(await claim(store, almostExpired, 3600000), false);
+      reviewerId: scope.owner, decision: 'approve', now: NOW + 5399999 });
+    assert.equal(await claim(store, almostExpired, 5400000), false);
     await assert.rejects(store.decideExplicit(pending.id, { payloadHash: pending.payloadHash,
-      reviewerId: scope.owner, decision: 'approve', now: NOW + 3600000 }), fail(409));
-    assert.equal((await store.getIntent(pending.id, { now: NOW + 3600000 })).state, 'EXPIRED');
+      reviewerId: scope.owner, decision: 'approve', now: NOW + 5400000 }), fail(409));
+    assert.equal((await store.getIntent(pending.id, { now: NOW + 5400000 })).state, 'EXPIRED');
   } finally { db.close(); }
 });
 
@@ -384,10 +384,10 @@ test('silence expires pending intent exactly at deadline and never releases acti
   try {
     const store = createTradeIntentStore(db, scope), item = await create(store), active = await approved(store, payload({ rationale: 'Active order fixture.' }));
     assert.equal(await claim(store, active), true);
-    assert.equal((await store.getIntent(item.id, { now: NOW + 3599999 })).state, 'PENDING');
-    assert.equal((await store.getIntent(item.id, { now: NOW + 3600000 })).state, 'EXPIRED');
-    await assert.rejects(store.decideExplicit(item.id, { payloadHash: item.payloadHash, reviewerId: scope.owner, decision: 'approve', now: NOW + 3600000 }), fail(409));
-    assert.equal((await store.getIntent(active.id, { now: NOW + 3600000 })).state, 'SUBMITTING');
+    assert.equal((await store.getIntent(item.id, { now: NOW + 5399999 })).state, 'PENDING');
+    assert.equal((await store.getIntent(item.id, { now: NOW + 5400000 })).state, 'EXPIRED');
+    await assert.rejects(store.decideExplicit(item.id, { payloadHash: item.payloadHash, reviewerId: scope.owner, decision: 'approve', now: NOW + 5400000 }), fail(409));
+    assert.equal((await store.getIntent(active.id, { now: NOW + 5400000 })).state, 'SUBMITTING');
     assert.equal((await store.listReservations(scope.accountId, scope.mode))[0].reservedCash, 1000);
   } finally { db.close(); }
 });
@@ -422,8 +422,8 @@ test('claims require exact reservation, deterministic client ID, hash and fresh 
     }
     assert.equal(await claim(store, item, 2, { expectedHash: 'f'.repeat(64) }), false);
     assert.equal(await claim(store, item, 0), false);
-    assert.equal(await claim(store, item, 60002), false);
-    assert.equal(await claim(store, item, 60001), true);
+    assert.equal(await claim(store, item, 300002), false);
+    assert.equal(await claim(store, item, 300001), true);
   } finally { db.close(); }
 });
 
@@ -551,10 +551,10 @@ test('dispatch fencing and explicit recovery serialize so exactly one may win wi
   const db=database();try{
    const store=createTradeIntentStore(db,scope),item=await approved(store);await claim(store,item);
    const dispatch=()=>store.markDispatchStarted(item.id,{payloadHash:item.payloadHash,now:NOW+3});
-   const recover=()=>store.resolveUnsubmitted(item.id,{payloadHash:item.payloadHash,reviewerId:'owner',note:'Verified synthetic expired claim.',now:NOW+61001});
+   const recover=()=>store.resolveUnsubmitted(item.id,{payloadHash:item.payloadHash,reviewerId:'owner',note:'Verified synthetic expired claim.',now:NOW+301001});
    const first=resolveFirst?await recover():await dispatch();
    if(resolveFirst){assert.equal(first.state,'REJECTED');assert.equal(await dispatch(),false);}
-   else {assert.equal(first,true);await assert.rejects(recover());assert.equal((await store.getIntent(item.id,{now:NOW+61001})).reservedCash,1000);}
+   else {assert.equal(first,true);await assert.rejects(recover());assert.equal((await store.getIntent(item.id,{now:NOW+301001})).reservedCash,1000);}
   }finally{db.close();}
  }
 });

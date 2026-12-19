@@ -48,7 +48,7 @@ for(const scenario of ['buy-accepted','sell-accepted','buy-unknown','sell-unknow
   if(url.pathname==='/v2/clock')return Response.json({timestamp:stamp(0),is_open:true,next_open:'2026-11-18T14:30:00.000Z',next_close:'2026-11-17T21:00:00.000Z'});
   if(url.pathname==='/v2/calendar')return Response.json([{date:url.searchParams.get('start'),open:'09:30',close:'16:00'}]);
   if(url.pathname.startsWith('/v2/assets/'))return Response.json({symbol:url.pathname.split('/').at(-1),class:'us_equity',exchange:'NASDAQ',status:'active',tradable:true,fractionable:true});
-  if(url.pathname==='/v2/stocks/quotes/latest')return Response.json({quotes:Object.fromEntries(url.searchParams.get('symbols').split(',').map(symbol=>[symbol,{bp:99.99,ap:100,t:stamp(approvedRequest&&scenario.endsWith('risk-rejected')?-900001:0)}]))});
+  if(url.pathname==='/v2/stocks/quotes/latest')return Response.json({quotes:Object.fromEntries(url.searchParams.get('symbols').split(',').map(symbol=>[symbol,{bp:99.99,ap:100,t:stamp(approvedRequest&&scenario.endsWith('risk-rejected')?-1800001:0)}]))});
   if(url.pathname==='/v2/stocks/snapshots')return Response.json(Object.fromEntries(url.searchParams.get('symbols').split(',').map(symbol=>[symbol,{dailyBar:{t:stamp(0),o:100,h:101,l:99,c:100,v:1000,vw:100}}])));
   if(url.pathname==='/v2/stocks/bars')return Response.json({bars:Object.fromEntries(url.searchParams.get('symbols').split(',').map(symbol=>[symbol,[]])),next_page_token:null});
   unexpected.push(url.pathname);throw Error('Unexpected broker route');
@@ -76,8 +76,16 @@ for(const scenario of ['buy-accepted','sell-accepted','buy-unknown','sell-unknow
   const report=await tool('create_research_draft',{...lease,title:'Synthetic public research',report:'Synthetic public fixture. No account data or real transaction.',asOf:stamp(0),sources:[source],coverage:{windowStart:started.receipt.coverageWindowStart,windowEnd:stamp(0),searches:1,sourceOpens:1,unavailableSources:0,sources:[{url:source.url,accessedAt:stamp(0)}]}});
   const portfolio=await tool('get_trade_context',{...lease,symbols:[]});
   assert.ok(portfolio.portfolioReview?.id);assert.equal(portfolio.portfolioReview.canExecute,false);
-  const context=await tool('get_trade_context',{...lease,symbols:['AAPL','MSFT','NVDA','AMD','SPY']});
-  assert.equal(context.canExecute,false);assert.equal(context.trading.enabled,true);assert.equal(context.quotes.length,5);
+  // get_pair_signals is charged as a context call, so a run that uses it has one left for a compact (1-3 symbol)
+  // refresh, not a five-symbol one. Both shapes are measured; the pair run adds its subrequests to the same budget.
+  const withPairs=scenario.endsWith('accepted'),symbols=withPairs?['AAPL','MSFT','NVDA']:['AAPL','MSFT','NVDA','AMD','SPY'];
+  if(withPairs){
+   assert.ok(portfolio.pairs&&portfolio.pairs.open.length===0&&portfolio.pairs.sleeve.cap===3000);
+   const signals=await tool('get_pair_signals',{...lease,onlySignals:true});
+   assert.equal(signals.sleeve.cap,3000);assert.ok(Array.isArray(signals.pairs));
+  }
+  const context=await tool('get_trade_context',{...lease,symbols});
+  assert.equal(context.canExecute,false);assert.equal(context.trading.enabled,true);assert.equal(context.quotes.length,symbols.length);
   const proposal=await tool('create_trade_proposal',{...lease,requestKey:'budget-proposal',contextReceiptId:context.contextReceipt.contextReceiptId,
    payload:{order:{symbol:'AAPL',side,qty:'1',limitPrice:side==='buy'?'100.00':'99.99',timeInForce:'day'},...(side==='buy'?{protection:{type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false}}:{}),rationale:'Synthetic fixture proposal.',risk:'No real trading in this test.',sources:[source]}});
   assert.equal(proposal.created,true);assert.equal(orders.size,0);

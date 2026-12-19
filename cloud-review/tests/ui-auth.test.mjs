@@ -1573,7 +1573,7 @@ test('approval uses earliest proof deadline and rejects changed proof even with 
   assert.equal(h.requests.filter(r=>r.method==='POST').length,1);
 });
 
-for(const [minutes,age] of [[30,20],[60,45]])test(`a ${minutes}-minute card stays reviewable and disables approval exactly at its saved deadline`,async()=>{
+for(const [minutes,age] of [[30,20],[60,45],[90,80]])test(`a ${minutes}-minute card stays reviewable and disables approval exactly at its saved deadline`,async()=>{
   const issued=Date.now()-age*60000, deadline=issued+minutes*60000;
   const evidence=contextEvidence(issued,{validUntil:new Date(deadline).toISOString()});
   const intent=tradeIntent({evidence,createdAt:new Date(issued+1000).toISOString(),expiresAt:new Date(deadline+1000).toISOString()});
@@ -1598,7 +1598,7 @@ test('old 15-minute cards keep their deadline and arbitrary review lifetimes are
   assert.equal(h.run('tradeDeadline(state.intents[0])'),legacy.validUntil);
   assert.ok(h.tradeButtons().every(b=>b.disabled));
   const recent=Date.now()-1000;
-  for(const duration of [0,900001,1200000,1800001,3600001]){
+  for(const duration of [0,900001,1200000,1800001,3600001,4500000,5400001]){
     const invalid=contextEvidence(recent,{validUntil:new Date(recent+duration).toISOString()});
     assert.equal(h.run(`validTradeEvidence(${JSON.stringify(invalid)})`),false);
   }
@@ -2519,9 +2519,9 @@ test('manual proposal deep links and newly saved tickets open the shared proposa
  assert.equal(h.requests.some(r=>/\/decision$/.test(r.path)),false);
 });
 
-test('transition review countdown ends at the policy deadline even when the card has an hour of context',async()=>{
+test('transition review countdown ends at the policy deadline even when the card has ninety minutes of context',async()=>{
  const now=Date.now(),expiry=new Date(now+120000).toISOString(),transition={id:'transition-20261118-noon-v1',active:true,activatedAt:new Date(now-1000).toISOString(),expiresAt:expiry,inventoryHash:'a'.repeat(64)};
- const trading=tradingStatus({transition,limits:{grossPercent:80,namePercent:10,sectorPercent:25,dailyTurnoverPercent:120,slicePercent:10,minIntervalMinutes:0}}),intent=tradeIntent({expiresAt:new Date(now+3600000).toISOString(),evidence:contextEvidence(now-1000,{validUntil:new Date(now+3599000).toISOString()})});
+ const trading=tradingStatus({transition,limits:{grossPercent:80,namePercent:10,sectorPercent:25,dailyTurnoverPercent:120,slicePercent:10,minIntervalMinutes:0}}),intent=tradeIntent({expiresAt:new Date(now+5400000).toISOString(),evidence:contextEvidence(now-1000,{validUntil:new Date(now+5399000).toISOString()})});
  const h=await makeHarness({enrolled:true,authenticated:true,trading,intents:[intent]});assert.equal(h.run('tradeDeadline(state.intents[0])'),expiry);
  const clock=tradeNodes(h).find(el=>el.dataset.tradeExpires);assert.equal(clock.dataset.tradeExpires,expiry);
 });
@@ -2565,21 +2565,163 @@ test('an approvable card shows no blocked reason',async()=>{
  assert.doesNotMatch(text,/Approve unavailable/);
 });
 
-test('a locally blocked card offers a one-click fresh review without resubmitting it',async()=>{
- const blocked=tradeIntent({id:'33333333-3333-4333-8333-333333333333',state:'REJECTED',reason:'PRICE_MOVED',
-  dispatchStartedAt:null,brokerOrderId:null,brokerStatus:null,clientOrderId:null,filledQty:0});
- const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[blocked]});
+// "Retry with fresh data" helpers. The quote is read from the owner-only quotes
+// route at the moment of the tap; nothing here may fall back to a stored or cached one.
+const liveBook=(overrides={},at=Date.now())=>({schemaVersion:1,checkedAt:new Date(at).toISOString(),canExecute:false,feed:'iex',
+ note:'Observed IEX quote for display.',
+ quotes:{AAPL:{bid:'99.9000',ask:'100.1000',spread:'0.2000',observedAt:new Date(at).toISOString(),status:'available',...overrides}}});
+const blockedCard=(order,protection,extra={})=>tradeIntent({id:'33333333-3333-4333-8333-333333333333',state:'REJECTED',reason:'PRICE_MOVED',
+ dispatchStartedAt:null,brokerOrderId:null,brokerStatus:null,clientOrderId:null,filledQty:0,
+ payload:{...tradeIntent().payload,order,...(protection?{protection}:{})},...extra});
+const buyOrder={symbol:'AAPL',side:'buy',qty:'4',limitPrice:'90.00',timeInForce:'day'};
+const buyStop={type:'stop',stopPrice:'80.00',timeInForce:'gtc',extendedHours:false};
+const quoteReads=h=>h.requests.filter(request=>request.path.startsWith('/api/quotes'));
+const tapRetry=async h=>{
  const retry=tradeNodes(h).find(x=>x.tagName==='BUTTON'&&x.textContent==='Retry with fresh data');
  assert.ok(retry,'A blocked card must offer a retry');
  retry.events.get('click')();await h.settle();
- // Every reviewed term carries over, including the limit price, so a retry is
- // one edit rather than a full re-entry.
- assert.equal(h.elements.get('trade-symbol').value,blocked.payload.order.symbol);
- assert.equal(h.elements.get('trade-side').value,blocked.payload.order.side);
- assert.equal(h.elements.get('trade-qty').value,blocked.payload.order.qty);
- assert.equal(h.elements.get('trade-limit').value,blocked.payload.order.limitPrice);
+};
+const ticketIsEmpty=h=>['symbol','side','qty','limit','stop'].every(field=>!h.elements.get('trade-'+field).value);
+
+test('a locally blocked card offers a one-click fresh review without resubmitting it',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+  intents:[blockedCard(buyOrder,buyStop)],quotes:liveBook()});
+ await tapRetry(h);
+ // Every reviewed term carries over; only the limit is repriced off the live book.
+ assert.equal(h.elements.get('trade-symbol').value,'AAPL');
+ assert.equal(h.elements.get('trade-side').value,'buy');
+ assert.equal(h.elements.get('trade-qty').value,'4');
+ assert.equal(h.elements.get('trade-stop').value,'80.00');
+ assert.equal(h.elements.get('trade-limit').value,'101.11');
  // Preparing a retry must never send anything.
  assert.equal(h.requests.some(r=>r.method==='POST'),false);
+});
+
+test('"retry with fresh data" reprices off the live book instead of reusing the refused limit',async()=>{
+ // It refetched the quote and then copied the exact limit that had just been
+ // refused, so a PRICE_MOVED card failed again on every single retry.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[blockedCard(buyOrder,buyStop)],trading:tradingStatus(),quotes:liveBook()});
+ await tapRetry(h);
+ // ceil-to-cent(100.10 ask x 1.01) = 101.11, so it cannot fall back inside the ask.
+ assert.equal(h.elements.get('trade-limit').value,'101.11','the limit comes from the current ask, not the refused one');
+ assert.notEqual(h.elements.get('trade-limit').value,'90.00');
+ assert.equal(h.elements.get('trade-symbol').value,'AAPL');
+ assert.equal(h.elements.get('trade-qty').value,'4');
+ assert.equal(h.requests.some(request=>request.method==='POST'),false,'repricing sends nothing');
+ assert.match(h.elements.get('message').textContent,/Nothing has been sent/);
+ assert.match(h.elements.get('message').textContent,/approve it with your normal tap/);
+});
+
+test('retry reads the live quote at the moment of the tap, not the one stored or cached earlier',async()=>{
+ // A pending AAPL card makes the desk cache an AAPL quote at load (15 s TTL). The
+ // market then moves; the tap must see the move, so it must make its own read.
+ const pending=tradeIntent({id:'c1b92fa2-36d4-49f4-a124-e44c3a8f2e89',state:'PENDING',
+  payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'1',limitPrice:'101.00',timeInForce:'day'},protection:buyStop}});
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+  intents:[pending,blockedCard(buyOrder,buyStop)],trading:tradingStatus(),quotes:liveBook()});
+ const before=quoteReads(h).length;
+ assert.ok(before>=1,'the desk cached a display quote when it loaded');
+ // The market moves between card creation and the tap.
+ h.backend.quotes=liveBook({bid:'119.9000',ask:'120.1000',spread:'0.2000'});
+ await tapRetry(h);
+ assert.equal(quoteReads(h).length,before+1,'the tap made its own uncached read');
+ // 120.10 x 1.01 = 121.301, rounded UP to the cent.
+ assert.equal(h.elements.get('trade-limit').value,'121.31','priced off the quote at tap time, not the stored 100.10');
+ // A second tap after the book moves again reads again.
+ for(const field of ['symbol','side','qty','limit','stop','analysis-reason','analysis-risk','analysis-source-title','analysis-source-url'])h.elements.get('trade-'+field).value='';
+ h.backend.quotes=liveBook({bid:'129.9000',ask:'130.0000',spread:'0.1000'});
+ await tapRetry(h);
+ assert.equal(h.elements.get('trade-limit').value,'131.30','130.00 x 1.01 is exact: 131.30');
+ assert.equal(h.requests.some(request=>request.method==='POST'),false);
+});
+
+test('retry rounds the limit the way the side needs: a sell floors, a buy ceils, to the cent',async()=>{
+ const sell={symbol:'AAPL',side:'sell',qty:'4',limitPrice:'90.00',timeInForce:'day'};
+ const cases=[
+  [sell,{bid:'99.9000',ask:'100.1000'},'98.90'],   // 99.90 x 0.99 = 98.901  -> floor 98.90
+  [sell,{bid:'50.0100',ask:'50.0300'},'49.50'],    // 50.01 x 0.99 = 49.5099 -> floor 49.50
+  [buyOrder,{bid:'50.0000',ask:'50.0100'},'50.52'] // 50.01 x 1.01 = 50.5101 -> ceil  50.52
+ ];
+ for(const [order,book,expected] of cases){
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+   intents:[blockedCard(order,order.side==='buy'?{...buyStop,stopPrice:'40.00'}:undefined)],
+   quotes:liveBook({...book,spread:(Number(book.ask)-Number(book.bid)).toFixed(4)})});
+  await tapRetry(h);
+  assert.equal(h.elements.get('trade-limit').value,expected,`${order.side} ${JSON.stringify(book)}`);
+ }
+});
+
+test('retry recomputes a short buy-stop to stay at least 2% above the new limit and above the ask',async()=>{
+ const short={symbol:'AAPL',side:'short',qty:'4',limitPrice:'100.00',timeInForce:'day'};
+ const stopAt=stopPrice=>({type:'stop',stopPrice,timeInForce:'gtc',extendedHours:false});
+ // 99.90 bid x 0.99 = 98.901 -> floor 98.90. Original stop distance was exactly 2%, so 98.90 x 1.02 = 100.878 -> 100.88.
+ let h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+  intents:[blockedCard(short,stopAt('102.00'))],quotes:liveBook()});
+ await tapRetry(h);
+ assert.equal(h.elements.get('trade-limit').value,'98.90');
+ assert.equal(h.elements.get('trade-stop').value,'100.88');
+ assert.ok(Number(h.elements.get('trade-stop').value)>=Number(h.elements.get('trade-limit').value)*1.02);
+ // A wider original distance (5%) is kept when it is larger than 2%: 98.90 x 1.05 = 103.845 -> 103.85.
+ h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+  intents:[blockedCard(short,stopAt('105.00'))],quotes:liveBook()});
+ await tapRetry(h);
+ assert.equal(h.elements.get('trade-stop').value,'103.85');
+ // The approval check needs the stop strictly above the ask, so a wide book lifts it past the ask.
+ h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+  intents:[blockedCard(short,stopAt('102.00'))],quotes:liveBook({bid:'99.9000',ask:'104.0000',spread:'4.1000'})});
+ await tapRetry(h);
+ assert.equal(h.elements.get('trade-stop').value,'104.01');
+ assert.equal(h.requests.some(request=>request.method==='POST'),false);
+});
+
+test('retry refuses a missing, crossed or stale quote with a clear message and prepares nothing',async()=>{
+ const stale=new Date(Date.now()-31*60000).toISOString();
+ for(const [label,book,pattern] of [
+  ['unavailable',liveBook({bid:null,ask:null,spread:null,status:'unavailable'}),/No live quote is available for AAPL/],
+  ['crossed',liveBook({bid:'101.0000',ask:'100.0000',spread:'-1.0000'}),/crossed/],
+  ['stale',liveBook({observedAt:stale}),/31 minutes old, older than the 30-minute limit/],
+  ['no timestamp',liveBook({observedAt:null}),/no valid timestamp/]]){
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+   intents:[blockedCard(buyOrder,buyStop)],quotes:book});
+  await tapRetry(h);
+  assert.match(h.elements.get('error').textContent,pattern,label);
+  assert.match(h.elements.get('error').textContent,/Nothing was sent/,label);
+  assert.equal(ticketIsEmpty(h),true,`${label}: the refused limit must not be carried into the ticket`);
+  assert.equal(h.requests.some(request=>request.method==='POST'),false,label);
+ }
+ // A quote just inside the 30-minute limit is accepted.
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+  intents:[blockedCard(buyOrder,buyStop)],quotes:liveBook({observedAt:new Date(Date.now()-29*60000).toISOString()})});
+ await tapRetry(h);
+ assert.equal(h.elements.get('trade-limit').value,'101.11');
+});
+
+test('retry reports a failed live read instead of silently keeping the refused limit',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),
+  intents:[blockedCard(buyOrder,buyStop)],quotes:null});
+ await tapRetry(h);
+ assert.match(h.elements.get('error').textContent,/live quote could not be read/);
+ assert.equal(ticketIsEmpty(h),true);
+});
+
+test('retry creates and approves nothing: only the ticket is filled, and the owner still has to create and approve',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus(),
+  intents:[blockedCard(buyOrder,buyStop)],quotes:liveBook()});
+ const before=h.requests.length;
+ await tapRetry(h);
+ const sent=h.requests.slice(before);
+ assert.deepEqual(sent.map(request=>`${request.method} ${request.path}`),['GET /api/quotes?symbols=AAPL'],'one read-only quote request and nothing else');
+ assert.equal(h.requests.some(request=>/\/decision$|\/trade-intents$/.test(request.path)&&request.method==='POST'),false);
+ assert.equal(h.backend.intents.length,1,'no new card exists until the owner presses create');
+});
+
+test('retry stays hidden on pair cards and pair legs',async()=>{
+ const leg=blockedCard(buyOrder,undefined,{});
+ leg.payload={...leg.payload,pairLeg:{pairId:'11111111-1111-4111-8111-111111111111',leg:2,parentHash:'a'.repeat(64)}};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[leg],quotes:liveBook()});
+ assert.match(tradeNodes(h).map(x=>x.textContent).join(' '),/AAPL/,'the leg itself is on screen');
+ assert.equal(tradeNodes(h).some(x=>x.tagName==='BUTTON'&&x.textContent==='Retry with fresh data'),false);
 });
 
 test('the browser accepts exactly the context proofs the worker accepts',async()=>{
@@ -2588,16 +2730,21 @@ test('the browser accepts exactly the context proofs the worker accepts',async()
  const now=Date.parse('2026-11-19T17:10:40.945Z');
  const proof=(overrides={},quoteAgeMs=0)=>({
   version:1,contextReceiptId:'6e73ee37-7b3b-4f48-8e4a-bfd85777f6c8',contextHash:'c'.repeat(64),
-  issuedAt:new Date(now).toISOString(),createBefore:new Date(now+600000).toISOString(),validUntil:new Date(now+3600000).toISOString(),
+  issuedAt:new Date(now).toISOString(),createBefore:new Date(now+600000).toISOString(),validUntil:new Date(now+5400000).toISOString(),
   symbols:['NVDA'],quotesAsOf:[{symbol:'NVDA',timestamp:new Date(now-quoteAgeMs).toISOString()}],sourceVerification:'unverified',...overrides});
  const cases=[
-  ['current 10-minute window',proof(),0],
+  ['current 10-minute window, 90-minute review',proof(),0],
+  ['60-minute legacy review deadline',proof({validUntil:new Date(now+3600000).toISOString()}),0],
+  ['30-minute legacy review deadline',proof({validUntil:new Date(now+1800000).toISOString()}),0],
+  ['unsupported 75-minute deadline',proof({validUntil:new Date(now+4500000).toISOString()}),0],
+  ['unsupported 91-minute deadline',proof({validUntil:new Date(now+5460000).toISOString()}),0],
   ['legacy 2-minute window',proof({createBefore:new Date(now+120000).toISOString()}),0],
   ['unsupported 5-minute window',proof({createBefore:new Date(now+300000).toISOString()}),0],
   ['15-minute review deadline',proof({validUntil:new Date(now+900000).toISOString()}),0],
   ['unsupported 45-minute deadline',proof({validUntil:new Date(now+2700000).toISOString()}),0],
   ['quote 14 minutes old',proof(),840000],
-  ['quote 16 minutes old',proof(),960000],
+  ['quote 29 minutes old',proof(),1740000],
+  ['quote 31 minutes old',proof(),1860000],
   ['quote from the future',proof(),-10000]
  ];
  for(const [label,evidence] of cases){
@@ -3234,44 +3381,6 @@ test('a sell is unaffected by a protection block, because only buys add exposure
   intents:[sell],trading:tradingStatus({protectionReady:false})});
  const approve=h.tradeButtons().find(button=>button.dataset.decision==='approve');
  assert.equal(approve.disabled,false,'selling out of an unprotected position is exactly what should stay possible');
-});
-
-test('"retry with fresh data" reprices off the live book instead of reusing the refused limit',async()=>{
- // It refetched the quote and then copied the exact limit that had just been
- // refused, so a PRICE_MOVED card failed again on every single retry.
- const at=new Date().toISOString();
- const blocked=tradeIntent({state:'REJECTED',reason:'PRICE_MOVED',
-  payload:{...tradeIntent().payload,
-   order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'90.00',timeInForce:'day'},
-   protection:{type:'stop',stopPrice:'80.00',timeInForce:'gtc',extendedHours:false}}});
- const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
-  intents:[blocked],trading:tradingStatus(),
-  quotes:{schemaVersion:1,checkedAt:at,canExecute:false,feed:'iex',note:'Observed IEX quote for display.',
-   quotes:{AAPL:{bid:'99.90',ask:'100.10',spread:'0.20',observedAt:at,status:'available'}}}});
- const retry=tradeNodes(h).find(node=>node.dataset?.retryBlocked==='1');
- assert.ok(retry,'a refused card offers a retry');
- retry.events.get('click')();await h.settle();
- // 100.10 ask + max(1c, 0.50%) = 100.61, rounded UP so it cannot fall back in.
- assert.equal(h.elements.get('trade-limit').value,'100.61','the limit comes from the current ask, not the refused one');
- assert.notEqual(h.elements.get('trade-limit').value,'90.00');
- assert.equal(h.elements.get('trade-symbol').value,'AAPL');
- assert.equal(h.elements.get('trade-qty').value,'4');
- assert.equal(h.requests.some(request=>request.method==='POST'),false,'repricing sends nothing');
-});
-
-test('a retry says so when there is no live book, rather than quietly reusing the refused price',async()=>{
- const at=new Date().toISOString();
- const blocked=tradeIntent({state:'REJECTED',reason:'PRICE_MOVED',
-  payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'90.00',timeInForce:'day'},
-   protection:{type:'stop',stopPrice:'80.00',timeInForce:'gtc',extendedHours:false}}});
- const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
-  intents:[blocked],trading:tradingStatus(),
-  quotes:{schemaVersion:1,checkedAt:at,canExecute:false,feed:'iex',note:'Observed IEX quote for display.',
-   quotes:{AAPL:{bid:null,ask:null,spread:null,observedAt:at,status:'unavailable'}}}});
- tradeNodes(h).find(node=>node.dataset?.retryBlocked==='1').events.get('click')();await h.settle();
- assert.equal(h.elements.get('trade-limit').value,'90.00','nothing is invented without a book');
- assert.match(h.elements.get('error').textContent,/No live quote is available/);
- assert.match(h.elements.get('error').textContent,/the limit is still the one that was refused/);
 });
 
 // --- Protect-a-holding cards in the browser -------------------------------

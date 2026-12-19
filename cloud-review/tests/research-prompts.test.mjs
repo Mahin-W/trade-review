@@ -38,7 +38,8 @@ test('canonical scheduled prompts stay compact without extra model cadence',()=>
 // coverage counts showed the runs getting wrong. Raised again to 14500 the same
 // day for the SHORTS line and the unhedged-protection rule, both of which the
 // server enforces and a run cannot infer. Raised to 15600 the same day for the
-// INTRADAY STYLE line (owner asked for day trading) and the today-session fields.
+// INTRADAY STYLE line and the today-session fields; on 2026-12-18 that line and
+// DAY TRADES were replaced by the swing/pairs sections within the same ceiling.
  for(const [file,max] of [['claude-intraday-instructions.txt',15600],['claude-morning-instructions.txt',10000]])assert.ok(read('integrations/'+file).length<=max,`${file} must fit ${max} characters`);
  assert.deepEqual(schedule.tasks.map(t=>[t.scheduledHour,t.model]),[[9,'Opus 5.5'],...[10,11,12,13,14,15].map(h=>[h,'Sonnet 5.5'])]);
  assert.equal(schedule.timezone,'America/New_York');
@@ -105,12 +106,12 @@ test('report first, every-holding pass next, selected candidate context last',()
  each([/create_research_draft even if quiet BEFORE private access/,/get_trade_context\(\{runKey,runToken,symbols:\[\]\}\), even without buys/,/After durable report/,/portfolioReview\.scope=private_portfolio_research\/portfolioReview\.canExecute=false/,/absent\/wrong=>DATA_UNAVAILABLE/,/dated snapshot\/status\/holdingsCount\/returnedCount\/usableCount\/unavailableSymbols\/quoteIssueSymbols/,/EVERY holding: hold\/trim\/sell from quantities\/available shares\/protection\/quotes\/returns\/SPY/,/Count unavailable; partial not full coverage\/empty not buy instruction/,/NO public web\/search\/market\/report\/external queries/]);
 });
 test('supported holdings exits and allocation transition remain practical and constrained',()=>{
- each([/Sustained SPY underperformance is relative weakness and a valid exit/,/absolute loss alone is not/,/sub-scale/,/Never invent entry thesis\/date\/age\/origin\/legacy shares/,/allocation objective/,/90%/,/target.*not minimum\/promise/,/Both sells and buys consume gross turnover/,/cash\/whole-share\/name-sector\/protection\/open orders/,/never raise/,/Transition profile only if returned.*active/,/No reused cash\/prospective sale proceeds/]);
+ each([/Sustained SPY underperformance is relative weakness and a valid exit/,/absolute loss alone is not/,/sub-scale/,/Never invent entry thesis\/date\/age\/origin\/legacy shares/,/allocation objective/,/target.*not minimum\/promise/,/Both sells and buys consume gross turnover/,/cash\/whole-share\/name-sector\/protection\/open orders/,/never raise/,/Transition profile only if returned.*active/,/No reused cash\/prospective sale proceeds/]);
  const exits=section(hourly,'EXIT PLAN:','CANDIDATE CONTEXT:');
  assert.match(exits,/Exits before buys; no inertia\/headline requirement: broken thesis\/SPY weakness\/better allocation/);
  assert.match(exits,/explain holds\/blockers/);
  assert.match(morning,/snapshot cannot identify legacy lots\/original entry dates/);
- assert.match(morning,/current invested percentage and dollar gap toward 90% from verified equity\/held values/);
+ assert.match(morning,/current invested percentage and dollar gap toward the ~80% total target \(50% swing cap \+ 30% pair gross\) from verified equity\/held values/);
 });
 test('selected context recovery stays inside returned budget and cannot repeat portfolio or reset quotas',()=>{
  const context=section(hourly,'CANDIDATE CONTEXT:','CARDS:');
@@ -138,13 +139,15 @@ test('narrow private evidence is limited to supported held sells and never publi
  assert.match(context,/Never buy\/other run\/absent symbol\/public report\/coverage\/browser open/);
 });
 test('successful cards mean durable unique receipts rather than failed attempts or forced activity',()=>{
- each([/five distinct proposals per slot if evidence\/capacity support|five distinct actionable proposals\/day if evidence\/capacity support/,/Trade every horizon the evidence supports/,/turnover is capacity, not a target/,/Never manufacture a thesis to fill the count/,/not minimum\/fill promise/,/durable unique same-day receipts|durable unique same-day card receipts/,/progress unknown|daily progress unknown/i,/Failed tool attempts are not successful cards/,/split.*recycled.*expired/]);
+ each([/five distinct proposals per slot if evidence\/capacity support|five distinct actionable proposals\/day if evidence\/capacity support/,/turnover is capacity, not a target/,/Never manufacture a thesis to fill the count/,/not minimum\/fill promise/,/durable unique same-day receipts|durable unique same-day card receipts/,/progress unknown|daily progress unknown/i,/Failed tool attempts are not successful cards/,/split.*recycled.*expired/]);
+ eachHourly([/Trade the swing horizon \(2-10 trading days\) the evidence supports/]);
+ assert.match(hourly,/gap to ~80% total target \(50% swing \+ 30% pairs; new swing buys vs the 50% swing cap\)/);
  assert.match(hourly,/Draft supported exact cards, not watchlist-only; <=5 total buys\/sells\/trims, zero valid after assessment/);
  assert.match(hourly,/create_trade_proposal: lease\/stable distinct requestKey\/contextReceiptId\/exact payload before contextReceipt\.createBefore \(10min\)/);
  assert.match(hourly,/get_trade_proposal_receipt\/replay same key\/receipt\/payload, no key evasion/);
 });
 test('receipt replay, exact approval and fresh execution keep distinct authority and deadlines',()=>{
- each([/get_research_draft_status\/identical replay/,/Saved\/queued is not delivery\/approval|Saved\/queued does not mean phone delivery or approval/,/exact owner approval/i,/silence never approves/,/Phone\/Mac review.*<=60 minutes from evidence issuance.*may be shorter/,/execution rechecks the live quote/]);
+ each([/get_research_draft_status\/identical replay/,/Saved\/queued is not delivery\/approval|Saved\/queued does not mean phone delivery or approval/,/exact owner approval/i,/silence never approves/,/Phone\/Mac review.*<=90 minutes from evidence issuance.*may be shorter/,/execution rechecks the live quote/]);
  assert.equal(schedule.freshnessControls.creationWindowSeconds,120);
  assert.equal(schedule.freshnessControls.contextValiditySeconds,3600);
  assert.equal(schedule.freshnessControls.ticketReviewSeconds,3600);
@@ -214,9 +217,9 @@ test('both sides are priced with slack, because the limit is rechecked when the 
  eachHourly([/LIMIT PRICING/,
   // Both sides, because a buy had no pricing rule at all and four of them were
   // refused for the same reason the exits were.
-  /SELL\/TRIM limit=FRESH BID minus max\(1c,0\.50%\), round DOWN \(needs bid>=limit\)/,
-  /BUY limit=FRESH ASK plus max\(1c,0\.50%\), round UP \(needs ask<=limit\)/,
-  // 0.50% since 2026-12-16 (owner asked to widen it for day trading): a
+  /SELL\/TRIM limit=FRESH BID minus max\(1c,1\.00%\), round DOWN \(needs bid>=limit\)/,
+  /BUY limit=FRESH ASK plus max\(1c,1\.00%\), round UP \(needs ask<=limit\)/,
+  // 0.50% since 2026-12-16, 1.00% since 2026-12-18 (owner asked to loosen): a
   // 3%-a-day name like MU drifts ~0.4% in the six minutes before approval.
   // The fill is at the opposing quote, so the slack costs only in a fast tape.
   // The slack is the whole point: pricing at the touch is marketable for an
@@ -251,21 +254,40 @@ test('the stated per-slot budget matches the quota the server actually enforces'
  const policy=await import('../src/live-risk.mjs');
  eachHourly([/5 candidates/,/<=5 total buys\/sells\/trims/]);
  assert.match(hourly,new RegExp(`separate ${policy.LIVE_POLICY.restingTurnoverPercent}% daily budget`));
- assert.match(hourly,/gap to90% target/);
- assert.equal(policy.LIVE_POLICY.grossPercent,90,'the 90% target in the prompt is the policy gross cap');
+ assert.match(hourly,/gap to ~80% total target/);
+ assert.equal(policy.LIVE_POLICY.grossPercent,90,'the 90% server gross cap is a backstop above the prompt ~80% target');
 });
 
 
-// The scheduled models were trained before FINRA retired the rule, so silence
-// is not neutral here: left unsaid, a run will refuse a same-session round trip
-// it is perfectly free to make. The prompt has to contradict the training.
-test('the prompts state that the pattern-day-trader rule is retired',()=>{
- each([/DAY TRADES:/,/FINRA retired the pattern-day-trader rule on 2026-06-04/,
-  /Same-day round trips are UNLIMITED/,/\$25,000 equity minimum is gone/,
-  /Do NOT self-limit on PDT grounds/,
-  /needs a debit balance or a large short: buys never borrow and the short book is capped at 20% of equity/]);
- // And nothing anywhere may reintroduce a count that no longer exists.
+// Owner, 2026-12-18: day trading is out; swing trading plus pair trading is in.
+test('hourly prompts state the 50/30/20 allocation, swing rules and rebalance-down duty, and no day trading',()=>{
+ eachHourly([/ALLOCATION \(owner, 2026-12-18\): SWING TRADING plus PAIRS; NO day trading/,/~50% of equity in swing longs/,/SWING_LIMIT/,/~30% gross in pair trades/,/PAIR_SLEEVE_LIMIT/,/~20% cash buffer/,
+  /No day trading: no same-day round trips, by the owner's choice/,/ALLOCATION/,/REBALANCE DOWN: longs are ~81% of equity vs the 50% cap/,/propose 1-2 trims\/sells of the WEAKEST first/,/no fire-sale/,
+  /SWING \(hold 2-10 trading days\)/,/orderly pullback within an uptrend/,/only TIMES an entry\/exit, never the thesis/,/Profit target ~2 normal daily moves/,/exit if the thesis breaks/,/Time exit: propose closing a swing held ~10 trading days/]);
+ for(const text of all)assert.doesNotMatch(text,/PDT/);
+ for(const text of all)for(const gone of [/DAY TRADES:/,/same-session momentum/,/Same-day round trips are UNLIMITED/]) assert.doesNotMatch(text,gone);
+ assert.match(morning,/SWING \+ PAIRS, no day trading/);assert.match(morning,/check get_pair_signals; handle pair orphans first, then pair exits/);assert.match(morning,/2-10 trading day hold and ~10 day time exit/);assert.match(morning,/trim toward the 50% swing cap, 1-2 weakest trims per run/);
+ for(const text of hourlyFiles)for(const gone of [/INTRADAY STYLE/,/Lean day-trader/,/DAY TRADES:/,/Same-day round trips are UNLIMITED/,/flatten positions held only for an intraday thesis/,/Do NOT self-limit on PDT/])assert.doesNotMatch(text,gone);
  for(const text of all)assert.doesNotMatch(text,/DAY_TRADE_LIMIT|day-trade budget/i);
+});
+test('hourly prompts carry the pair-trading rules the server enforces',()=>{
+ eachHourly([/get_pair_signals/,/52 pairs, entry signals first/,/pairs\.open \(watchlistId, legs, daysOpen, state\), sleeve \(gross used\/cap\), orphans/,
+  /Priority: ORPHANS, then EXITS, then entry/,
+  /ORPHANS: if pairs\.orphans is non-empty \(one leg filled, or the short's stop hit\) propose unwinding the remaining leg as a plain cover\/sell BEFORE anything else/,/server blocks new pairs and shorts while one exists/,
+  /signal EXIT \(\|z\|<=0\.5\), STOP \(\|z\|>=3\.5\) or daysOpen>=timeStopDays \(max 20\)/,/kind:'exit'/,/side:'cover',qty=pair short qty/,/side:'sell',qty=pair long qty/,
+  /at most ONE new pair card per run, only status 'ok', ELIGIBLE, an ENTER signal and legs present/,/z>=2 short A\/buy B, z<=-2 short B\/buy A/,/kind:'entry'/,/stopPrice>=2% above limit/,
+  /Short limit: SELL cushion; buy limit: BUY cushion/,/server buys after the short fully fills/,/PAIR_SYMBOL/,/skip marginal setups; prefer short halfLife/]);
+});
+
+// Owner, 2026-12-18: the pair legs, context and closing rules the server now enforces.
+test('hourly prompts state the IOC first leg, both-symbol context, the 90-minute card life and the stop-first close',()=>{
+ eachHourly([/side:'short',qty whole,limitPrice,timeInForce:'ioc'/,/side:'cover',qty=pair short qty,timeInForce:'ioc'/,
+  /Leg 1 IOC \(fill now or cancel\); leg 2 'day'/,
+  /Pair cards: get_trade_context with BOTH pair symbols first \(receipt must cover both legs\)/,
+  /Closing needs the owner to cancel the short's stop FIRST \(PAIR_EXIT_STOP_LIVE\); say so in the exit rationale/,
+  /cards <=90 minutes from evidence issuance/]);
+ for(const text of all)assert.doesNotMatch(text,/<=60 minutes|0\.50%/);
+ assert.match(morning,/review then <=90 minutes/);
 });
 
 // The exit pair is the one construct that sells without a further approval, so
@@ -286,12 +308,6 @@ test('the exit pair is explained with its economics, not just its syntax',()=>{
 // server enforces, or every short a run drafts is refused at approval, and it
 // has to say that a short's stop is mandatory even while longs are unhedged --
 // the opposite of what it tells the run about buys.
-// Owner, 2026-12-15: "a little more aggressive and day trading like".
-test('hourly prompts trade today\u2019s tape, exit first, bank one daily move and flatten intraday-only positions at 15:00',()=>{
- eachHourly([/INTRADAY STYLE \(owner, 2026-12-15\): Lean day-trader/,/Default horizon is the current session/,/today\.excessVsSPYPercentagePoints>0, last above vwap, rangePositionPercent>=60/,
-  /EXITS first every hour/,/bank a gain of about one daily move \(volatility20d\/15\.87\)/,/15:00 slot: flatten positions held only for an intraday thesis/,/No ping-pong/,/pays the spread twice/,/negative today\/5d\/20d excess vs SPY, last below today's vwap/]);
- assert.doesNotMatch(morning,/INTRADAY STYLE/,'the morning run drafts nothing');
-});
 test('hourly prompts permit shorts only under the enforced rules, with a mandatory buy-stop',()=>{
  eachHourly([/SHORTS: Only when trading\.shorting\.enabled/,/shortMaximumNotional>0 \(shortBlockers empty\)/,
   /loss has no ceiling/,/Require evidence of decline, not merely a big rise/,

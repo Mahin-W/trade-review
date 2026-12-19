@@ -9,7 +9,7 @@ export async function mintProof(db,binding,symbol,now){
 
 // Fixed persisted pre-upgrade fixtures, independent of the current minting TTL.
 export async function mintLegacyProof(db,binding,symbol,now,duration=900000){
- if(![900000,1800000].includes(duration))throw new Error('Legacy fixture duration must be fifteen or thirty minutes.');
+ if(![900000,1800000,3600000].includes(duration))throw new Error('Legacy fixture duration must be fifteen, thirty or sixty minutes.');
  const iso=value=>new Date(value).toISOString(),context={asOf:iso(now),clock:{timestamp:iso(now),isOpen:true},quotes:[{symbol,bid:99,ask:100,timestamp:iso(now),feed:'iex'}]};
  const evidence={version:1,contextReceiptId:crypto.randomUUID(),issuedAt:iso(now),createBefore:iso(now+120000),validUntil:iso(now+duration),symbols:[symbol],quotesAsOf:[{symbol,timestamp:iso(now)}],sourceVerification:'unverified'};
  evidence.contextHash=await digest(canonical({version:'context-proof-v1',...binding,context,evidence}));

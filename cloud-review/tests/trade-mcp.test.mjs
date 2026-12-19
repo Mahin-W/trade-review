@@ -185,7 +185,7 @@ test('explicit opt-in adds only read context/market data, pending-proposal and r
   const f = fixture(t); await f.enable();
   const tools = await f.tools();
   assert.deepEqual(tools.map(tool => tool.name).sort(), ['complete_research_run','create_research_draft', 'create_trade_proposal',
-    'get_market_data','get_research_draft_status', 'get_research_policy', 'get_trade_context', 'get_trade_proposal_receipt','start_research_run']);
+    'get_market_data','get_pair_signals','get_research_draft_status', 'get_research_policy', 'get_trade_context', 'get_trade_proposal_receipt','start_research_run']);
   assert.equal(f.factoryCalls, 0);
   const create = tools.find(tool => tool.name === 'create_trade_proposal');
   assert.equal(create.annotations.readOnlyHint, false); assert.equal(create.annotations.idempotentHint, true);
@@ -211,7 +211,7 @@ test('proposal creation is durable and idempotent, returns only a receipt and pu
   const input = { requestKey: 'claude-request-1', payload: payload() };
   const first = content(await f.invoke('create_trade_proposal', input));
   assert.equal(first.created, true); assert.equal(first.receipt.requestKey, input.requestKey);
-  assert.equal(Date.parse(first.receipt.expiresAt)-Date.parse(first.receipt.createdAt),3600000);
+  assert.equal(Date.parse(first.receipt.expiresAt)-Date.parse(first.receipt.createdAt),5400000);
   assert.equal(first.receipt.canExecute, false); assert.equal(first.notification.accepted, 1);
   assert.doesNotMatch(JSON.stringify(first), /private-account-identifier|rationale|approval|reviewerId|brokerOrderId/);
   const second = content(await f.invoke('create_trade_proposal', input));
@@ -338,14 +338,14 @@ test('revocation after registration still blocks the saved handler before factor
 
 test('pending-cap rejection leaves no orphan receipt and receipt lookup cannot cross account bindings', async t => {
   const f = fixture(t); await f.enable();
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 20; i++) {
     const saved = await f.invoke('create_trade_proposal', { requestKey: `bounded-${i}`, payload: payload({ rationale: `Distinct synthetic fixture ${i}.` }) });
     assert.equal(saved.result.isError, false);
   }
-  const blocked = await f.invoke('create_trade_proposal', { requestKey: 'bounded-11', payload: payload({ rationale: 'Eleventh fixture.' }) });
+  const blocked = await f.invoke('create_trade_proposal', { requestKey: 'bounded-21', payload: payload({ rationale: 'Twenty-first fixture.' }) });
   assert.equal(blocked.result.isError, true); assert.equal(content(blocked).status, 429);
-  assert.equal((await f.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n, 10);
-  assert.equal((await f.db.prepare('SELECT COUNT(*) AS n FROM claude_trade_receipts').first()).n, 10);
+  assert.equal((await f.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n, 20);
+  assert.equal((await f.db.prepare('SELECT COUNT(*) AS n FROM claude_trade_receipts').first()).n, 20);
   f.env.ALPACA_EXPECTED_ACCOUNT_ID = 'different-private-account';
   assert.deepEqual(content(await f.invoke('get_trade_proposal_receipt', { requestKey: 'bounded-0' })), { found: false, receipt: null });
 });

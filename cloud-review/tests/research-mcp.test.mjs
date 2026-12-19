@@ -121,8 +121,8 @@ test('public research policy exposes the exact drafting universe without broker 
     allowedSymbols:Object.keys(LIVE_POLICY.allowedAssets).sort()
   });
   assert.ok(data.result.structuredContent.draftingUniverse.allowedSymbols.includes('SPY'));
-  assert.ok(!data.result.structuredContent.draftingUniverse.allowedSymbols.includes('XLE'));
-  assert.ok(!data.result.structuredContent.draftingUniverse.allowedSymbols.includes('XLB'));
+  assert.ok(data.result.structuredContent.draftingUniverse.allowedSymbols.includes('XLE'));
+  assert.ok(!data.result.structuredContent.draftingUniverse.allowedSymbols.includes('TQQQ'));
   assert.equal(data.result.structuredContent.canTrade,false);
   assert.equal(brokerCalls,0);assert.equal(privateCalls,0);
 });
@@ -173,7 +173,7 @@ test('public calls survive a private opt-in lookup outage without changing disco
   const client=new Client({name:'catalog-isolation-test',version:'1.0.0'},{versionNegotiation:{mode}});
   const transport=new StreamableHTTPClientTransport(new URL(origin+'/mcp/research'),{requestInit:{headers:{Authorization:'Bearer '+token}},fetch:async(input,options)=>handle(new Request(input,options),env)});
   try{
-   await client.connect(transport);const before=(await client.listTools()).tools;assert.equal(before.length,9);
+   await client.connect(transport);const before=(await client.listTools()).tools;assert.equal(before.length,10);
    failed=true;lookups=0;
    const policy=await client.callTool({name:'get_research_policy',arguments:{}});assert.equal(policy.isError,false);assert.equal(lookups,0);
    const status=await client.callTool({name:'get_research_draft_status',arguments:{runKey:draft().runKey}});assert.equal(status.isError,false);assert.equal(lookups,0);

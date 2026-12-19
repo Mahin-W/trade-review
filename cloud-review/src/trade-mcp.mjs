@@ -6,6 +6,10 @@ import { createResearchRunGuard } from './research-runs.mjs';
 import { registerMarketDataTool } from './market-data-mcp.mjs';
 import {createPortfolioReview} from './portfolio-review.mjs';
 import {protectionRequiredFrom} from './live-risk.mjs';
+import {computePairSignals} from './pair-signals.mjs';
+import {createReadTransport} from './market-data.mjs';
+import {createPairStore} from './pair-store.mjs';
+import {buildPairContext,computeSleeve} from './pair-context.mjs';
 
 const OWNER = 'owner';
 const symbol = z.string().regex(/^[A-Z][A-Z0-9.-]{0,14}$/);
@@ -44,9 +48,55 @@ const protectPayloadSchema = z.strictObject({
     takeProfitPrice: price.optional() }),
   ...reviewFields
 });
+// A pair card: two legs of one hedged trade. Strict at every level, and it has no
+// `pairLeg` key anywhere: only the server derives child orders and stamps that field.
+// Leg 1 (the short or its cover) is immediate-or-cancel; leg 2 is a same-session day order.
+// The server validator (trade-intents.mjs) stays the final authority on every value.
+const wholeQty=z.string().regex(/^[1-9]\d{0,8}$/);
+const pairLeg=(side,tif,qty)=>z.strictObject({symbol,side:z.literal(side),qty,limitPrice:price,timeInForce:z.literal(tif)});
+const pairStop=z.strictObject({type:z.literal('stop'),stopPrice:price,timeInForce:z.literal('gtc'),extendedHours:z.literal(false)});
+const pairWatchlistId=z.string().regex(/^[A-Z][A-Z0-9.]{0,14}-[A-Z][A-Z0-9.]{0,14}$/);
+const pairSignal=z.strictObject({z:z.string().regex(/^-?(?:0|[1-9]\d{0,2})(?:\.\d{1,4})?$/),asOf:time});
+const pairBuyQty=z.string().regex(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,9})?$/);
+const pairEntry=z.strictObject({kind:z.literal('entry'),watchlistId:pairWatchlistId,signal:pairSignal,legs:z.tuple([
+  z.strictObject({order:pairLeg('short','ioc',wholeQty),protection:pairStop}),
+  z.strictObject({order:pairLeg('buy','day',pairBuyQty)})])});
+const pairExit=z.strictObject({kind:z.literal('exit'),watchlistId:pairWatchlistId,legs:z.tuple([
+  z.strictObject({order:pairLeg('cover','ioc',wholeQty)}),
+  z.strictObject({order:pairLeg('sell','day',pairBuyQty)})])});
+const pairPayloadSchema = z.strictObject({ pair: z.union([pairEntry, pairExit]), ...reviewFields });
 // Protect first: a payload carrying `protect` must be read as one, never fall
-// through to the order branch and be reported as a malformed order.
-const payloadSchema = z.union([protectPayloadSchema, orderPayloadSchema]);
+// through to the order branch and be reported as a malformed order. A payload
+// carrying `pair` is read as a pair card for the same reason.
+const payloadSchema = z.union([pairPayloadSchema, protectPayloadSchema, orderPayloadSchema]);
+const money=z.number().finite().min(0).max(1e12);
+const sleeveSchema=z.strictObject({cap:money,used:money,remaining:money});
+const pairsContextSchema=z.strictObject({
+  open:z.array(z.strictObject({pairId:z.string().min(1).max(64),watchlistId:pairWatchlistId,state:z.enum(['OPENING','OPEN','CLOSING']),
+    short:z.strictObject({symbol,qty:decimal,filledQty:decimal}),long:z.strictObject({symbol,qty:decimal,filledQty:decimal}),
+    openedAt:time,daysOpen:z.number().int().min(0).max(10000),zNow:z.number().finite().nullable()})).max(100),
+  sleeve:sleeveSchema,
+  orphans:z.array(z.strictObject({pairId:z.string().min(1).max(64),watchlistId:pairWatchlistId,state:z.enum(['ORPHAN_SHORT','DRIFT']),
+    remaining:z.strictObject({symbol,side:z.enum(['short','long']),qty:decimal})})).max(100)});
+const pairSignalsOutput=z.strictObject({asOf:time,sleeve:sleeveSchema,pairs:z.array(z.strictObject({
+  id:pairWatchlistId,status:z.enum(['ok','stale_data','insufficient_data','no_price']),eligibility:z.string().max(32),
+  z:z.number().finite().nullable(),signal:z.string().max(32).nullable(),halfLife:z.number().finite().nullable(),timeStopDays:z.number().finite().nullable(),
+  correlation:z.number().finite().nullable(),pValue:z.number().finite().nullable(),
+  prices:z.strictObject({a:z.number().finite().nullable(),b:z.number().finite().nullable()}),
+  legs:z.strictObject({short:z.strictObject({symbol,qty:z.number().finite(),priceHint:z.number().finite()}),
+    long:z.strictObject({symbol,qty:z.number().finite(),priceHint:z.number().finite()}),imbalancePercent:z.number().finite()}).optional(),
+  open:z.literal(true).optional(),reasons:z.array(z.string().max(64)).max(16).optional()})).max(200)});
+const round=(value,places)=>typeof value==='number'&&Number.isFinite(value)?Math.round(value*10**places)/10**places:null;
+const SIGNALS=new Set(['ENTER_SHORT_A_LONG_B','ENTER_LONG_A_SHORT_B','EXIT','STOP']);
+function compactPair(row,isOpen){
+  const legs=row.legs?{short:{symbol:row.legs.short.symbol,qty:row.legs.short.qty,priceHint:round(row.legs.short.priceHint,2)},
+    long:{symbol:row.legs.long.symbol,qty:row.legs.long.qty,priceHint:round(row.legs.long.priceHint,2)},imbalancePercent:round(row.legs.imbalancePercent,1)}:null;
+  const rejected=row.status!=='ok'||row.eligibility!=='ELIGIBLE';
+  return {id:row.id,status:row.status,eligibility:row.eligibility,z:round(row.z,2),signal:row.signal??null,halfLife:round(row.halfLife,1),
+    timeStopDays:typeof row.timeStopDays==='number'?row.timeStopDays:null,correlation:round(row.correlation,2),pValue:round(row.pValue,3),
+    prices:{a:round(row.prices?.a,2),b:round(row.prices?.b,2)},
+    ...(legs?{legs}:{}),...(isOpen?{open:true}:{}),...(rejected&&Array.isArray(row.reasons)&&row.reasons.length?{reasons:row.reasons.slice(0,16)}:{})};
+}
 const runFields={runKey:z.string().min(1).max(80),runToken:z.string().uuid()};
 const blocker=z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/);
 const assetInfo={symbol,sector:z.string().min(1).max(64),kind:z.enum(['equity','unleveraged_etf'])};
@@ -99,7 +149,7 @@ function receipt(row) {
  * not grant account context or proposal creation. The server-owned service must
  * implement create(payload,{requestKey,requestHash}) atomically with its receipt.
  */
-export async function registerTradeTools(server, { env, now = Date.now, tradingFactory, onCreated, onOperationalFailure, onOperationalSuccess, runGuard } = {}) {
+export async function registerTradeTools(server, { env, now = Date.now, tradingFactory, onCreated, onOperationalFailure, onOperationalSuccess, runGuard, pairSignals = computePairSignals, pairTransport = createReadTransport } = {}) {
   const guard=runGuard??createResearchRunGuard(env.DB,{now,portfolioEnv:env});
   const observed=async(ok,subject)=>{
     const callback=ok?onOperationalSuccess:onOperationalFailure;
@@ -142,11 +192,34 @@ export async function registerTradeTools(server, { env, now = Date.now, tradingF
       // The exact context proof was already minted. Additional dated research
       // neither adds covered order symbols nor extends that proof's deadlines.
       if(input.symbols.length===0&&guarded?.publicResearchSaved===true)output.portfolioReview=await createPortfolioReview(env,{runKey:input.runKey,runToken:input.runToken,context:output},{now});
+      // Pair book, sleeve and orphans. These sit outside the minted receipt, which covers quotes only. A failed
+      // read is reported as null, never as an empty book: a run must not infer that no pair is open.
+      try{output.pairs=pairsContextSchema.parse(await buildPairContext({db:env.DB,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,now,positions:output.positions,equity:output.equity}));}
+      catch{output.pairs=null;}
       return success(contextSubject,output);
     } catch (error) { return failed(contextSubject,error); }
   });
+  server.registerTool('get_pair_signals', {
+    description: 'Score the watched pairs (mean-reversion spreads) from cached daily closes plus today\'s live IEX trade. Returns the pair sleeve {cap, used, remaining} in dollars and, per pair: id, status, eligibility, z, signal, halfLife, timeStopDays, correlation, pValue, prices, and for an eligible entry the sized legs (present only then: short and long symbol, whole-share qty, priceHint, imbalancePercent); reasons explain a rejection; open:true marks a pair already in the book. Entries come first. onlySignals:true keeps only ENTER/EXIT/STOP signals and open pairs. Spends one context call of the run budget and needs saved public research. Read-only: a pair card still needs create_trade_proposal with a fresh get_trade_context receipt covering both symbols. Cannot approve or execute.',
+    inputSchema: z.strictObject({ ...runFields, onlySignals: z.boolean().optional() }), annotations: annotations(true)
+  }, async input => {
+    const subject='pair-signals';
+    try {
+      await requireAccess(); await guard(input,{operation:'context'});
+      const trading = await service(), account = contextSchema.parse(await trading.context([]));
+      const rows = await createPairStore(env.DB,{accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,now}).listOpen();
+      const sleeve = computeSleeve({rows,positions:account.positions,equity:account.equity});
+      // About half the sleeve per pair, and never more than is left.
+      const grossBudget = Math.min(sleeve.remaining,Math.round(sleeve.cap/2*100)/100);
+      const scored = await pairSignals({db:env.DB,request:pairTransport(env),now,grossBudget});
+      const openIds = new Set(rows.map(row=>row.watchlist_id));
+      let pairs = scored.pairs.map(row=>compactPair(row,openIds.has(row.id)));
+      if (input.onlySignals===true) pairs = pairs.filter(row=>row.open===true||SIGNALS.has(row.signal));
+      return success(subject,pairSignalsOutput.parse({asOf:scored.asOf,sleeve,pairs}));
+    } catch (error) { return failed(subject,error); }
+  });
   server.registerTool('create_trade_proposal', {
-    description: `Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. ${protectionRequiredFrom(env)?`Supply protection.takeProfitPrice to attach a one-cancels-other exit pair instead of a bare stop: the broker then sells at the target or the stop, whichever comes first, with no further run or approval.`:`Do NOT send protection with an order: this account is run unhedged by the owner's decision, and a stop or exit pair reserves the shares it buys and leaves them unsellable. A buy, sell or cover payload must carry no protection field at all.`} SHORTS: side short sells shares the account does not own and side cover buys them back. Only when drafting.symbols[].shortMaximumNotional is above zero (shortBlockers empty): whole shares, timeInForce day, marketable (limit at or below the bid), and protection is REQUIRED: {type:'stop',stopPrice,timeInForce:'gtc',extendedHours:false}, stopPrice at least 2% above the limit and above the ask, no takeProfitPrice. The app places that buy-stop after the short fills. A cover is whole shares, day, at most coverAvailableQty, limit at or above the ask, no protection. A long buy of a symbol held short is refused: cover it instead. timeInForce day is a same-session order and must be marketable against the current quote. timeInForce gtc is a resting order the broker holds across sessions until it fills or its expiry: supply restUntil, a UTC instant within drafting.resting.maxDays, and price a resting buy strictly below the bid or a resting sell strictly above the ask. The owner may edit restUntil before approving. ${protectionRequiredFrom(env)?`Instead of an order, send protect to put a stop on shares ALREADY HELD, for a holding protection.positions reports as coverage none or partial: give the symbol, whole shares no greater than its unprotectedQty, and a stopPrice at least 2% below the current bid, optionally with takeProfitPrice above the ask to make it an exit pair. A protect card buys nothing, spends no cash and consumes no turnover allowance, and it is accepted even while protectionReady is false, because it is the remedy for that.`:"Protect-a-holding cards are NOT accepted on this account: it is run unhedged by the owner's decision, and a new stop would reserve the shares at the broker and leave the holding unsellable. Do not propose one, and do not treat coverage none or an unresolved protection check as a problem to fix."} Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.`,
+    description: `Create one immutable pending trade review card after reading fresh get_trade_context for its symbol. New cards require that contextReceiptId within ten minutes. Retry the identical requestKey, contextReceiptId and payload after uncertain responses; expiry never refreshes. ${protectionRequiredFrom(env)?`Supply protection.takeProfitPrice to attach a one-cancels-other exit pair instead of a bare stop: the broker then sells at the target or the stop, whichever comes first, with no further run or approval.`:`Do NOT send protection with an order: this account is run unhedged by the owner's decision, and a stop or exit pair reserves the shares it buys and leaves them unsellable. A buy, sell or cover payload must carry no protection field at all.`} SHORTS: side short sells shares the account does not own and side cover buys them back. Only when drafting.symbols[].shortMaximumNotional is above zero (shortBlockers empty): whole shares, timeInForce day, marketable (limit at or below the bid), and protection is REQUIRED: {type:'stop',stopPrice,timeInForce:'gtc',extendedHours:false}, stopPrice at least 2% above the limit and above the ask, no takeProfitPrice. The app places that buy-stop after the short fills. A cover is whole shares, day, at most coverAvailableQty, limit at or above the ask, no protection. A long buy of a symbol held short is refused: cover it instead. timeInForce day is a same-session order and must be marketable against the current quote. timeInForce gtc is a resting order the broker holds across sessions until it fills or its expiry: supply restUntil, a UTC instant within drafting.resting.maxDays, and price a resting buy strictly below the bid or a resting sell strictly above the ask. The owner may edit restUntil before approving. ${protectionRequiredFrom(env)?`Instead of an order, send protect to put a stop on shares ALREADY HELD, for a holding protection.positions reports as coverage none or partial: give the symbol, whole shares no greater than its unprotectedQty, and a stopPrice at least 2% below the current bid, optionally with takeProfitPrice above the ask to make it an exit pair. A protect card buys nothing, spends no cash and consumes no turnover allowance, and it is accepted even while protectionReady is false, because it is the remedy for that.`:"Protect-a-holding cards are NOT accepted on this account: it is run unhedged by the owner's decision, and a new stop would reserve the shares at the broker and leave the holding unsellable. Do not propose one, and do not treat coverage none or an unresolved protection check as a problem to fix."} PAIRS: a payload {pair:{kind:'entry'|'exit',watchlistId,signal:{z,asOf} (entry only),legs:[leg1,leg2]},rationale,risk,sources} trades both sides of one watched pair. Use get_pair_signals for the sized legs, and send get_trade_context for BOTH symbols first so its contextReceiptId covers both. Entry: leg1 {order:{symbol,side:'short',qty whole,limitPrice,timeInForce:'ioc'},protection:{type:'stop',stopPrice,timeInForce:'gtc',extendedHours:false}}, leg2 {order:{symbol,side:'buy',qty,limitPrice,timeInForce:'day'}}. Exit: leg1 a cover with 'ioc', leg2 a sell with 'day'. Leg 1 must be 'ioc'; the server re-checks the z-score live and refuses a duplicate or orphaned pair. Human review is separate. Source publication dates are claims, not verified news. Cannot approve or execute.`,
     inputSchema: z.strictObject({ ...runFields, requestKey: key, contextReceiptId:z.string().uuid().optional(), payload: payloadSchema }), annotations: annotations(false)
   }, async input => {
     try {
@@ -198,8 +271,8 @@ export async function registerTradeTools(server, { env, now = Date.now, tradingF
       // handled failure result with HTTP 200, so neither the tail nor the
       // database showed why. The per-run budget was still charged.
       try{console.log(JSON.stringify({event:'trade_proposal_blocked',runKey:input?.runKey??null,
-        requestKey:input?.requestKey??null,symbol:input?.payload?.order?.symbol??input?.payload?.protect?.symbol??null,
-        side:input?.payload?.order?.side??(input?.payload?.protect?'protect':null),contextReceiptId:input?.contextReceiptId??null,
+        requestKey:input?.requestKey??null,symbol:input?.payload?.order?.symbol??input?.payload?.protect?.symbol??input?.payload?.pair?.watchlistId??null,
+        side:input?.payload?.order?.side??(input?.payload?.protect?'protect':input?.payload?.pair?`pair-${input.payload.pair.kind}`:null),contextReceiptId:input?.contextReceiptId??null,
         code:error?.code??null,status:error instanceof ReviewError?error.status:null,
         message:String(error?.message??'').slice(0,300)}));}catch{}
       return failed('trade-create',error);

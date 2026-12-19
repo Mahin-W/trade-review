@@ -83,7 +83,7 @@ test('live submit is blocked before any request', async () => {
 test('rejects excess-precision/negative/unsafe quantity, invalid prices, side, extra fields and execution modes', async () => {
   let calls=0;
   const broker=make(async()=>{calls++;return json(order);});
-  for (const change of [{qty:'1.1234567891'},{qty:'0.0000000001'},{qty:'1000000.000000001'},{qty:0},{qty:'02'},{qty:'-1'},{qty:'1e3'},{qty:Number.MAX_SAFE_INTEGER},{limit_price:'NaN'},{limit_price:'0'},{limit_price:'100.001'},{limit_price:'0.00001'},{side:'short'},{symbol:'BTC/USD'},{symbol:'../AAPL'},{type:'market'},{time_in_force:'opg'},{time_in_force:'ioc'},{time_in_force:'fok'},{time_in_force:'cls'},{time_in_force:''},{time_in_force:'DAY'},{time_in_force:null},{extended_hours:true},{notional:'100'},{client_order_id:''},{client_order_id:null},{client_order_id:undefined},{client_order_id:123},{client_order_id:'x'.repeat(49)}]) {
+  for (const change of [{qty:'1.1234567891'},{qty:'0.0000000001'},{qty:'1000000.000000001'},{qty:0},{qty:'02'},{qty:'-1'},{qty:'1e3'},{qty:Number.MAX_SAFE_INTEGER},{limit_price:'NaN'},{limit_price:'0'},{limit_price:'100.001'},{limit_price:'0.00001'},{side:'short'},{symbol:'BTC/USD'},{symbol:'../AAPL'},{type:'market'},{time_in_force:'opg'},{time_in_force:'fok'},{time_in_force:'cls'},{time_in_force:''},{time_in_force:'DAY'},{time_in_force:null},{extended_hours:true},{notional:'100'},{client_order_id:''},{client_order_id:null},{client_order_id:undefined},{client_order_id:123},{client_order_id:'x'.repeat(49)}]) {
     await assert.rejects(broker.submitLimitOrder({...body,...change}),failure('INVALID_ORDER','NOT_SUBMITTED'));
   }
   assert.equal(calls,0);
@@ -401,4 +401,12 @@ test('the shorting configuration writer sends one fixed body and verifies the re
  await assert.rejects(make(()=>assert.fail('no request'),{mode:'live'}).setShortingConfiguration(),failure('LIVE_EXECUTION_DISABLED','NOT_SUBMITTED'));
  const ignored=make(async(url,init)=>json({no_shorting:true,max_margin_multiplier:'1'}),{mode:'live',allowLiveSubmission:true});
  await assert.rejects(ignored.setShortingConfiguration(),failure('INVALID_RESPONSE','UNKNOWN'));
+});
+
+test('immediate-or-cancel passes through the live submit unchanged (pair leg 1); other modes stay refused',async()=>{
+  let sent=null;
+  const broker=make(async(url,init)=>{sent=JSON.parse(init.body);return json({...order,time_in_force:'ioc'});});
+  await broker.submitLimitOrder({...body,time_in_force:'ioc'});
+  assert.equal(sent.time_in_force,'ioc');assert.equal(sent.type,'limit');assert.equal(sent.extended_hours,false);
+  await assert.rejects(broker.submitLimitOrder({...body,time_in_force:'fok'}),failure('INVALID_ORDER','NOT_SUBMITTED'));
 });

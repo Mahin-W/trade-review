@@ -70,7 +70,7 @@ test('missing or duplicated provider rows never silently truncate the held portf
 
 test('unavailable history cannot support an exit; stale research quotes stay explicit without replacing fresh order context',async t=>{
  assert.equal(typeof api.createPortfolioReview,'function');const f=await fixture(t);
- const a=available('AAPL');a.quote={...a.quote,isFresh:false,reason:'STALE_QUOTE',timestamp:iso(AT-900001),ageSeconds:900};
+ const a=available('AAPL');a.quote={...a.quote,isFresh:false,reason:'STALE_QUOTE',timestamp:iso(AT-1800001),ageSeconds:1800};
  const m=available('MSFT');m.history.status='unavailable';m.history.reason='NO_BARS';
  for(const key of ['1d','5d','20d']){m.metrics.returns[key]={...m.metrics.returns[key],valuePercent:null,reason:'MISSING_SESSIONS'};m.benchmarkComparison.returns[key]={...m.benchmarkComparison.returns[key],excessPercentagePoints:null,reason:'MISSING_SESSIONS'};}
  m.quote={status:'unavailable',reason:'NO_QUOTE',bid:null,ask:null,timestamp:null,isFresh:false,ageSeconds:null};

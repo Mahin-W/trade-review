@@ -50,8 +50,10 @@ test('a gtc order requires a proposed expiry and a same-session order may not ca
  assert.equal(normalizeRestUntil('2026-11-28T15:00:00Z'),'2026-11-28T15:00:00.000Z');
  for(const bad of ['2026-11-28','2026-11-28T15:00:00+01:00','not-a-time','',null,undefined,'2026-13-01T00:00:00Z'])
   assert.throws(()=>normalizeRestUntil(bad),error=>error.status===400);
- for(const tif of ['opg','ioc','fok','DAY','',null])
+ for(const tif of ['opg','fok','DAY','',null])
   assert.throws(()=>tradeIntents.tradeOrderAmounts({symbol:'DEMO',side:'buy',qty:'1',limitPrice:'1.00',timeInForce:tif}),error=>error.status===400);
+ // 'ioc' is priced like any order but exists only as pair leg 1, so a plain card is refused.
+ assert.throws(()=>tradeIntents.normalizeTradePayload(payload({order:{...payload().order,timeInForce:'ioc'}})),error=>error.status===400);
 });
 
 test('the owner edits the expiry Claude proposed and the approval binds their value, not the proposal',async()=>{

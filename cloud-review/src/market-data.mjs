@@ -45,13 +45,13 @@ function validatePortfolioInput(input){
   input.symbols.some(symbol=>typeof symbol!=='string'||!SYMBOL.test(symbol)))throw new ReviewError(400,'Supply at most fifty unique uppercase portfolio symbols.');
  return {symbols:[...input.symbols],includeNews:false,includeBars:false};
 }
-async function boundedJSON(response,signal){
+async function boundedJSON(response,signal,maxBytes=MAX_BYTES){
  const advertised=Number(response.headers.get('content-length'));
- check(!(Number.isFinite(advertised)&&advertised>MAX_BYTES)&&response.body);
+ check(!(Number.isFinite(advertised)&&advertised>maxBytes)&&response.body);
  const reader=response.body.getReader(),chunks=[];let size=0;
  const cancel=()=>{void reader.cancel().catch(()=>{});};signal.addEventListener('abort',cancel,{once:true});
  try{
-  for(;;){const part=await reader.read();if(part.done)break;size+=part.value.byteLength;if(size>MAX_BYTES){cancel();fail('INVALID_RESPONSE');}chunks.push(part.value);}
+  for(;;){const part=await reader.read();if(part.done)break;size+=part.value.byteLength;if(size>maxBytes){cancel();fail('INVALID_RESPONSE');}chunks.push(part.value);}
   const all=new Uint8Array(size);let offset=0;for(const chunk of chunks){all.set(chunk,offset);offset+=chunk.byteLength;}
   try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(all));}catch{fail('INVALID_RESPONSE');}
  }finally{signal.removeEventListener('abort',cancel);reader.releaseLock();}
@@ -60,7 +60,7 @@ function requestTimeout(timeoutMs,deadlineAt){
  const remaining=deadlineAt===Infinity?timeoutMs:Math.floor(deadlineAt-performance.now());
  if(remaining<1)fail('TIMEOUT');return Math.min(timeoutMs,remaining);
 }
-function transport(env,fetchImpl,timeoutMs,deadlineAt=Infinity){
+function transport(env,fetchImpl,timeoutMs,deadlineAt=Infinity,maxBytes=MAX_BYTES){
  return async(path,params)=>{
   const remaining=requestTimeout(timeoutMs,deadlineAt);
   const url=new URL(path,ORIGIN);url.search=new URLSearchParams(params).toString();
@@ -73,10 +73,18 @@ function transport(env,fetchImpl,timeoutMs,deadlineAt=Infinity){
    catch{fail('TRANSPORT_ERROR');}
    if(response.status>=300&&response.status<400)fail('REDIRECT_BLOCKED');
    if(!response.ok)fail([401,403].includes(response.status)?'ACCESS_DENIED':response.status===429?'RATE_LIMITED':'PROVIDER_UNAVAILABLE');
-   return boundedJSON(response,controller.signal);
+   return boundedJSON(response,controller.signal,maxBytes);
   })();
   try{return await Promise.race([operation,deadline]);}finally{clearTimeout(timer);controller.abort();}
  };
+}
+/** Read-only Alpaca data transport for server jobs (no behaviour change to existing readers). */
+// A 10000-bar daily page for the pair watchlist is ~1.03 MB, over the default 1 MB cap, so bulk callers may raise the
+// per-response cap (never above 4 MB; a worker holds one page at a time).
+export function createReadTransport(env,{fetchImpl=globalThis.fetch,timeoutMs=4000,maxBytes=MAX_BYTES}={}){
+ if(env?.ALPACA_READ_MODE!=='live'||!text(env.ALPACA_READ_KEY,512)||!text(env.ALPACA_READ_SECRET,512))throw new ReviewError(503,'Market data is not configured.');
+ if(!Number.isSafeInteger(maxBytes)||maxBytes<1||maxBytes>4_000_000)throw new ReviewError(503,'Market data is not configured.');
+ return transport(env,fetchImpl,timeoutMs,Infinity,maxBytes);
 }
 async function capture(operation){try{return{value:await operation(),reason:null};}catch(error){return{value:null,reason:error instanceof DataError&&ERROR_CODES.has(error.code)?error.code:'PROVIDER_UNAVAILABLE'};}}
 function token(value){check(value===null||(text(value,4096)&&value.trim()===value));return value;}

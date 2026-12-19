@@ -11,6 +11,7 @@ import { sanitizeActivationDiagnostic } from './activation-diagnostics.mjs';
 import { createWatchdog } from './watchdog.mjs';
 import { normalizeManualOrder } from './manual-order.mjs';
 import { protectionRequiredFrom } from './live-risk.mjs';
+import * as cronJobs from './cron-jobs.mjs';
 
 const security = {
   'Cache-Control':'no-store',
@@ -232,6 +233,16 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
         const trading=await tradingFactory(env,{now,owner:user.id});
         return json(await withTradeAccess(await trading.decide(tradeDecision[1],body),env,user.id));
       }
+      // Asks the server to continue a pair the owner ALREADY approved. It confers no authority: it sends only a
+      // leg that was approved with the parent, after the same journal, window and risk checks, and it is
+      // idempotent (one claim per leg). The same owner session, origin and CSRF checks as the decision route apply.
+      const pairAdvance=url.pathname.match(/^\/api\/pairs\/([a-f0-9-]{36})\/advance$/);
+      if(pairAdvance){
+        method(request,'POST');if(user.id!=='owner')throw new ReviewError(403,'Owner access is required.');
+        if(Object.keys(body).length)throw new ReviewError(400,'This action takes no input.');
+        const trading=await tradingFactory(env,{now,owner:user.id});
+        return json(await withTradeAccess(await trading.advancePair(pairAdvance[1],{dispatch:true}),env,user.id));
+      }
       const protectiveCancel=url.pathname.match(/^\/api\/trade-intents\/([a-f0-9-]{36})\/cancel-protection$/);
       if(protectiveCancel){
         method(request,'POST');if(user.id!=='owner')throw new ReviewError(403,'Owner access is required.');
@@ -331,7 +342,14 @@ export async function runScheduledProtection(env,{tradingFactory=liveTradingFact
   const trading=await tradingFactory(env,{owner:'owner'});
   return trading.maintainProtection();
 }
+// Cron job bodies live in cron-jobs.mjs: the Workers runtime treats every named export of this entry module as a
+// handler, so non-handler exports must not be added here. The two dependencies defined in this file are injected.
+const runPairAdvance=(env)=>cronJobs.runPairAdvance(env,{tradingFactory:liveTradingFactory});
+const runProtectionCron=(env)=>cronJobs.runProtectionCron(env,{protection:runScheduledProtection});
+const {PAIR_BARS_CRON,PAIR_ADVANCE_CRON,runPairBarsRefresh}=cronJobs;
 export default {fetch:createHandler(),async scheduled(event,env){
-  if(event.cron==='*/5 * * * *')await runScheduledProtection(env);
+  if(event.cron==='*/5 * * * *')await runProtectionCron(env);
+  else if(event.cron===PAIR_BARS_CRON)await runPairBarsRefresh(env);
+  else if(event.cron===PAIR_ADVANCE_CRON)await runPairAdvance(env);
   else await runScheduledChecks(env);
 }};

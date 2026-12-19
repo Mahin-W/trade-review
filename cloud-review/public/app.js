@@ -1076,7 +1076,7 @@ function pendingQuoteSymbols(){
   // pending card's: the only way to tell a live bid from dead weight holding
   // cash hostage is how far its limit sits from the market right now.
   const symbols=(state.intents??[]).filter(intent=>tradeStatus(intent)==='PENDING'||openRestingBuy(intent))
-    .map(intent=>tradeIntentSymbol(intent)).filter(symbol=>typeof symbol==='string');
+    .flatMap(intent=>tradeIntentSymbols(intent)).filter(symbol=>typeof symbol==='string');
   if(/^[A-Z][A-Z0-9.-]{0,14}$/.test(ticket))symbols.push(ticket);
   return [...new Set(symbols)].sort().slice(0,8);
 }
@@ -1692,7 +1692,7 @@ function validTradeEvidence(e) {
 }
 function currentTradeEvidence(intent) {
   const e = intent.evidence;
-  return validTradeEvidence(e) && e.symbols.includes(tradeIntentSymbol(intent))
+  return validTradeEvidence(e) && tradeIntentSymbols(intent).every(symbol => e.symbols.includes(symbol))
     && Date.parse(e.issuedAt) <= Date.now() && Date.now() < Date.parse(e.validUntil) && Date.now() < Date.parse(intent.expiresAt);
 }
 function sameTradeEvidence(left, right) {
@@ -1941,6 +1941,7 @@ const protectIntent = intent => intent?.payload?.protect !== undefined;
 const tradeIntentSymbol = intent => protectIntent(intent) ? intent.payload.protect.symbol : intent?.payload?.order?.symbol;
 // An exit pair sells at the target or the stop, whichever comes first. Either
 // kind of card can carry one, in its own field.
+const tradeIntentSymbols = intent => pairIntent(intent) ? pairSymbols(intent.payload) : [tradeIntentSymbol(intent)];
 const protectPlan = intent => protectIntent(intent) ? intent.payload.protect : intent?.payload?.protection;
 function validProtectPlan(payload) {
   const p = payload?.protect, keys = p ? Object.keys(p) : [];
@@ -1963,7 +1964,66 @@ const sideLabel=side=>SIDE_LABELS[side]??'Order';
 const buysShares=side=>side==='buy'||side==='cover';
 const isShortSide=side=>side==='short'||side==='cover';
 
+// ---- Pair trades -----------------------------------------------------------
+// A pair parent is ONE card for two orders: `pair` replaces `order`. The owner
+// approves it once; the server derives two ordinary child orders, already
+// approved, and sends the second only after the first has fully filled.
+const pairIntent = intent => intent?.payload?.pair !== undefined;
+const PAIR_SYMBOL_RE = /^[A-Z][A-Z0-9.\-]{0,14}$/;
+const pairSymbols = payload => payload.pair.legs.map(leg => leg.order.symbol);
+function validPairLeg(leg, side, stopped, timeInForce) {
+  const o = leg?.order;
+  if (!o || typeof o.symbol !== 'string' || !PAIR_SYMBOL_RE.test(o.symbol) || o.side !== side || !tradeQuantity(o.qty) || !tradePrice(o.limitPrice) || o.timeInForce !== timeInForce) return false;
+  if ((side === 'short' || side === 'cover') && !/^[1-9]\d*$/.test(o.qty)) return false;
+  if (!stopped) return leg.protection === undefined;
+  const p = leg.protection;
+  return Boolean(p) && p.type === 'stop' && p.timeInForce === 'gtc' && p.extendedHours === false && tradePrice(p.stopPrice) && Number(p.stopPrice) > Number(o.limitPrice);
+}
+function validPairPayload(payload) {
+  const pair = payload?.pair;
+  if (!pair || payload.order !== undefined || payload.protect !== undefined || payload.protection !== undefined || payload.restUntil !== undefined || payload.pairLeg !== undefined) return false;
+  if (pair.kind !== 'entry' && pair.kind !== 'exit') return false;
+  if (typeof pair.watchlistId !== 'string' || !/^[A-Z][A-Z0-9.\-]{0,14}-[A-Z][A-Z0-9.\-]{0,14}$/.test(pair.watchlistId)) return false;
+  if (pair.signal !== undefined && !(typeof pair.signal.z === 'string' && /^-?\d{1,3}(?:\.\d{1,4})?$/.test(pair.signal.z) && validTimestamp(pair.signal.asOf))) return false;
+  if (pair.kind === 'entry' && pair.signal === undefined) return false;
+  if (!Array.isArray(pair.legs) || pair.legs.length !== 2) return false;
+  const entering = pair.kind === 'entry', [l1, l2] = pair.legs;
+  return validPairLeg(l1, entering ? 'short' : 'cover', entering, 'ioc') && validPairLeg(l2, entering ? 'buy' : 'sell', false, 'day')
+    && l1.order.symbol !== l2.order.symbol && validReviewedText(payload);
+}
+function validPairLegTag(tag) {
+  return tag === undefined || (tag !== null && typeof tag === 'object' && Object.keys(tag).sort().join(',') === 'leg,pairId,parentHash'
+    && (tag.leg === 1 || tag.leg === 2) && typeof tag.pairId === 'string' && uuid.test(tag.pairId) && typeof tag.parentHash === 'string' && /^[a-f\d]{64}$/i.test(tag.parentHash));
+}
+const pairLegTag = intent => intent?.payload?.pairLeg ?? null;
+function samePairPayload(left, right) {
+  const a = left.pair, b = right.pair;
+  return a.kind === b.kind && a.watchlistId === b.watchlistId && a.signal?.z === b.signal?.z && a.signal?.asOf === b.signal?.asOf
+    && a.legs.every((leg, i) => ['symbol', 'side', 'qty', 'limitPrice', 'timeInForce'].every(key => leg.order[key] === b.legs[i].order[key])
+      && ['type', 'stopPrice', 'timeInForce', 'extendedHours'].every(key => leg.protection?.[key] === b.legs[i].protection?.[key]));
+}
+// Plain-English text for refusal codes. Anything not listed falls back to the
+// code itself, lower-cased, so a new server code is still readable.
+const REFUSAL_TEXT = Object.freeze({
+  PAIR_UNVERIFIED: 'The pair could not be verified, so the buy leg was not sent.',
+  PAIR_LEG1_UNFILLED: "Short leg hadn't filled yet, so the buy leg was not sent.",
+  PAIR_LEG1_INCOMPLETE: "Short leg didn't fully fill, so the buy leg was not sent.",
+  PAIR_STOP_PENDING: 'Short filled — placing its protective stop before the buy leg is sent',
+  PAIR_EXIT_STOP_LIVE: "Cancel the short's protective stop first, then approve the close",
+  PAIR_PARENT_MISMATCH: "This leg doesn't match the pair you approved, so it was not sent.",
+  PAIR_SYMBOL: "This symbol isn't one of the two on the pair watchlist, so it was not sent.",
+  PAIR_SYMBOL_HELD: 'You already hold or have an order in one of these symbols outside the pair, so it was not sent.',
+  SWING_LIMIT: 'Too many swing positions are already open, so this one was not sent.',
+  PAIR_SLEEVE_LIMIT: "Pair trades are already at their share of the account, so this one was not sent."
+});
+const reasonLabel = code => REFUSAL_TEXT[code] ?? code.toLowerCase().replaceAll('_', ' ');
+const zMeaning = z => {
+  const n = Math.abs(Number(z));
+  return Number.isFinite(n) ? `Spread is ${n.toFixed(1)} standard deviations wide; bet is it narrows` : 'Spread is unusually wide; bet is it narrows';
+};
+
 function validTradePayload(payload) {
+  if (payload?.pair !== undefined) return validPairPayload(payload);
   // A card is one kind or the other. A protect card carrying an order, or an
   // order card carrying a protect block, is rejected rather than read as
   // whichever half happens to validate.
@@ -1974,13 +2034,14 @@ function validTradePayload(payload) {
   const order = payload?.order;
   return order && typeof order.symbol === 'string' && /^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol)
     && ['buy', 'sell', 'short', 'cover'].includes(order.side) && tradeQuantity(order.qty) && tradePrice(order.limitPrice)
-    && ['day', 'gtc'].includes(order.timeInForce)
+    && (['day', 'gtc'].includes(order.timeInForce) || (order.timeInForce === 'ioc' && payload.pairLeg?.leg === 1 && isShortSide(order.side)))
     && (order.timeInForce === 'gtc' ? validTimestamp(payload.restUntil) : payload.restUntil === undefined)
     // Shorts and covers are same-session whole shares, and a short always
     // carries its buy-stop while a cover never carries one.
-    && (!isShortSide(order.side) || (order.timeInForce === 'day' && /^[1-9]\d*$/.test(order.qty)))
+    && (!isShortSide(order.side) || (['day', 'ioc'].includes(order.timeInForce) && /^[1-9]\d*$/.test(order.qty)))
     && (order.side === 'short' ? validTradeProtection(payload) : order.side === 'cover' ? payload.protection === undefined : true)
     && (payload.protection === undefined || validTradeProtection(payload))
+    && validPairLegTag(payload.pairLeg)
     && validReviewedText(payload);
 }
 
@@ -2008,6 +2069,7 @@ function validManualPayload(payload){
 }
 const stopsMandated=()=>state.protection?.automaticNewPositionProtection!==false;
 function approvedProtectionTerms(intent){
+ if(pairIntent(intent))return validPairPayload(intent.payload);
  if(protectIntent(intent))return validProtectPlan(intent.payload);
  if(intent.payload.order.side==='short')return validTradeProtection(intent.payload);
  if(intent.payload.order.side!=='buy')return true;
@@ -2035,14 +2097,14 @@ function approveBlockReason(intent){
  // automatic protection off the server sends the buy regardless of coverage,
  // and blocking here would refuse a card the broker would have accepted --
  // unprotected holdings are then the owner's accepted risk, not a fault.
- if(!protectIntent(intent)&&intent.payload.order.side==='buy'&&state.trading.protectionRequired!==false&&state.trading.protectionReady===false)
+ if(!protectIntent(intent)&&!pairIntent(intent)&&intent.payload.order.side==='buy'&&state.trading.protectionRequired!==false&&state.trading.protectionReady===false)
   return 'a holding has no working protective stop yet, so no buy can be sent. This clears on its own once the stop is live — usually a few minutes after a buy fills. To buy without waiting, use Override in Status & Alerts.';
  const expiry=restingExpiryBlockReason(intent);if(expiry)return expiry;
  if(!currentTradeEvidence(intent)){
   const e=intent.evidence;
   if(!e)return 'This card has no market-context proof, so it cannot be approved.';
   if(!validTradeEvidence(e))return 'The market-context proof on this card could not be verified by this app version.';
-  if(!e.symbols.includes(tradeIntentSymbol(intent)))return 'The market-context proof does not cover this symbol.';
+  if(!tradeIntentSymbols(intent).every(symbol=>e.symbols.includes(symbol)))return 'The market-context proof does not cover both symbols.';
   return 'The market context backing this card has expired.';
  }
  return null;
@@ -2066,7 +2128,8 @@ function validTradeIntent(intent) {
     && validTradePayload(intent.payload) && (intent.evidence == null || validTradeEvidence(intent.evidence)) && Number.isFinite(intent.filledQty) && intent.filledQty >= 0
     // A protect card is not an order and can never fill: any filled quantity on
     // one means the row is not what it claims to be.
-    && (protectIntent(intent)
+    && (pairIntent(intent) ? true
+      : protectIntent(intent)
       ? intent.filledQty === 0 && !['SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED','FILLED'].includes(intent.state)
       : intent.filledQty <= Number(intent.payload.order.qty)
         && (intent.state !== 'FILLED' || intent.filledQty === Number(intent.payload.order.qty)));
@@ -2081,6 +2144,8 @@ function sameManualOrder(left,right){
  // The two kinds are only ever equal to their own kind, and every approved term
  // is compared: this is what stops an approval binding terms the owner was not
  // looking at when they tapped.
+ if((left.pair!==undefined)!==(right.pair!==undefined))return false;
+ if(left.pair!==undefined)return samePairPayload(left,right);
  if((left.protect!==undefined)!==(right.protect!==undefined))return false;
  if(left.protect!==undefined){
   return ['symbol','qty','stopPrice','timeInForce','extendedHours','takeProfitPrice']
@@ -2133,46 +2198,97 @@ function missingOrderAudit(audit) {
 }
 
 // A locally blocked card is closed and immutable. Retrying means preparing a
-// NEW review from the same terms with fresh quote data; it never resubmits the
-// old order and never skips a fresh approval. The previous limit is carried
-// over as a starting point and the cursor lands on it, because the quote that
-// moved is usually near it — but it is the one field most likely to need
-// changing, and the fresh quote check still applies on approval.
-function retryBlockedTrade(intent){
-  if(!tradeAvailable()||state.busy||state.loading||state.authBusy)return;
+// NEW review from the same terms, repriced off the market AS IT IS WHEN THE
+// OWNER TAPS; it never resubmits the old order, and nothing is created or sent
+// until the owner presses the ticket's own create button and then approves the
+// new card with the normal tap. The previous limit is only a starting point.
+//
+// Why this used to do nothing. It reused the display refresh (loadQuotes), which
+// serves a quote cached for up to 15 seconds, returns at once while another
+// fetch is in flight (leaving no data), and swallows every failure -- so a miss
+// read as "no live quote" and the refused limit stayed. It also returned
+// silently when the desk was busy, never looked at the quote's age, and left a
+// second tap with only a toast while the first retry still sat in the ticket.
+// Now it makes its own uncached read of the owner-only quotes route, and every
+// refusal says why.
+const RETRY_MIN_SHORT_STOP_PERCENT=2;
+// ceil-to-cent(ask x 1.01) for a buy or cover, floor-to-cent(bid x 0.99) for a
+// sell or short. Rounding is in the direction that keeps the limit marketable.
+function retryLimit(side,bid,ask){
+  const buy=buysShares(side),touch=buy?ask:bid;
+  if(!Number.isFinite(touch)||touch<=0)return null;
+  // Settle float noise (100.10 x 100 x 1.01) before rounding in cents.
+  const cents=Math.round(touch*100*(buy?1+LIMIT_BUFFER_PERCENT/100:1-LIMIT_BUFFER_PERCENT/100)*1e6)/1e6;
+  const rounded=(buy?Math.ceil(cents):Math.floor(cents))/100;
+  return rounded>0?rounded.toFixed(2):null;
+}
+// A short's buy-stop stays at least 2% above the new limit, and keeps the
+// original stop-to-limit distance when that was wider. The approval check also
+// needs it strictly above the current ask, so that is enforced here too.
+function retryShortStop(oldLimit,oldStop,newLimit,ask){
+  const old=Number(oldStop)/Number(oldLimit)-1;
+  const pct=Math.max(RETRY_MIN_SHORT_STOP_PERCENT/100,Number.isFinite(old)?old:0);
+  let cents=Math.ceil(Math.round(Number(newLimit)*100*(1+pct)*1e6)/1e6);
+  if(cents<=Math.floor(Math.round(ask*100*1e6)/1e6))cents=Math.floor(Math.round(ask*100*1e6)/1e6)+1;
+  return (cents/100).toFixed(2);
+}
+// One uncached read of the live book for one symbol, or a plain-English reason
+// it cannot be used. Missing, crossed and stale quotes are all refused.
+async function readLiveQuoteNow(symbol){
+  let data;
+  try{data=await api('/api/quotes?symbols='+encodeURIComponent(symbol));}
+  catch(error){return {reason:`The live quote could not be read (${error.message||'request failed'}).`};}
+  if(!validTimestamp(data?.checkedAt)||!data.quotes||typeof data.quotes!=='object')return {reason:'The live quote response could not be verified.'};
+  const quote=data.quotes[symbol];
+  if(!quote||quote.status!=='available')return {reason:`No live quote is available for ${symbol} right now.`};
+  const bid=Number(quote.bid),ask=Number(quote.ask);
+  if(!displayAmount(quote.bid)||!displayAmount(quote.ask)||!(bid>0)||!(ask>0))return {reason:`The ${symbol} quote is missing a bid or ask.`};
+  if(ask<bid)return {reason:`The ${symbol} quote is crossed (bid ${usd(quote.bid)} above ask ${usd(quote.ask)}), so it cannot be used to price an order.`};
+  if(!validTimestamp(quote.observedAt))return {reason:`The ${symbol} quote has no valid timestamp.`};
+  const age=Date.parse(data.checkedAt)-Date.parse(quote.observedAt);
+  if(!(age>=-FUTURE_SKEW_MS)||age>QUOTE_MAX_AGE_MS)return {reason:`The ${symbol} quote is ${Math.round(age/60000)} minutes old, older than the ${QUOTE_MAX_AGE_MS/60000}-minute limit, so it cannot be used to price an order.`};
+  return {bid,ask,quote,data};
+}
+let retryInFlight=false;
+async function retryBlockedTrade(intent){
+  if(pairLegTag(intent)||pairIntent(intent))return;
+  if(retryInFlight)return;
+  if(!tradeAvailable()||state.busy||state.loading||state.authBusy){notify('The desk is busy refreshing. Try again in a moment.',true);return;}
   goTo('proposals');$('trade-ticket').open=true;
   if(tradeFields.some(field=>$('trade-'+field).value.trim())){notify('Your unsaved ticket is still here. Clear it before preparing a different order.',true);return;}
   const order=intent.payload.order,source=intent.payload.sources?.[0];
-  $('trade-symbol').value=order.symbol;$('trade-side').value=order.side;$('trade-qty').value=order.qty;
-  $('trade-limit').value=order.limitPrice;
-  $('trade-stop').value=['buy','short'].includes(order.side)?(intent.payload.protection?.stopPrice??''):'';
-  $('trade-analysis-reason').value=intent.payload.rationale??'';
-  $('trade-analysis-risk').value=intent.payload.risk??'';
-  if(source){$('trade-analysis-source-title').value=source.title??'';$('trade-analysis-source-url').value=source.url??'';}
-  $('trade-limit').focus();$('trade-limit').select?.();
-  renderTicketPreview();renderTicketQuote();
-  // "Retry with fresh data" refetched the quote and then copied the exact limit
-  // that had just been refused, so a PRICE_MOVED card failed again on every
-  // retry. Fresh data has to mean a fresh PRICE: repriced off the current book
-  // with the same margin a drafted card gets.
-  void (async()=>{
-    await loadQuotes();
-    const quote=state.quotes?.data?.quotes?.[order.symbol];
-    if(state.busy||state.loading||$('trade-symbol').value.trim().toUpperCase()!==order.symbol)return;
-    if(quote?.status!=='available'){
-      renderTicketQuote();
-      notify(`Fresh ${order.side} review prepared for ${order.qty} ${order.symbol}. No live quote is available right now, so the limit is still the one that was refused — set it against the market before creating the review.`,true);
-      return;
+  retryInFlight=true;
+  try{
+    notify('Reading the live quote…');
+    const live=await readLiveQuoteNow(order.symbol);
+    if(!state.auth?.authenticated)return;
+    if(live.reason){notify(`Retry not prepared: ${live.reason} Nothing was sent. Try again, or set a limit by hand.`,true);return;}
+    if(tradeFields.some(field=>$('trade-'+field).value.trim())){notify('Your ticket changed while the quote was read, so it was left alone. Nothing was sent.',true);return;}
+    const repriced=retryLimit(order.side,live.bid,live.ask);
+    if(!repriced){notify(`Retry not prepared: no usable ${buysShares(order.side)?'ask':'bid'} to price from. Nothing was sent.`,true);return;}
+    const oldStop=intent.payload.protection?.stopPrice;
+    let stop='',stopNote='';
+    if(order.side==='short'){
+      stop=Number.isFinite(Number(oldStop))&&Number(oldStop)>0?retryShortStop(order.limitPrice,oldStop,repriced,live.ask):retryShortStop(repriced,repriced,repriced,live.ask);
+      stopNote=` Your buy-stop was recomputed to ${usd(stop)}, at least 2% above the new limit and above the ask.`;
+    }else if(order.side==='buy'&&oldStop!==undefined){
+      stop=oldStop;
+      const value=Number(oldStop);
+      if(value>=live.bid||value>Number(repriced)*0.98)stopNote=` Your ${usd(oldStop)} stop is no longer below the bid and at least 2% below the new limit, so it must be lowered before this can be created.`;
     }
-    const repriced=bufferedLimit(order.side,Number(quote.bid),Number(quote.ask));
-    if(repriced)$('trade-limit').value=repriced;
-    renderTicketPreview();renderTicketQuote();
-    const stop=Number(intent.payload.protection?.stopPrice);
-    const stopStale=Number.isFinite(stop)&&stop>0&&(order.side==='buy'?stop>=Number(quote.bid):order.side==='short'?stop<=Number(quote.ask)||(repriced&&stop<Number(repriced)*1.02):false);
-    notify(`Fresh ${order.side} review prepared for ${order.qty} ${order.symbol}, repriced to ${usd(repriced??order.limitPrice)} off the current ${buysShares(order.side)?'ask':'bid'} ${usd(buysShares(order.side)?quote.ask:quote.bid)}.`
-      +(stopStale?(order.side==='short'?` Your ${usd(intent.payload.protection.stopPrice)} buy-stop is no longer at least 2% above the entry and above the ask, so it must be raised before this can be created.`:` Your ${usd(intent.payload.protection.stopPrice)} stop is no longer below the bid, so it must be lowered before this can be created.`):'')
-      +' Nothing has been sent, and the new card still needs your approval.',stopStale);
-  })();
+    $('trade-symbol').value=order.symbol;$('trade-side').value=order.side;$('trade-qty').value=order.qty;
+    $('trade-limit').value=repriced;$('trade-stop').value=stop;
+    $('trade-analysis-reason').value=intent.payload.rationale??'';
+    $('trade-analysis-risk').value=intent.payload.risk??'';
+    if(source){$('trade-analysis-source-title').value=source.title??'';$('trade-analysis-source-url').value=source.url??'';}
+    // Show the book this price came from, not whatever the display refresh last cached.
+    const shown={...(state.quotes?.data?.quotes??{}),[order.symbol]:live.quote};
+    const wanted=pendingQuoteSymbols();
+    state.quotes={key:wanted.join(','),requestedAt:wanted.every(name=>shown[name])?Date.now():0,data:{...live.data,quotes:shown}};
+    renderTicketPreview();renderTicketQuote();$('trade-limit').focus();$('trade-limit').select?.();
+    notify(`Fresh ${order.side} review prepared for ${order.qty} ${order.symbol}, repriced to ${usd(repriced)} off the live ${buysShares(order.side)?'ask':'bid'} ${usd(buysShares(order.side)?live.quote.ask:live.quote.bid)} read just now.`
+      +stopNote+' Nothing has been sent: create the review, then approve it with your normal tap.',Boolean(stopNote)&&order.side!=='short');
+  }finally{retryInFlight=false;}
 }
 function localPreflightRecord(intent) {
   // This held a third copy of the reason list, and a shorter one than the
@@ -2243,9 +2359,26 @@ function protectStatusText(intent,approved){
     REJECTED:'Alpaca rejected the stop. These shares are not protected by it.'
   }[child.state];
 }
+function pairStatusText(intent) {
+  const first = intent.payload.pair.kind === 'entry' ? 'short' : 'cover';
+  return {
+    PENDING: 'Awaiting your approval. No order has been sent.',
+    DECLINED: 'Declined. No order was sent.',
+    APPROVED: `Approved. The ${first} leg is sent first; the second leg follows only after it fully fills. See the two leg orders for their status.`,
+    SUBMITTING: 'Sending the first leg. Do not approve this again.',
+    UNKNOWN: 'Outcome unknown. Do not resubmit. Check Alpaca.',
+    ACKNOWLEDGED: 'Accepted by Alpaca. See the two leg orders for fills.',
+    PARTIALLY_FILLED: 'Partly filled. See the two leg orders for fills.',
+    FILLED: 'Both legs are done. See the two leg orders for fills.',
+    CANCELED: 'Canceled. See the two leg orders for what filled.',
+    EXPIRED: 'Expired before it was sent.',
+    REJECTED: 'Refused before anything was sent, or a leg was refused. See the leg orders.'
+  }[tradeStatus(intent)];
+}
 function tradeStatusText(intent) {
   const approved = savedApprovalTime(intent);
   if (protectIntent(intent)) return protectStatusText(intent, approved);
+  if (pairIntent(intent)) return pairStatusText(intent);
   if (localQuoteRejection(intent)) return approved
     ? 'You approved · Submission blocked. Trade Review blocked this order before submission. No order was sent to Alpaca.'
     : 'Blocked by Trade Review before submission. No order was sent to Alpaca.';
@@ -2427,7 +2560,7 @@ function protectCardView(intent){
   } else proof.append(element('p','','This older review has no account-context proof. It can be declined but cannot be approved.'));
   supporting.append(proof);aside.append(supporting);
   if(typeof intent.reason==='string'&&/^[A-Z_]{1,80}$/.test(intent.reason))
-    main.append(element('p','tiny-note',`Status reason: ${intent.reason.toLowerCase().replaceAll('_',' ')}.`));
+    main.append(element('p','tiny-note',`Status reason: ${reasonLabel(intent.reason)}${REFUSAL_TEXT[intent.reason]?'':'.'}`));
   main.append(element('p','tiny-note',`Status checked ${readableTime(intent.updatedAt)}${!state.ready||state.offline||state.tradeError?' · May be stale':''}`));
   if(pending){
     const expiry=element('div','proposal-expiry'),time=element('time');
@@ -2470,6 +2603,7 @@ function protectCardView(intent){
 }
 
 function tradeCard(intent) {
+  if (pairIntent(intent)) return pairCardView(intent);
   if (protectIntent(intent)) return protectCardView(intent);
   const order = intent.payload.order;
   const manual=intent.origin==='manual';
@@ -2492,6 +2626,7 @@ function tradeCard(intent) {
   main.append(chips);
   main.append(element('h3','trade-order-title',
     `${sideLabel(order.side)} ${order.qty} ${order.symbol} at ${usd(order.limitPrice)} or better`));
+  if (pairLegTag(intent)) main.append(pairLegBadge(intent));
   const approvedAt = savedApprovalTime(intent);
   if (approvedAt) main.append(element('p', 'tiny-note', `You approved ${readableTime(approvedAt)} (${approvedAt}).`));
   // The sizing line the mockup leads with: what it costs, what is left, and how
@@ -2558,7 +2693,7 @@ function tradeCard(intent) {
     detail(details,'Order terms','GTC resting limit · Regular session · Held across sessions');
     detail(details,'Proposed expiry',`${readableTime(intent.payload.restUntil)} (${intent.payload.restUntil})`);
     if(intent.restUntil)detail(details,'Approved expiry',`${readableTime(intent.restUntil)} (${intent.restUntil})`);
-  } else detail(details, 'Order terms', 'DAY limit · Regular session');
+  } else detail(details, 'Order terms', order.timeInForce === 'ioc' ? 'Immediate-or-cancel limit · Regular session · fills now or is cancelled' : 'DAY limit · Regular session');
   // What the order is worth, in the currency the owner actually thinks in. The
   // card stated a quantity and a limit and left the multiplication to them.
   const qty=Number(order.qty),limitPrice=Number(order.limitPrice);
@@ -2678,7 +2813,7 @@ function tradeCard(intent) {
       ? 'This card is closed. If you still want to consider this trade, request a new review with fresh quote data. It requires a separate approval and may still be blocked.'
       : 'Check the saved order status with Alpaca before taking another action.'));
   } else if (typeof intent.reason === 'string' && /^[A-Z_]{1,80}$/.test(intent.reason)) {
-    main.append(element('p', 'tiny-note', `Status reason: ${intent.reason.toLowerCase().replaceAll('_', ' ')}.`));
+    main.append(element('p', 'tiny-note', `Status reason: ${reasonLabel(intent.reason)}${REFUSAL_TEXT[intent.reason] ? '' : '.'}`));
     appendRefusalNumbers(main, intent);
   }
   main.append(element('p', 'tiny-note', `Status checked ${readableTime(intent.updatedAt)}${!state.ready || state.offline || state.tradeError ? ' · May be stale' : ''}`));
@@ -2719,11 +2854,14 @@ function tradeCard(intent) {
     add('reconcile','Check this order with Alpaca');
     if(['SUBMITTING','UNKNOWN'].includes(intent.state))add('confirm_not_submitted','Resolve only if submission never started');
     if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(intent.state))add('cancel','Request cancellation of the unfilled remainder');
-    if(localPreflightRecord(intent)){
+    // A pair leg is never retried on its own: a fresh single-order ticket would
+    // detach it from the pair's sequencing. Pair parents have their own view with
+    // no controls, so the reprice retry is unavailable for both.
+    if(localPreflightRecord(intent)&&!pairLegTag(intent)){
       const retry=element('button','button button-secondary','Retry with fresh data');
       retry.type='button';retry.dataset.intentId=intent.id;retry.dataset.retryBlocked='1';
       retry.disabled=!tradeAvailable()||state.busy||state.loading||state.authBusy;
-      retry.addEventListener('click',()=>retryBlockedTrade(intent));actions.append(retry);
+      retry.addEventListener('click',()=>void retryBlockedTrade(intent));actions.append(retry);
     }
     const audit=state.orderAudits?.[intent.id];
     if(audit?.discrepancy){
@@ -2770,12 +2908,94 @@ function elapsedLabel(value){
   if(!validTimestamp(value))return 'Unknown';const seconds=Math.floor((Date.now()-Date.parse(value))/1000);if(seconds<0)return 'Unknown';
   if(seconds<60)return 'Less than a minute';if(seconds<3600)return `${Math.floor(seconds/60)} min`;if(seconds<86400)return `${Math.floor(seconds/3600)} hr`;return `${Math.floor(seconds/86400)} days`;
 }
+// "Pair leg 1/2 of XOM-CVX". The child carries only the parent's id, so the
+// watchlist name is read from the parent card when it is loaded.
+function pairLegText(intent){
+  const tag=pairLegTag(intent),parent=(state.intents??[]).find(item=>item.id===tag.pairId&&pairIntent(item));
+  return `Pair leg ${tag.leg}/2${parent?` of ${parent.payload.pair.watchlistId}`:''}`;
+}
+function pairLegBadge(intent){return element('p','pair-leg-tag',pairLegText(intent));}
+function pairLegLine(leg){
+  const o=leg.order,verb=sideLabel(o.side);
+  return `${verb} ${o.qty} ${o.symbol} @ ${usd(o.limitPrice)} or better${o.timeInForce==='ioc'?' (fill now or cancel)':''}${leg.protection?` (stop ${usd(leg.protection.stopPrice)})`:''}`;
+}
+// Every string from the payload goes in through textContent (element()), never
+// markup: the rationale and symbols are untrusted text.
+function pairCardView(intent){
+  const pair=intent.payload.pair,[leg1,leg2]=pair.legs,entering=pair.kind==='entry';
+  const card=element('article','proposal trade-card pair-card'+(intent.id===requestedTradeId?' highlight':''));
+  card.id=`trade-${intent.id}`;card.setAttribute('tabindex','-1');
+  const grid=element('div','trade-card-grid'),main=element('div','trade-order'),aside=element('aside','trade-case');
+  if(tradeStatus(intent)==='PENDING')card.className+=' is-pending';
+  const top=element('div','proposal-top');
+  top.append(element('span','proposal-label live-label','LIVE ACCOUNT · REAL ORDERS'),element('span','status',tradeStatus(intent).replaceAll('_',' ')));
+  main.append(top);
+  const head=element('div','trade-chips');
+  head.append(element('span','pair-badge',entering?'Open':'Close'));
+  main.append(head);
+  main.append(element('h3','trade-order-title',`Pair trade: ${leg1.order.symbol} / ${leg2.order.symbol}`));
+  const approvedAt=savedApprovalTime(intent);
+  if(approvedAt)main.append(element('p','tiny-note',`You approved ${readableTime(approvedAt)} (${approvedAt}).`));
+  const legs=element('ol','pair-legs');
+  for(const leg of [leg1,leg2])legs.append(element('li','pair-leg-line',pairLegLine(leg)));
+  main.append(legs);
+  const gross=pair.legs.reduce((sum,leg)=>sum+Number(leg.order.qty)*Number(leg.order.limitPrice),0);
+  if(Number.isFinite(gross)&&gross>0)main.append(element('p','trade-sizing',`Total gross about ${usdTotal(gross.toFixed(2))} across both legs.`));
+  if(pair.signal)main.append(element('p','pair-signal',`z-score ${pair.signal.z}. ${zMeaning(pair.signal.z)}.`));
+  if(entering)main.append(element('p','pair-hold','Expected hold: usually 1–4 weeks, closed by 20 trading days.'));
+  main.append(element('p','proposal-disclaimer',`One tap approves both legs. The first leg fills now or is cancelled; the ${entering?'buy':'sell'} is sent only after it fully fills (within 10 minutes of your approval).`));
+  if(state.pairProgress?.[intent.id])main.append(element('p','tiny-note pair-progress',state.pairProgress[intent.id]));
+  aside.append(reviewText('Claude’s case',intent.payload.rationale));
+  aside.append(reviewText('What would make this wrong',intent.payload.risk,true));
+  const supporting=element('details','trade-supporting');
+  supporting.append(element('summary','','Sources and checks'));
+  const sources=element('ul','research-sources');
+  for(const source of intent.payload.sources){
+    const row=element('li'),link=element('a','',source.title);
+    link.href=safeSourceURL(source.url);link.target='_blank';link.rel='noopener noreferrer';
+    row.append(link,element('span','source-published',source.publishedAt?`Publication time supplied, unverified: ${readableTime(source.publishedAt)}`:'Publication time not supplied.'));
+    sources.append(row);
+  }
+  supporting.append(element('h4','research-sources-heading','Sources'),sources);
+  const proof=element('div','trade-evidence');
+  if(validTradeEvidence(intent.evidence)){
+    proof.append(element('p','',`Account context checked ${readableTime(intent.evidence.issuedAt)} (${intent.evidence.issuedAt}).`));
+    proof.append(element('p','tiny-note',`Review deadline ${readableTime(tradeDeadline(intent))} (${tradeDeadline(intent)}). Broker and risk checks run again on approval.`));
+    if(intent.state==='PENDING'&&!currentTradeEvidence(intent))proof.append(element('p','tiny-note','Current account context could not be verified for this card. Approval is unavailable.'));
+  } else proof.append(element('p','','This older review has no account-context proof. It can be declined but cannot be approved.'));
+  supporting.append(proof);aside.append(supporting);
+  main.append(element('p','trade-result',tradeStatusText(intent)));
+  if(typeof intent.reason==='string'&&/^[A-Z_]{1,80}$/.test(intent.reason))
+    main.append(element('p','tiny-note',`Status reason: ${reasonLabel(intent.reason)}${REFUSAL_TEXT[intent.reason]?'':'.'}`));
+  main.append(element('p','tiny-note',`Status checked ${readableTime(intent.updatedAt)}${!state.ready||state.offline||state.tradeError?' · May be stale':''}`));
+  if(tradeStatus(intent)==='PENDING'){
+    const expiry=element('div','proposal-expiry');
+    const time=element('time');time.dateTime=tradeDeadline(intent);time.dataset.tradeExpires=tradeDeadline(intent);
+    expiry.append(element('span','','Approval window'),time);main.append(expiry);
+    const blockedNote=element('p','tiny-note approve-blocked');
+    blockedNote.dataset.intentId=intent.id;
+    applyApproveBlockReason(blockedNote,intent);
+    main.append(blockedNote);
+    const actions=element('div','trade-actions');
+    for(const [decision,label] of [['decline','Decline'],['approve','Approve both legs']]){
+      const button=element('button','button '+(decision==='approve'?'button-primary':'button-secondary'),label);
+      button.type='button';button.dataset.intentId=intent.id;button.dataset.decision=decision;button.dataset.label=label;
+      button.addEventListener('click',()=>void decideTrade(intent,decision));actions.append(button);
+    }
+    main.append(actions);
+  }
+  grid.append(main,aside);card.append(grid);
+  return card;
+}
+
 function tradeHistory(intent){
   const row=element('details','trade-history');row.id=`trade-${intent.id}`;row.open=intent.id===requestedTradeId;
   const summary=element('summary','trade-history-summary'),order=intent.payload.order;
-  summary.append(element('span','history-symbol',protectIntent(intent)
+  summary.append(element('span','history-symbol',pairIntent(intent)
+    ?`Pair trade · ${intent.payload.pair.legs.map(leg=>leg.order.symbol).join(' / ')}`
+    :protectIntent(intent)
     ?`${intent.payload.protect.symbol} · Protect ${intent.payload.protect.qty}`
-    :`${order.symbol} · ${sideLabel(order.side)} ${order.qty}`),element('span','status',localQuoteRejection(intent)?'SUBMISSION BLOCKED':tradeStatus(intent).replaceAll('_',' ')));
+    :`${order.symbol} · ${sideLabel(order.side)} ${order.qty}${pairLegTag(intent)?` · ${pairLegText(intent)}`:''}`),element('span','status',localQuoteRejection(intent)?'SUBMISSION BLOCKED':tradeStatus(intent).replaceAll('_',' ')));
   const metrics=element('dl','history-metrics'),v=validValuation(intent.valuation)?intent.valuation:null;
   if(intent.filledQty>0){
     detail(metrics,'Fill price',usd(v?.fillAveragePrice??intent.filledAveragePrice??null));detail(metrics,'Current price',usd(v?.currentPrice??null));
@@ -2951,6 +3171,37 @@ async function createTrade() {
   else if (!$('error').hidden) $('error').focus();
 }
 
+// Approving a pair only records it. The server sends the short (first leg) when this asks it to advance, then the
+// buy (second leg) once the short has filled in full. This asks every few seconds, starting at once, for at most
+// 90 s or until the pair leaves OPENING/CLOSING; if the app is closed the server's minute cron advances the pair.
+// The endpoint only sends a leg the owner already approved, after the same server checks, so polling confers no authority.
+const PAIR_POLL_MS = 3000, PAIR_POLL_LIMIT_MS = 90000;
+function pairProgressText(pair, action) {
+  if (!pair || ['ORPHAN_SHORT', 'DRIFT'].includes(pair.state) || pair.reason) return 'Pair needs attention';
+  if (pair.state === 'OPEN') return 'Short filled, buy sent';
+  if (pair.state === 'CLOSED') return 'Pair closed';
+  if (pair.shortFilledQty !== '0' || action === 'LEG2_PENDING') return 'Short filled, buy sent';
+  return action === undefined || action === 'LEG1_PENDING' ? 'Sending short\u2026' : 'Waiting for short fill';
+}
+async function watchPair(intentId, pair) {
+  const started = Date.now();
+  state.pairProgress = {...(state.pairProgress ?? {}), [intentId]: pairProgressText(pair)};
+  renderTrades();
+  let first = true;
+  while (Date.now() - started < PAIR_POLL_LIMIT_MS && ['OPENING', 'CLOSING'].includes(pair?.state) && state.auth?.authenticated) {
+    if (!first) await new Promise(resolve => setTimeout(resolve, PAIR_POLL_MS));
+    first = false;
+    try {
+      const result = await api(`/api/pairs/${encodeURIComponent(pair.id)}/advance`, {});
+      if (!result || typeof result.pair?.id !== 'string' || result.pair.id !== pair.id) break;
+      pair = result.pair;
+      state.pairProgress = {...state.pairProgress, [intentId]: pairProgressText(pair, result.action)};
+      renderTrades();
+    } catch { state.pairProgress = {...state.pairProgress, [intentId]: 'Pair needs attention'}; renderTrades(); return; }
+  }
+  if (['OPENING', 'CLOSING'].includes(pair?.state)) { state.pairProgress = {...state.pairProgress, [intentId]: 'Pair needs attention'}; renderTrades(); }
+}
+
 async function decideTrade(intent, decision) {
   if (!tradeAvailable() || state.busy || state.loading || state.authBusy || !['approve', 'decline'].includes(decision) || tradeStatus(intent) !== 'PENDING') return;
   const current = state.intents.find(item => item.id === intent.id);
@@ -2975,6 +3226,7 @@ async function decideTrade(intent, decision) {
       state.trading = result.trading;
       state.intents = state.intents.map(item => item.id === intent.id ? result.intent : item);
       notify(tradeStatusText(result.intent));
+      if (decision === 'approve' && pairIntent(intent) && typeof result.pair?.id === 'string' && uuid.test(result.pair.id)) void watchPair(intent.id, result.pair);
     } catch { state.deciding = null; throw new Error('The trade decision could not be confirmed. Refresh to check the saved order status before taking another action. Do not resubmit an uncertain order.'); }
   });
   } finally { state.deciding = null; }
@@ -3227,6 +3479,12 @@ function renderHeroChart(){
 function needsYouItems(){
   const items=[],day=86400000,now=Date.now();
   for(const intent of state.intents??[]){
+    if(pairIntent(intent)&&tradeStatus(intent)==='PENDING'){
+      const [a,b]=intent.payload.pair.legs;
+      items.push({kind:'decision',id:intent.id,side:a.order.side,expiresAt:intent.expiresAt,
+        title:`Pair trade: ${a.order.symbol} / ${b.order.symbol}`,detail:`${sideLabel(a.order.side)} ${a.order.qty} ${a.order.symbol}, ${sideLabel(b.order.side).toLowerCase()} ${b.order.qty} ${b.order.symbol}`});
+      continue;
+    }
     const order=intent.payload?.order;
     if(!order||tradeStatus(intent)!=='PENDING')continue;
     items.push({kind:'decision',id:intent.id,side:order.side,expiresAt:intent.expiresAt,
@@ -3244,7 +3502,7 @@ function needsYouItems(){
     if(!validTimestamp(intent.updatedAt)||now-Date.parse(intent.updatedAt)>day)continue;
     items.push({kind:'alert',tone:'warn',
       title:`${sideLabel(order.side)} ${order.symbol} was refused before it was sent`,
-      detail:`${intent.reason}. Nothing reached Alpaca and no shares moved.`,
+      detail:`${REFUSAL_TEXT[intent.reason]??intent.reason+'.'} Nothing reached Alpaca and no shares moved.`,
       action:{label:'See the card',proposal:intent.id}});
   }
   for(const row of recentFills().filter(row=>row.kind==='stop'&&now-Date.parse(row.at)<=7*day).slice(0,3))
@@ -3421,7 +3679,7 @@ async function overrideProtectionBlock(){
 // were pricing from a number they could not see, and the server requires the
 // limit to be marketable at that instant: a buy needs ask <= limit, a sell
 // needs bid >= limit. Every refusal today came from that gap.
-const LIMIT_BUFFER_PERCENT=0.50;
+const LIMIT_BUFFER_PERCENT=1.00;
 function bufferedLimit(side,bid,ask){
   const touch=buysShares(side)?ask:bid;
   if(!Number.isFinite(touch)||touch<=0)return null;

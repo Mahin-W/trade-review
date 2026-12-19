@@ -32,7 +32,7 @@ test('shared quote eligibility refuses a crossed book, not a merely wide one, an
  // Freshness is untouched by any of this.
  assert.doesNotThrow(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-10000)},now));
  assert.doesNotThrow(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-600000)},now));
- assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-900001)},now),error=>error.code==='STALE_DATA');
+ assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-1800001)},now),error=>error.code==='STALE_DATA');
  assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-86400000)},now),error=>error.code==='STALE_DATA');
  assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now+2001)},now),error=>error.code==='STALE_DATA');
 });
@@ -41,7 +41,7 @@ test('the observed HPE quote passes spread eligibility without relaxing its exac
  assert.doesNotThrow(()=>risk.validateLiveQuote(f.snapshot.quote,now));assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
  f.intent.payload.order.limitPrice='46.08';assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PRICE_MOVED');
  f.intent.payload.order.limitPrice='46.56';assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
- f.intent.payload.order.limitPrice='46.09';f.snapshot.quote.t=iso(now-900001);assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='STALE_DATA');
+ f.intent.payload.order.limitPrice='46.09';f.snapshot.quote.t=iso(now-1800001);assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='STALE_DATA');
 });
 test('favorable quote moves preserve exact limits while worse prices and crossed protective triggers are blocked',()=>{
  assert.equal(typeof risk.validateLiveOrderQuote,'function');
@@ -62,7 +62,7 @@ test('favorable quote moves preserve exact limits while worse prices and crossed
  assert.throws(()=>risk.validateLiveOrderQuote(buy.intent.payload,buy.snapshot.quote,now),error=>error.code==='PROTECTION_PRICE');
  assert.throws(()=>risk.validateLiveSnapshot(buy),error=>error.code==='PROTECTION_PRICE');
  buy.snapshot.quote={bp:95.01,ap:95.02,t:iso(now)};assert.doesNotThrow(()=>risk.validateLiveOrderQuote(buy.intent.payload,buy.snapshot.quote,now));
- buy.snapshot.quote.t=iso(now-900001);assert.throws(()=>risk.validateLiveOrderQuote(buy.intent.payload,buy.snapshot.quote,now),error=>error.code==='STALE_DATA');
+ buy.snapshot.quote.t=iso(now-1800001);assert.throws(()=>risk.validateLiveOrderQuote(buy.intent.payload,buy.snapshot.quote,now),error=>error.code==='STALE_DATA');
 });
 test('fractional sales respect account permission without disabling whole-share orders',()=>{
  const sale=()=>{const f=fixture();f.intent.payload.order={...f.intent.payload.order,side:'sell',qty:'0.4',limitPrice:'99.99'};delete f.intent.payload.protection;f.snapshot.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];return f;};
@@ -100,7 +100,7 @@ test('present configuration restriction flags must be booleans while absence sta
  }
 });
 test('margin settings, missing settled capacity, stale quotes and nonfractionable assets reject',()=>{
- for(const change of [f=>f.snapshot.configuration.max_margin_multiplier='4',f=>delete f.snapshot.account.non_marginable_buying_power,f=>f.snapshot.quote.t=iso(now-900001),f=>{f.snapshot.asset.fractionable=false;f.intent.payload.order.qty='0.4';},f=>f.snapshot.account.cash='-1']){
+ for(const change of [f=>f.snapshot.configuration.max_margin_multiplier='4',f=>delete f.snapshot.account.non_marginable_buying_power,f=>f.snapshot.quote.t=iso(now-1800001),f=>{f.snapshot.asset.fractionable=false;f.intent.payload.order.qty='0.4';},f=>f.snapshot.account.cash='-1']){
   const f=fixture();change(f);assert.throws(()=>risk.validateLiveSnapshot(f));
  }
 });
@@ -189,8 +189,8 @@ test('the allowance is a flat150% for full and early sessions and never exceeds 
   assert.doesNotThrow(()=>risk.validateLiveSnapshot(timed(time,{close,qty:'2',spent:14800})));
   assert.throws(()=>risk.validateLiveSnapshot(timed(time,{close,qty:'2',spent:14800.01})),e=>e.code==='TURNOVER_LIMIT');
  }
- // The 150% cap still exhausts, and the window still shuts 30 minutes early.
- for(const [time,close] of [['2026-11-16T20:29:59Z','2026-11-16T21:00:00Z'],['2026-11-16T17:29:59Z','2026-11-16T18:00:00Z']]){
+ // The 150% cap still exhausts, and the window shuts 15 minutes early (was 30 until 2026-12-18).
+ for(const [time,close] of [['2026-11-16T20:44:59Z','2026-11-16T21:00:00Z'],['2026-11-16T17:44:59Z','2026-11-16T18:00:00Z']]){
   const f=timed(time,{close}),a=risk.livePacingAllowance({equity:10000,referenceEquity:10000,spent:15000,clock:f.snapshot.clock,now:f.now});
   assert.equal(a.released,15000);assert.equal(a.remaining,0);assert.throws(()=>risk.validateLiveSnapshot({...f,snapshot:{...f.snapshot,pacing:{...f.snapshot.pacing,spent:15000}}}),e=>e.code==='TURNOVER_LIMIT');
   f.now+=1000;f.snapshot.capturedAt=f.snapshot.clock.timestamp=f.snapshot.quote.t=iso(f.now);
@@ -233,10 +233,10 @@ test('quote freshness is minutes while account and clock freshness stay seconds'
  // A reviewed DAY limit order caps its own execution price, so a minutes-old IEX
  // quote cannot fill worse than approved. A stale ACCOUNT snapshot can
  // double-spend cash, so that budget is intentionally unchanged.
- assert.equal(risk.LIVE_POLICY.quoteMaxAgeMilliseconds,900000);
+ assert.equal(risk.LIVE_POLICY.quoteMaxAgeMilliseconds,1800000);
  assert.equal(risk.LIVE_POLICY.systemMaxAgeMilliseconds,10000);
- for(const age of [0,60000,600000,900000])assert.doesNotThrow(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-age)},now),`quote age ${age} should pass`);
- for(const age of [900001,3600000,86400000])assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-age)},now),error=>error.code==='STALE_DATA',`quote age ${age} should fail`);
+ for(const age of [0,60000,600000,1800000])assert.doesNotThrow(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-age)},now),`quote age ${age} should pass`);
+ for(const age of [1800001,3600000,86400000])assert.throws(()=>risk.validateLiveQuote({bp:99.99,ap:100,t:iso(now-age)},now),error=>error.code==='STALE_DATA',`quote age ${age} should fail`);
  const stale=fixture();stale.snapshot.capturedAt=iso(now-10001);
  assert.throws(()=>risk.validateLiveSnapshot(stale),error=>error.code==='STALE_DATA');
  const staleClock=fixture();staleClock.snapshot.clock={...staleClock.snapshot.clock,timestamp:iso(now-10001)};
@@ -294,6 +294,19 @@ test('the dust allowance survives where it still means something: a stop with no
  // the wider cap and 1% refuses it again.
  assert.throws(()=>risk.validateLiveProtectQuote(card({qty:'1'}),{bp:70,ap:100,t:iso(now)},now),
   e=>e.code==='WIDE_QUOTE');
+});
+// Owner, 2026-12-18: a stop over shares already held tolerates a 2% book (was 1%);
+// an order that must fill now stays at 1%, and a crossed book is refused either way.
+test('a protect card accepts a spread up to 2% of the midpoint, refuses more, and still refuses a crossed book',()=>{
+ const card={protect:{symbol:'AAPL',qty:'6',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false},
+  rationale:'x',risk:'y',sources:[{title:'Fixture',url:'https://www.sec.gov/'}]};
+ const spread=(bid,ask)=>(ask-bid)/((ask+bid)/2)*100;
+ assert.ok(spread(99,100.9)>1&&spread(99,100.9)<2);
+ assert.doesNotThrow(()=>risk.validateLiveProtectQuote(card,{bp:99,ap:100.9,t:iso(now)},now),'1.9% is now fine for a stop');
+ assert.ok(spread(98,100.5)>2);
+ assert.throws(()=>risk.validateLiveProtectQuote(card,{bp:98,ap:100.5,t:iso(now)},now),e=>e.code==='WIDE_QUOTE');
+ assert.throws(()=>risk.validateLiveProtectQuote(card,{bp:100,ap:99,t:iso(now)},now),e=>e.code==='WIDE_QUOTE','crossed');
+ assert.equal(risk.LIVE_POLICY.maxQuoteSpreadPercent,1,'orders keep the 1% spread cap');
 });
 test('the real ILMN book that once blocked three exits now blocks nothing',()=>{
  // Real numbers from 2026-11-25: bid 199.73 / ask 212.76, a 6.32% IEX spread,

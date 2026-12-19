@@ -21,7 +21,8 @@ test('values both sides depend on live only in the shared contract',()=>{
  ];
  // Numeric budgets are checked only in the modules that implement the contract.
  const numeric=[
-  [/\b900000\b/,'the quote freshness budget'],
+  [/\b900000\b/,'the legacy quote freshness budget'],
+  [/\b1800000\b/,'the quote freshness budget'],
   [/\b604800000\b/,'the daily baseline lookback'],
   [/window===120000|=== *issued\+120000|\[120000,600000\]/,'the context creation window'],
   [/duration===900000|\[900000,1800000,3600000\]/,'the supported review durations']
@@ -35,6 +36,15 @@ test('values both sides depend on live only in the shared contract',()=>{
  }
 });
 
+test('the 90-minute review lifetime and every legacy deadline are supported, and nothing in between',() => {
+ assert.equal(contract.LIVE_REVIEW_MILLISECONDS,5400000);
+ assert.deepEqual([...contract.SUPPORTED_REVIEW_DURATIONS],[900000,1800000,3600000,5400000]);
+ for(const ms of [900000,1800000,3600000,5400000])assert.equal(contract.supportedLiveReviewDuration(ms),true,String(ms));
+ for(const ms of [0,600000,4500000,5400001,7200000])assert.equal(contract.supportedLiveReviewDuration(ms),false,String(ms));
+ assert.equal(contract.QUOTE_MAX_AGE_MS,1800000,'quote freshness is 30 minutes');
+ assert.equal(contract.SYSTEM_MAX_AGE_MS,10000,'account and clock freshness stay at 10 seconds');
+ assert.ok(contract.PREFLIGHT_REJECTIONS.includes('PAIR_EXIT_STOP_LIVE'));
+});
 test('the contract stays internally consistent', () => {
  assert.ok(contract.SUPPORTED_CREATE_WINDOWS.includes(contract.CREATE_WINDOW_MILLISECONDS));
  assert.ok(contract.SUPPORTED_REVIEW_DURATIONS.includes(contract.LIVE_REVIEW_MILLISECONDS));

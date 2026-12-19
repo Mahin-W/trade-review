@@ -24,6 +24,13 @@ export class LiveExecutionError extends Error {
     this.name = 'LiveExecutionError'; this.code = code; this.status = code === 'INVALID_CONFIG' || code === 'JOURNAL_UNAVAILABLE' ? 503 : 409;
   }
 }
+// Approval to dispatch: 300 s (owner decision 2026-12-18; was 60 s). Must equal
+// TRADE_INTENT_LIMITS.claimMilliseconds, which the claim and dispatch SQL use;
+// tests/pair-store-window.test.mjs fails if either drifts.
+const APPROVAL_WINDOW_MS = 300000;
+// Pair leg 2, measured from the PARENT approval (was 300 s; now 600 s). Must
+// equal TRADE_INTENT_LIMITS.pairLeg2ClaimMilliseconds.
+const PAIR_LEG2_WINDOW_MS = 600000;
 const requireThat = (condition, code) => { if (!condition) throw new LiveExecutionError(code); };
 const safeReason = (error, fallback) => typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code) ? error.code : fallback;
 function timestamp(value) {
@@ -78,7 +85,7 @@ function outcome(order, intent, clientOrderId) {
  * A validator must independently check account/market/asset/risk evidence and
  * reject unavailable evidence. It cannot resize or alter a reviewed proposal.
  */
-export function createLiveExecutionEngine({ store, broker, accountId, policyVersion, validateSnapshot, protectionRequired = true, now = Date.now }) {
+export function createLiveExecutionEngine({ store, broker, accountId, policyVersion, validateSnapshot, protectionRequired = true, now = Date.now, pairLegCheck }) {
   requireThat(store && ['getIntent', 'claimIntent', 'finishIntent'].every(name => typeof store[name] === 'function') &&
     broker && ['snapshot', 'submitLimitOrder', 'getOrderByClientId'].every(name => typeof broker[name] === 'function') &&
     typeof accountId === 'string' && accountId.length > 0 && typeof policyVersion === 'string' && policyVersion.length > 0 &&
@@ -114,7 +121,30 @@ export function createLiveExecutionEngine({ store, broker, accountId, policyVers
     try{validateProtectivePlan(intent.payload,{required:protectionRequired});}catch{throw new LiveExecutionError('PROTECTION_REQUIRED');}
     requireThat(intent.policyVersion === policyVersion, 'POLICY_CHANGED');
     const current = clock(), approved = timestamp(intent.approval.approvedAt);
-    requireThat(approved <= current && current - approved <= 60000 && current < timestamp(intent.expiresAt), 'APPROVAL_EXPIRED');
+    // A pair leg is never judged on its own. Its parent card is what the owner
+    // approved, and leg 2 may only follow a FULLY filled leg 1. The injected
+    // hook owns that D1 lookup; here any doubt at all refuses (fail closed).
+    let approvalLimit = approved + APPROVAL_WINDOW_MS;
+    if (intent.payload?.pairLeg !== undefined) {
+      const leg = intent.payload.pairLeg?.leg;
+      requireThat(typeof pairLegCheck === 'function' && (leg === 1 || leg === 2), 'PAIR_UNVERIFIED');
+      let verdict;
+      try { verdict = await pairLegCheck(structuredClone(intent)); }
+      catch (error) { throw new LiveExecutionError(typeof error?.code === 'string' && /^PAIR_[A-Z0-9_]+$/.test(error.code) ? error.code : 'PAIR_UNVERIFIED'); }
+      requireThat(verdict && verdict.ok === true, 'PAIR_UNVERIFIED');
+      let parentApproved;
+      try { parentApproved = typeof verdict.parentApprovedAt === 'string' ? timestamp(verdict.parentApprovedAt) : verdict.parentApprovedAt; }
+      catch { throw new LiveExecutionError('PAIR_UNVERIFIED'); }
+      requireThat(Number.isSafeInteger(parentApproved) && parentApproved >= 0, 'PAIR_UNVERIFIED');
+      if (leg === 1) requireThat(parentApproved === approved, 'PAIR_PARENT_MISMATCH');
+      else {
+        // Leg 2 gets a bounded ten minutes from the PARENT approval, and its
+        // own approval must be that same instant, so it cannot be re-dated.
+        requireThat(parentApproved === approved, 'APPROVAL_EXPIRED');
+        approvalLimit = parentApproved + PAIR_LEG2_WINDOW_MS;
+      }
+    }
+    requireThat(approved <= current && current <= approvalLimit && current < timestamp(intent.expiresAt), 'APPROVAL_EXPIRED');
     if (isRestingOrder(intent.payload)) {
       requireThat(intent.resting === true && typeof intent.restUntil === 'string' &&
         intent.restUntil === intent.approval.restUntil, 'RESTING_EXPIRY_UNVERIFIED');
@@ -122,6 +152,7 @@ export function createLiveExecutionEngine({ store, broker, accountId, policyVers
     } else requireThat(intent.resting !== true && intent.restUntil == null && intent.approval.restUntil === undefined, 'RESTING_EXPIRY_UNVERIFIED');
     try {validateContextEvidence(intent.evidence,{symbol:intent.payload.order.symbol,now:current});}
     catch {throw new LiveExecutionError('CONTEXT_EXPIRED');}
+    return approvalLimit;
   }
   async function save(id, patch) {
     try { return await store.finishIntent(id, { ...patch, updatedAt: new Date(clock()).toISOString() }); }
@@ -168,12 +199,12 @@ export function createLiveExecutionEngine({ store, broker, accountId, policyVers
         // state must be reconciled; it cannot authorize a fresh POST.
         const current = await read(id);
         if (current.state !== 'SUBMITTING' || current.clientOrderId !== clientOrderId) return current;
-        await freshApproval(current);
+        const approvalLimit = await freshApproval(current);
         if(!await store.markDispatchStarted(id,{payloadHash:current.payloadHash,now:clock()}))return read(id);
         // No awaited work may occur between this final deadline check and the
         // one permitted POST. Journal/crypto latency cannot age validated data.
         requireThat(Number.isSafeInteger(validation?.validUntil),'STALE_DATA');
-        const deadline=Math.min(validation.validUntil,Date.parse(current.evidence.validUntil),timestamp(current.expiresAt),timestamp(current.approval.approvedAt)+60000);
+        const deadline=Math.min(validation.validUntil,Date.parse(current.evidence.validUntil),timestamp(current.expiresAt),approvalLimit);
         requireThat(Number.isSafeInteger(deadline)&&clock()<deadline,'STALE_DATA');
       } catch (error) {
         const current = await read(id);

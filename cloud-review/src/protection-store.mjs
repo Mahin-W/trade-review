@@ -78,7 +78,7 @@ function protectedBuy(item){
 function protectedShort(item){
   const o=item?.payload?.order,p=item?.payload?.protection;
   if(item?.mode!=='live'||o?.side!=='short'||!p)return false;
-  if(!/^[1-9]\d{0,8}$/.test(o.qty)||!/^[A-Z][A-Z0-9.-]{0,14}$/.test(o.symbol)||o.timeInForce!=='day'
+  if(!/^[1-9]\d{0,8}$/.test(o.qty)||!/^[A-Z][A-Z0-9.-]{0,14}$/.test(o.symbol)||!(o.timeInForce==='day'||(o.timeInForce==='ioc'&&item.payload.pairLeg?.leg===1))
     ||Object.keys(p).length!==4||p.type!=='stop'||p.timeInForce!=='gtc'||p.extendedHours!==false)return false;
   try{
     const stop=decimal(p.stopPrice,4),limit=decimal(o.limitPrice,4);

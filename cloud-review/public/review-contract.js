@@ -10,7 +10,7 @@
 // Quote freshness. Alpaca's free feed is IEX, a single exchange, so a thinner
 // name's last quote is routinely minutes old. A reviewed order is a DAY LIMIT
 // order, so the approved limit price caps execution, not the quote's age.
-export const QUOTE_MAX_AGE_MS = 900000;      // 15 minutes
+export const QUOTE_MAX_AGE_MS = 1800000;     // 30 minutes (owner decision 2026-12-18; was 15)
 // Account snapshot, market clock and risk-check timestamps are fetched at
 // approval time and must be current: stale account data can double-spend cash.
 export const SYSTEM_MAX_AGE_MS = 10000;      // 10 seconds
@@ -24,8 +24,10 @@ export const SUPPORTED_CREATE_WINDOWS = Object.freeze([120000, CREATE_WINDOW_MIL
 export const supportedCreateWindow = window => SUPPORTED_CREATE_WINDOWS.includes(window);
 
 // How long the owner has to review a card.
-export const LIVE_REVIEW_MILLISECONDS = 3600000;
-export const SUPPORTED_REVIEW_DURATIONS = Object.freeze([900000, 1800000, LIVE_REVIEW_MILLISECONDS]);
+// 90 minutes since 2026-12-18. The earlier 15, 30 and 60 minute deadlines stay
+// supported because saved cards and proofs keep the deadline they were made with.
+export const LIVE_REVIEW_MILLISECONDS = 5400000;
+export const SUPPORTED_REVIEW_DURATIONS = Object.freeze([900000, 1800000, 3600000, LIVE_REVIEW_MILLISECONDS]);
 export const supportedLiveReviewDuration = duration => SUPPORTED_REVIEW_DURATIONS.includes(duration);
 
 // Display history ranges, and the bar timeframe each one resolves to. The
@@ -119,7 +121,15 @@ export const PREFLIGHT_REJECTIONS = Object.freeze([
   'OWNER_PAUSED','EXECUTION_DISCREPANCY','RECONCILIATION_STALE','RESTING_POOL_INCONSISTENT',
   'PACING_HISTORY_INCOMPLETE','PACING_HISTORY_INVALID','PACING_HISTORY_UNVERIFIED',
   // freshApproval in live-execution.mjs re-runs after the claim, before the POST.
-  'APPROVAL_EXPIRED','CONTEXT_EXPIRED']);
+  'APPROVAL_EXPIRED','CONTEXT_EXPIRED',
+  // Pair-leg sequencing, decided in freshApproval via the injected pairLegCheck
+  // hook before the POST: no hook, an unfilled/partly filled leg 1, or a child
+  // that does not trace to the owner's approved parent card.
+  'PAIR_UNVERIFIED','PAIR_LEG1_UNFILLED','PAIR_LEG1_INCOMPLETE','PAIR_PARENT_MISMATCH','PAIR_STOP_PENDING',
+  // A pair exit is refused while the short's protective stop is still live.
+  'PAIR_EXIT_STOP_LIVE',
+  // Allocation limits decided in validateLiveSnapshot before the POST.
+  'SWING_LIMIT','PAIR_SLEEVE_LIMIT','PAIR_SYMBOL','PAIR_SYMBOL_HELD']);
 // A refusal that provably never reached the broker: a pre-POST reason AND no
 // trace of a dispatch or a fill. Both halves are required. The browser kept a
 // looser copy of the structural half as well; this is the one definition.
