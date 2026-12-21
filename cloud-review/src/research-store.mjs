@@ -151,12 +151,17 @@ export async function listResearch(db, owner, now = Date.now()) {
     // hash or MCP receipt. Source truth remains model-reported, not verified.
     let coverage;
     try{coverage=JSON.parse(row.run_coverage);}catch{throw new ReviewError(503,'Research source coverage is unavailable.');}
-    if(!Array.isArray(coverage?.sources)||coverage.sources.length<1||coverage.sources.length>5||
-      !Number.isInteger(coverage.unavailableSources)||coverage.unavailableSources<0||coverage.unavailableSources>8||
-      !Number.isInteger(coverage.sourceOpens)||coverage.sourceOpens<coverage.sources.length+coverage.unavailableSources||coverage.sourceOpens>8){
+    // These bounds are the ones research-runs.mjs ENFORCES when it saves
+    // coverage (sources 1..12, counts whole and <=1000). Overruns of the soft
+    // search/open budgets are recorded, not punished, so older or busier runs
+    // legitimately hold 7 sources or 10 opens. Tighter bounds here once made
+    // one such row fail the WHOLE list with a 503 and blanked the Research page.
+    if(!Array.isArray(coverage?.sources)||coverage.sources.length<1||coverage.sources.length>RESEARCH_LIMITS.sources||
+      !Number.isInteger(coverage.unavailableSources)||coverage.unavailableSources<0||coverage.unavailableSources>1000||
+      !Number.isInteger(coverage.sourceOpens)||coverage.sourceOpens<coverage.sources.length+coverage.unavailableSources||coverage.sourceOpens>1000){
       throw new ReviewError(503,'Research source coverage is unavailable.');
     }
-    return {...report,sourceCoverage:{sourceCount:coverage.sources.length,unavailableSources:coverage.unavailableSources,sourceVerification:'model_reported_unverified'}};
+    return {...report,sourceCoverage:{sourceCount:coverage.sources.length,unavailableSources:Math.min(coverage.unavailableSources,8),sourceVerification:'model_reported_unverified'}};
   });
 }
 

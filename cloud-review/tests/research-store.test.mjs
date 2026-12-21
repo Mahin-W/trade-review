@@ -57,6 +57,15 @@ test('list coverage is optional and comes only from the matching attached report
   assert.equal(withCoverage.contentHash,first.report.contentHash);
  }finally{db.close();}
 });
+test('a run that overran its soft budgets still lists (one row must not blank the whole Research page)',async()=>{
+ const db=database();try{
+  const {report}=await createResearch(db,'owner',input(),NOW);
+  const sources=Array.from({length:7},(_,i)=>({url:`https://example.com/${i}`,accessedAt:new Date(NOW).toISOString()}));
+  await db.prepare("INSERT INTO research_runs(owner,run_key,status,started_at,public_report_id,coverage) VALUES('owner',?,'STARTED',?,?,?)").bind(report.runKey,NOW,report.id,JSON.stringify({sources,sourceOpens:10,unavailableSources:3})).run();
+  const [listed]=await listResearch(db,'owner',NOW);
+  assert.deepEqual(listed.sourceCoverage,{sourceCount:7,unavailableSources:3,sourceVerification:'model_reported_unverified'});
+ }finally{db.close();}
+});
 test('malformed attached coverage fails safely instead of claiming complete source coverage',async()=>{
  const db=database();try{
   const {report}=await createResearch(db,'owner',input(),NOW);
