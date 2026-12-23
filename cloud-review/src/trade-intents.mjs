@@ -207,15 +207,16 @@ export const MIN_STOP_DISTANCE_BASIS_POINTS=200;
 // once and give the spread back on both sides. One percent is the floor, not a
 // recommendation; the distance that suits the name is the model's judgement.
 export const MIN_TAKE_PROFIT_BASIS_POINTS=100;
-export function validateProtectivePlan(payload,{required=true}={}) {
+export function validateProtectivePlan(payload) {
   const order=orderOf(payload);tradeOrderAmounts(order);
   const plan=payload.protection;
   if(order.side==='sell'||order.side==='cover'){if(plan!==undefined)bad(`A ${order.side} cannot attach a new protective stop.`);return null;}
   // A short's stop is a BUY stop above the entry, and it is never optional:
   // the owner's unhedged choice covers longs, whose worst case is zero, and
-  // not a short, whose worst case has no floor. required is ignored here.
+  // not a short, whose worst case has no floor. Only shorts require a stop: a
+  // buy without one is valid, and a buy stop that IS supplied is checked in full.
   if(order.side==='short')return validateShortStop(order,plan);
-  if(plan===undefined){if(required)bad('A buy requires an exact reviewed protective stop.');return null;}
+  if(plan===undefined)return null;
   shape(plan,['type','stopPrice','timeInForce','extendedHours'],['takeProfitPrice']);
   if(plan.type!=='stop'||plan.timeInForce!=='gtc'||plan.extendedHours!==false)bad('Only a regular-session GTC stop-market is supported.');
   if(!/^[1-9]\d{0,8}$/.test(order.qty))bad('Protected new buys require whole shares.');
@@ -325,7 +326,7 @@ function validatePairLegOrder(leg,{side,protected:needsStop,timeInForce}){
   if(needsStop!==own(leg,'protection'))bad(needsStop?'A short pair leg requires an exact reviewed buy-stop above its entry.':`A pair ${side} leg cannot carry a protective stop.`);
   assertShortSideRules(order,own(leg,'protection'),timeInForce==='ioc');
   if(order.timeInForce!==timeInForce)bad(timeInForce==='ioc'?'Pair leg 1 must be an immediate-or-cancel (ioc) order: it fills now or is cancelled.':'Pair leg 2 must be a same-session DAY order.');
-  const protection=needsStop?validateProtectivePlan(leg,{required:true}):null;
+  const protection=needsStop?validateProtectivePlan(leg):null;
   return {order:{symbol:order.symbol,side:order.side,qty:order.qty,limitPrice:order.limitPrice,timeInForce:order.timeInForce},
     ...(protection?{protection}:{})};
 }

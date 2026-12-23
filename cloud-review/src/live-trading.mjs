@@ -119,7 +119,11 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
 
  const protectionStore=()=>createProtectionStore(env.DB,{owner:OWNER,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,now});
  async function protectionState(orders,positions){
-  const {health,parents,children}=await protectionStore().coverageSnapshot();
+  // Protection gates only new shorts. A record that cannot be read must not
+  // take the desk down with it; shortProtectionReady still fails closed.
+  let snapshot;
+  try{snapshot=await protectionStore().coverageSnapshot();}catch{return {protectionReady:false,shortProtectionReady:false,unresolvedProtection:1};}
+  const {health,parents,children}=snapshot;
   const coverage=reviewedProtectionCoverage(parents,children,orders),at=time();
   const fresh=health?.ok===1&&Number.isSafeInteger(health.last_success)&&health.last_success<=at&&at-health.last_success<=PROTECTION_MONITOR_MAX_AGE_MS&&health.last_attempt===health.last_success;
   // A short's stop is judged on its own. Legacy long ranges left unresolved by
@@ -409,8 +413,8 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     const quotes=await readCurrentQuotes(s=>transport.getLatestQuotes(s),[symbol],time);
     return {...after,asset,quote:quotes[symbol],clock,configuration,mode:'live',capturedAt:new Date(started).toISOString(),coherent:true,writerVerified:true};
    }};
-  return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,protectionRequired:selected.protectionRequired!==false,now,pairLegCheck:pair.check,
-   async validateSnapshot(input){const {pairRows,...pace}=await pacing(input.intent,input.snapshot,input.now);input.snapshot.pacing=pace;input.snapshot.pairContext=await pair.context(input.intent,pairRows);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.protectiveExitClientOrderIds=await protectiveExitIds();input.snapshot.shortingActive=await shortingActive();if(['buy','short'].includes(input.intent.payload.order.side)){const state=await protectionState(input.snapshot.orders,input.snapshot.positions);input.snapshot.protectionReady=state.protectionReady;input.snapshot.shortProtectionReady=state.shortProtectionReady;}requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
+  return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,now,pairLegCheck:pair.check,
+   async validateSnapshot(input){const {pairRows,...pace}=await pacing(input.intent,input.snapshot,input.now);input.snapshot.pacing=pace;input.snapshot.pairContext=await pair.context(input.intent,pairRows);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.protectiveExitClientOrderIds=await protectiveExitIds();input.snapshot.shortingActive=await shortingActive();if(input.intent.payload.order.side==='short'){const state=await protectionState(input.snapshot.orders,input.snapshot.positions);input.snapshot.shortProtectionReady=state.shortProtectionReady;}requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
  }
  async function recoveryJournal(intent){
   if(intent.accountId!==env.ALPACA_EXPECTED_ACCOUNT_ID||intent.mode!=='live')fail('WRONG_ACCOUNT');
@@ -624,7 +628,9 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   let orders;
   try{orders=await client().getOrders();}catch{fail('PAIR_UNVERIFIED',503);}
   if(!Array.isArray(orders))fail('PAIR_UNVERIFIED',503);
-  if(orders.some(order=>order?.symbol===symbol&&order.side==='buy'&&WORKING_ORDER_STATES.includes(order.status)))fail('PAIR_EXIT_STOP_LIVE');
+  if(!orders.some(order=>order?.symbol===symbol&&order.side==='buy'&&WORKING_ORDER_STATES.includes(order.status)))return;
+  const error=new ReviewError(409,`The ${symbol} short's buy-stop still reserves its shares. Open the ${symbol} holding, tap "Cancel this stop", then approve the close again (PAIR_EXIT_STOP_LIVE).`);
+  error.code='PAIR_EXIT_STOP_LIVE';throw error;
  }
  async function createPairProposal(payload,options={}){
   payload=normalizeTradePayload(payload);
@@ -638,10 +644,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   requirePolicy(selected);if(trading.policyVersion!==selected.version)fail('POLICY_CHANGED');
   const pair=payload.pair,legs=pairLegs(payload),entry=pair.kind==='entry';
   if(entry&&!trading.shorting?.enabled)fail('SHORTING_DISABLED');
-  // A pair's buy leg carries no stop of its own (the card format forbids one), so while policy demands a stop on
-  // every buy it could never pass the engine. Refuse the pair now rather than strand leg 1 without its hedge.
-  if(entry&&stopsRequired())fail('PAIR_STOPS_REQUIRED');
-  for(const leg of legs)validateProtectivePlan(legAsPayload(leg),{required:false});
+  for(const leg of legs)validateProtectivePlan(legAsPayload(leg));
   pairBookChecks(pair,legs,await pairStore().listOpen());
   if(pair.kind==='exit')await pairExitStopLive(legs);
   if(entry){
@@ -684,14 +687,8 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
  async function decidePairApprove(intent,input,trading){
   if(Object.hasOwn(input,'restUntil'))fail('INVALID_DECISION',400);
   const selected=policy(),pair=intent.payload.pair,legs=pairLegs(intent.payload),entry=pair.kind==='entry',ps=pairStore(),journal=store(selected);
-  if(entry){
-   if(!trading.shorting?.enabled)fail('SHORTING_DISABLED');
-   if(stopsRequired()&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');
-  }
-  // A pair's buy leg carries no stop of its own (the card format forbids one), so while policy demands a stop on
-  // every buy it could never pass the engine. Refuse the pair now rather than strand leg 1 without its hedge.
-  if(entry&&stopsRequired())fail('PAIR_STOPS_REQUIRED');
-  for(const leg of legs)validateProtectivePlan(legAsPayload(leg),{required:false});
+  if(entry&&!trading.shorting?.enabled)fail('SHORTING_DISABLED');
+  for(const leg of legs)validateProtectivePlan(legAsPayload(leg));
   const at=time();
   // Leg 2 may be sent up to ten minutes after approval, so the evidence must outlive that.
   if(!intent.evidence||!(Date.parse(intent.evidence.validUntil)>at+PAIR_LEG2_MS+60000))fail('PAIR_CONTEXT_EXPIRING');
@@ -831,14 +828,9 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   requirePolicy(selected);if(trading.policyVersion!==selected.version)fail('POLICY_CHANGED');
   const protecting=isProtectCard(payload),symbol=intentSymbol(payload);
   if(symbol===undefined)fail('INVALID_REQUEST',400); // a pair parent has no single symbol; it is not created through this path
-  // A protect card is deliberately NOT gated on protectionReady. It is the
-  // remedy for unresolved protection, so refusing it while protection is
-  // unresolved would leave the owner no route back except selling the holding.
+  // No card waits on protection health. Only a short must carry a stop.
   if(protecting)validateProtectHolding(payload);
-  else{
-   validateProtectivePlan(payload,{required:stopsRequired()});
-   if(stopsRequired()&&payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');
-  }
+  else validateProtectivePlan(payload);
   await journal.listIntents({now:time(),limit:100});
   if(Object.hasOwn(options,'requestKey')){
    if(typeof options.contextReceiptId!=='string')fail('CONTEXT_REQUIRED');
@@ -900,16 +892,10 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   }
   if(input.decision==='approve'){
    // The deployment and activation gates apply to a protect card exactly as to
-   // any card -- it sends a live sell order to the broker. The protectionReady
-   // gate does not: this card EXISTS to resolve unprotected shares, so blocking
-   // it on unresolved protection would be a deadlock with no way out but
-   // selling the holding.
-   if(protecting){validateProtectHolding(intent.payload);await requireEnabled();}
-   else{
-    validateProtectivePlan(intent.payload,{required:stopsRequired()});
-    const trading=await requireEnabled();
-    if(stopsRequired()&&intent.payload.order.side==='buy'&&!trading.protectionReady)fail('PROTECTION_UNRESOLVED');
-   }
+   // any card -- it sends a live sell order to the broker.
+   if(protecting)validateProtectHolding(intent.payload);
+   else validateProtectivePlan(intent.payload);
+   await requireEnabled();
   }
   const currentPolicy=policy();if(input.decision==='approve'&&intent.policyVersion!==currentPolicy.version)fail('POLICY_CHANGED');
   try{intent=await store(currentPolicy).decideExplicit(id,{...input,reviewerId:OWNER,now:time()});}
@@ -968,7 +954,6 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   // does not occupy the single same-session slot, so it is not an ACTIVE_ORDER.
   // It still blocks its own symbol, which the per-symbol reasons below cover.
   if(active.some(intent=>!intent.resting))blockers.push('ACTIVE_ORDER');
-  if(stopsRequired()&&!trading.protectionReady)blockers.push('PROTECTION_UNRESOLVED');
   if(configuration.suspend_trade===true)blockers.push('TRADING_SUSPENDED');if(!eligibleLiveAccount(account,{shortingActive:shorting.activated})||!accountSetupAccepted(configuration,{shortingActive:shorting.activated}))blockers.push('ACCOUNT_BLOCKED');
   const exitIds=new Set(protectiveExits),working=['new','accepted','partially_filled','pending_new'];
   const expected=o=>(o.type==='limit'&&restingIds.has(o.client_order_id)&&working.includes(o.status))

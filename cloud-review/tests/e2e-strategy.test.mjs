@@ -279,6 +279,8 @@ test('2. pair exit: refused while the short\'s stop is live, then cover -> sell 
     // (a) refused at CREATE while the stop is live
     const blocked = await propose(h, exitPayload());
     assert.equal(blocked.out.status, 409); assert.match(blocked.out.error, /PAIR_EXIT_STOP_LIVE/);
+    // The refusal names the holding and the exact tap.
+    assert.match(blocked.out.error, new RegExp(`Open the ${exitPayload().pair.legs[0].order.symbol} holding, tap "Cancel this stop"`));
     // (b) the owner cancels the stop through the existing owner path
     const cancelled = await ownerCancelsShortStop(h);
     assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body)); assert.equal(cancelled.body.cancel.confirmed, true);

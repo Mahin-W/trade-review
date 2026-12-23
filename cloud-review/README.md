@@ -43,6 +43,19 @@ The general lesson, twice over now: **a client-side mirror of a server rule is a
 
 **Two honest gaps.** The native runtime smoke builds its own bindings and does not set the flag, so it still exercises the *hedged* path; unhedged behaviour is covered by unit tests and planted regressions only — which is why the missed client mirror above reached the owner's screen rather than a test. And the stops already live are not cancelled by this change — they stay reserved, and therefore unsellable, until the owner cancels each from its holding.
 
+## Only shorts require stops (2026-12-23)
+
+**A short needs a protective buy-stop. Nothing else waits on protection.** The owner removed the stop blocks on 2026-12-23. This replaces every older statement in this file that a buy needs a stop, or that an unresolved, mismatched or unhealthy stop blocks buys or pairs, whatever `AUTOMATIC_PROTECTION_ENABLED` says.
+
+Removed: the stop a buy had to carry (cards, manual ticket, execution), the `PROTECTION_UNRESOLVED` gate on buys, sells and pair approval (including a broker trigger that differs from the approved one), `PAIR_STOPS_REQUIRED`, and the "Override: buy anyway" button, which has nothing left to override. A buy may still carry an optional stop, which is checked in full.
+
+What remains, and why:
+
+- **The short's own stop.** A new short, single or pair leg 1, carries a buy-stop at least 2% above its limit. Pair leg 2 waits for that stop to be live (`PAIR_STOP_PENDING`). An open short whose stop is missing, or a stalled protection monitor, blocks new short entries only.
+- **Shares reserved at Alpaca.** A live stop holds its shares, so selling, covering, adding to that name or closing a pair needs the owner to open the holding and tap **Cancel this stop** (or **Cancel this broker stop**) first. The refusal names the holding. Stops are never cancelled automatically.
+- **Unexplained open orders** (`EXTERNAL_ORDER`) still block, including a buy-stop left on a symbol that is no longer short, because it would buy shares if it triggered.
+- With `AUTOMATIC_PROTECTION_ENABLED="false"`, Claude still may not attach a stop to a buy or propose a protect card. The flag now only decides whether long stops are armed.
+
 ## Strategy switch and pair trading (2026-12-18)
 
 The owner retired day trading on 2026-12-18. The desk now runs three sleeves:
@@ -72,7 +85,7 @@ A pair trade shorts one stock and buys a related one, then closes when their pri
   - An orphaned or drifted pair allows only reducing orders on the remaining leg.
   - A new pair is blocked while an orphan exists (`ORPHAN_PAIR`).
 - **Closing.** The owner must first cancel the short's protective buy-stop. Until then the server refuses with `PAIR_EXIT_STOP_LIVE`. Stops are never cancelled automatically.
-- **Entry protection.** `PAIR_STOPS_REQUIRED` blocks pair entries whenever automatic buy-side protection is on. Production has it off.
+- **Entry protection.** Only the short leg carries a stop. The long leg has none, whatever the long protection flag says.
 - **Size.** About two pairs at a time.
 
 **Honest note:** academic evidence suggests pair-trading edges are thin after costs at small account sizes. This is an experiment, not a proven edge, and it is sized to match.

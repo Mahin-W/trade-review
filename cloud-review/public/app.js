@@ -2016,7 +2016,17 @@ const REFUSAL_TEXT = Object.freeze({
   SWING_LIMIT: 'Too many swing positions are already open, so this one was not sent.',
   PAIR_SLEEVE_LIMIT: "Pair trades are already at their share of the account, so this one was not sent."
 });
-const reasonLabel = code => REFUSAL_TEXT[code] ?? code.toLowerCase().replaceAll('_', ' ');
+// Broker-reserved shares: name the tap and the holding.
+const RESERVED_TEXT = Object.freeze({
+  PROTECTED_POSITION: symbol => `An open order or stop at Alpaca holds ${symbol}. For a stop, open the ${symbol} holding and tap "Cancel this stop" (or "Cancel this broker stop"); for a resting order, cancel it on its card. Then send this again.`,
+  INSUFFICIENT_SHARES: symbol => `Not enough free ${symbol} shares. If a stop reserves them, open the ${symbol} holding and tap "Cancel this stop" (or "Cancel this broker stop"), then send this again.`,
+  PAIR_EXIT_STOP_LIVE: symbol => `Open the ${symbol} holding, tap "Cancel this stop", then approve the close again.`
+});
+const reasonLabel = (code, intent) => {
+  const symbol = intent?.payload?.order?.symbol ?? intent?.payload?.pair?.legs?.[0]?.order?.symbol;
+  if (symbol && RESERVED_TEXT[code]) return RESERVED_TEXT[code](symbol);
+  return REFUSAL_TEXT[code] ?? code.toLowerCase().replaceAll('_', ' ');
+};
 const zMeaning = z => {
   const n = Math.abs(Number(z));
   return Number.isFinite(n) ? `Spread is ${n.toFixed(1)} standard deviations wide; bet is it narrows` : 'Spread is unusually wide; bet is it narrows';
@@ -2064,7 +2074,7 @@ function validManualPayload(payload){
  const order=payload?.order;
  return order&&typeof order.symbol==='string'&&/^[A-Z][A-Z0-9.\-]{0,14}$/.test(order.symbol)
   && ['buy','sell','short','cover'].includes(order.side)&&tradeQuantity(order.qty)&&tradePrice(order.limitPrice)&&order.timeInForce==='day'
-  && (['buy','short'].includes(order.side)?validTradeProtection(payload):payload.protection===undefined)
+  && (order.side==='short'?validTradeProtection(payload):payload.protection===undefined||order.side==='buy'&&validTradeProtection(payload))
   && (!isShortSide(order.side)||/^[1-9]\d*$/.test(order.qty));
 }
 const stopsMandated=()=>state.protection?.automaticNewPositionProtection!==false;
@@ -2073,9 +2083,8 @@ function approvedProtectionTerms(intent){
  if(protectIntent(intent))return validProtectPlan(intent.payload);
  if(intent.payload.order.side==='short')return validTradeProtection(intent.payload);
  if(intent.payload.order.side!=='buy')return true;
- // A buy with no stop is valid only while the desk says it no longer requires
- // one. A stop that IS present is still checked in full either way.
- if(intent.payload.protection===undefined)return !stopsMandated();
+ // Only a short needs a stop. A stop that IS present is checked in full.
+ if(intent.payload.protection===undefined)return true;
  return validTradeProtection(intent.payload);
 }
 
@@ -2093,12 +2102,6 @@ function approveBlockReason(intent){
  if(!approvedProtectionTerms(intent))return protectIntent(intent)
   ?'The reviewed protective stop terms on this card are not valid.'
   :'The reviewed protective stop terms are not valid for this buy.';
- // Mirrors a server gate, so it must track whether that gate is armed. With
- // automatic protection off the server sends the buy regardless of coverage,
- // and blocking here would refuse a card the broker would have accepted --
- // unprotected holdings are then the owner's accepted risk, not a fault.
- if(!protectIntent(intent)&&!pairIntent(intent)&&intent.payload.order.side==='buy'&&state.trading.protectionRequired!==false&&state.trading.protectionReady===false)
-  return 'a holding has no working protective stop yet, so no buy can be sent. This clears on its own once the stop is live — usually a few minutes after a buy fills. To buy without waiting, use Override in Status & Alerts.';
  const expiry=restingExpiryBlockReason(intent);if(expiry)return expiry;
  if(!currentTradeEvidence(intent)){
   const e=intent.evidence;
@@ -2274,7 +2277,7 @@ async function retryBlockedTrade(intent){
     }else if(order.side==='buy'&&oldStop!==undefined){
       stop=oldStop;
       const value=Number(oldStop);
-      if(value>=live.bid||value>Number(repriced)*0.98)stopNote=` Your ${usd(oldStop)} stop is no longer below the bid and at least 2% below the new limit, so it must be lowered before this can be created.`;
+      if(value>=live.bid||value>Number(repriced)*0.98)stopNote=` Your ${usd(oldStop)} stop is no longer below the bid and at least 2% below the new limit, so lower or clear it before creating this.`;
     }
     $('trade-symbol').value=order.symbol;$('trade-side').value=order.side;$('trade-qty').value=order.qty;
     $('trade-limit').value=repriced;$('trade-stop').value=stop;
@@ -2560,7 +2563,7 @@ function protectCardView(intent){
   } else proof.append(element('p','','This older review has no account-context proof. It can be declined but cannot be approved.'));
   supporting.append(proof);aside.append(supporting);
   if(typeof intent.reason==='string'&&/^[A-Z_]{1,80}$/.test(intent.reason))
-    main.append(element('p','tiny-note',`Status reason: ${reasonLabel(intent.reason)}${REFUSAL_TEXT[intent.reason]?'':'.'}`));
+    main.append(element('p','tiny-note',`Status reason: ${reasonLabel(intent.reason,intent)}${REFUSAL_TEXT[intent.reason]||RESERVED_TEXT[intent.reason]?'':'.'}`));
   main.append(element('p','tiny-note',`Status checked ${readableTime(intent.updatedAt)}${!state.ready||state.offline||state.tradeError?' · May be stale':''}`));
   if(pending){
     const expiry=element('div','proposal-expiry'),time=element('time');
@@ -2772,9 +2775,7 @@ function tradeCard(intent) {
   if(order.side==='short')main.append(element('p','proposal-disclaimer',`This is a SHORT: it sells ${order.qty} ${order.symbol} shares you do not own, borrowed through Alpaca. It profits if the price falls and loses if it rises, and unlike a purchase the loss has no ceiling. Your approval also authorizes one GTC BUY stop at ${usd(intent.payload.protection.stopPrice)} after the short fills, which buys the shares back if the price rises through it. The stop becomes a market order, so a gap or halt can fill it well above the trigger. A hard-to-borrow recall can force a buy-in at any time.`));
   else if(order.side==='cover')main.append(element('p','proposal-disclaimer','This is a COVER: it buys back shares this account is short, closing that much of the short. It spends cash.'));
   else if(validTradeProtection(intent.payload))main.append(element('p','proposal-disclaimer','Your approval also authorizes separate GTC sell stop orders at this exact trigger after confirmed whole-share fills. Protection is not active during the delay before Alpaca accepts the stop. Stops trigger during regular hours and become market orders; the sale price can be worse than the trigger. Broker expiry limits apply. An earlier discretionary exit requires another approval.'));
-  else if(order.side==='buy')main.append(element('p','proposal-disclaimer',stopsMandated()
-   ?'A protective stop was not approved in this older review. Decline and request a new protected buy review.'
-   :'No protective stop comes with this buy. Automatic protection is turned off, so nothing will limit the loss if this position falls, and no stop will be placed after it fills. You can add one later from the holding.'));
+  else if(order.side==='buy')main.append(element('p','proposal-disclaimer','No protective stop comes with this buy, so nothing will limit the loss if this position falls, and no stop will be placed after it fills. You can add one later from the holding.'));
   const sources = element('ul', 'research-sources');
   for (const source of hasResearch?intent.payload.sources:[]) {
     const row = element('li');
@@ -2813,7 +2814,7 @@ function tradeCard(intent) {
       ? 'This card is closed. If you still want to consider this trade, request a new review with fresh quote data. It requires a separate approval and may still be blocked.'
       : 'Check the saved order status with Alpaca before taking another action.'));
   } else if (typeof intent.reason === 'string' && /^[A-Z_]{1,80}$/.test(intent.reason)) {
-    main.append(element('p', 'tiny-note', `Status reason: ${reasonLabel(intent.reason)}${REFUSAL_TEXT[intent.reason] ? '' : '.'}`));
+    main.append(element('p', 'tiny-note', `Status reason: ${reasonLabel(intent.reason,intent)}${REFUSAL_TEXT[intent.reason]||RESERVED_TEXT[intent.reason]? '' : '.'}`));
     appendRefusalNumbers(main, intent);
   }
   main.append(element('p', 'tiny-note', `Status checked ${readableTime(intent.updatedAt)}${!state.ready || state.offline || state.tradeError ? ' · May be stale' : ''}`));
@@ -2884,7 +2885,7 @@ function tradeCard(intent) {
       `One ${restingIntent(intent)?'GTC':'day'} limit order goes to Alpaca. One.`,
       ...(validTradeProtection(intent.payload)
         ?[`If all ${order.qty} shares fill, the ${exitPair(intent)?'stop and target pair is':'protective stop is'} placed.`]
-        :order.side==='buy'&&!stopsMandated()?['No stop is placed. This position is left unprotected.']:[])])
+        :order.side==='buy'?['No stop is placed. This position is left unprotected.']:[])])
       list.append(element('li','',step));
     steps.append(list);
     if(validTradeProtection(intent.payload))steps.append(element('p','tiny-note','There is a gap between the fill and the protection being live. If placing it fails you are told, and the shares are unprotected until you act.'));
@@ -2966,7 +2967,7 @@ function pairCardView(intent){
   supporting.append(proof);aside.append(supporting);
   main.append(element('p','trade-result',tradeStatusText(intent)));
   if(typeof intent.reason==='string'&&/^[A-Z_]{1,80}$/.test(intent.reason))
-    main.append(element('p','tiny-note',`Status reason: ${reasonLabel(intent.reason)}${REFUSAL_TEXT[intent.reason]?'':'.'}`));
+    main.append(element('p','tiny-note',`Status reason: ${reasonLabel(intent.reason,intent)}${REFUSAL_TEXT[intent.reason]||RESERVED_TEXT[intent.reason]?'':'.'}`));
   main.append(element('p','tiny-note',`Status checked ${readableTime(intent.updatedAt)}${!state.ready||state.offline||state.tradeError?' · May be stale':''}`));
   if(tradeStatus(intent)==='PENDING'){
     const expiry=element('div','proposal-expiry');
@@ -3056,18 +3057,6 @@ function renderTrades() {
       }
     }
     if(trading.monitoringReady===false)status.append(element('p','tiny-note','Order reconciliation is not current. New orders are blocked; monitoring or a read-only order check can restore readiness.'));
-    if(trading.protectionRequired!==false&&trading.protectionReady===false){
-      status.append(element('p','message message-error','Buys stopped. A holding has no working protective stop, so no new order can be proposed. Existing approved stops can still execute, and selling is unaffected.'));
-      // The block is a safety default, not a verdict. Whatever caused it -- a
-      // stop you cancelled, one the broker killed, a lookup that never
-      // resolved -- you must be able to accept the risk and keep trading
-      // without being forced to sell a position to get there.
-      const override=element('button','button button-secondary','Override: buy anyway');
-      override.type='button';override.id='protection-override';
-      override.disabled=!tradeAvailable()||state.busy||state.loading||state.authBusy;
-      override.addEventListener('click',()=>void overrideProtectionBlock());
-      status.append(override,element('p','tiny-note','Overriding records your decision and clears the block for the holdings it names. It places no order and creates no stop: those positions stay unprotected until you add one.'));
-    }
   }
   const protection=$('protection-coverage');protection.replaceChildren();
   if(verified&&state.protection){
@@ -3077,7 +3066,7 @@ function renderTrades() {
     if(needsOwner||state.protection.unresolvedProtection)protection.closest('details')?.setAttribute('open','');
     protection.append(element('p','tiny-note','Protection coverage is based on broker orders. A buy approval authorizes only its exact reviewed stop after confirmed whole-share fills. Stops have gaps, regular-session triggers, and broker expiry limits; they do not guarantee a sale price.'));
     for(const p of state.protection.positions)protection.append(element('p','tiny-note',`${p.symbol}: ${p.coverage} coverage; held ${p.heldQty}, protected ${p.protectedQty??'unknown'}, unprotected ${p.unprotectedQty??'unknown'} shares.`));
-    if(state.protection.unresolvedProtection)protection.append(element('p','message message-error',`${state.protection.unresolvedProtection} reviewed purchase(s) have unresolved protection. Check saved stop status before adding exposure.`));
+    if(state.protection.unresolvedProtection)protection.append(element('p','message message-error',`${state.protection.unresolvedProtection} reviewed purchase(s) have no complete stop. This blocks nothing except a new short while a short is unprotected.`));
     for(const child of state.protection.reviewedChildren??[]){
       const row=element('div','protective-order');
       row.append(element('p','tiny-note',`${child.symbol}: reviewed stop USD ${child.stopPrice} for ${child.qty} shares · ${child.state.replaceAll('_',' ')} · ${child.filledQty} sold.`));
@@ -3093,7 +3082,7 @@ function renderTrades() {
         // line and nothing else. Anything that needs a decision opens itself.
         if(mismatched)review.open=true;
         review.append(element('summary','',mismatched?'Resolve this stop: the broker changed its trigger':'Review removal of this protective stop'));
-        if(mismatched)review.append(element('p','message message-error',`The broker is holding this order at a trigger that does not match the USD ${child.stopPrice} you approved, so it does not count as protection and new buys stay blocked. Cancelling removes the unapproved order and releases these shares; it does not sell them.`));
+        if(mismatched)review.append(element('p','message message-error',`The broker is holding this order at a trigger that does not match the USD ${child.stopPrice} you approved, so it does not count as protection. It blocks no buys. Cancelling removes the unapproved order and releases these shares; it does not sell them.`));
         review.append(element('p','proposal-disclaimer','Removing this stop leaves its remaining shares unprotected. It does not sell them. An earlier discretionary sale needs a separate trade approval. A cancellation request is not confirmation; the stop may fill first.'));
         const button=element('button','button button-secondary','Approve cancellation of this exact stop');button.type='button';button.dataset.protectionId=child.id;
         button.addEventListener('click',()=>void cancelReviewedProtection(child));review.append(button);row.append(review);
@@ -3137,10 +3126,10 @@ async function createTrade() {
     payload.protection={type:'stop',stopPrice:value('stop'),timeInForce:'gtc',extendedHours:false};
     if(!validTradeProtection(payload)){notify('A short needs its protective buy-stop: enter an exact stop at least 2% ABOVE the short limit. No stop price is chosen automatically.',true);return;}
   }
-  if(payload.order.side==='buy'){
-    if(!/^[1-9]\d*$/.test(payload.order.qty)){notify('New buys require a positive whole-share quantity for GTC protection.',true);return;}
+  if(payload.order.side==='buy'&&value('stop')){
+    if(!/^[1-9]\d*$/.test(payload.order.qty)){notify('A buy with a stop needs a positive whole-share quantity. Clear the stop to buy without one.',true);return;}
     payload.protection={type:'stop',stopPrice:value('stop'),timeInForce:'gtc',extendedHours:false};
-    if(!validTradeProtection(payload)){notify('Enter the exact protective stop price below the buy limit. No stop price is chosen automatically.',true);return;}
+    if(!validTradeProtection(payload)){notify('A buy stop must be an exact price below the buy limit, or left blank.',true);return;}
   }
   if (!tradeQuantity(payload.order.qty)) { notify('Enter a positive share quantity with up to 9 decimal places.', true); $('error').focus(); return; }
   if (!validManualPayload(payload)) { notify('Check the symbol, side, shares and decimal limit price before review.', true); $('error').focus(); return; }
@@ -3655,24 +3644,6 @@ function renderTicketPreview(){
   if(side==='buy'&&Number.isFinite(stop)&&stop>0&&stop<limit)
     host.append(element('p','tiny-note','“Most you can lose” assumes the stop fills exactly at its trigger. A triggered stop becomes a market sell, so the real fill can be worse.'));
   host.append(element('p','tiny-note','Arithmetic only. Nothing here reserves cash, checks a quote or sends an order.'));
-}
-// The owner accepting an unprotected position, explicitly, rather than being
-// locked out of their own account until they sell something.
-async function overrideProtectionBlock(){
-  if(!tradeAvailable()||state.busy||state.loading||state.authBusy)return;
-  if(!confirm('Buy with an unprotected holding?\n\nThis clears the block and records that you accepted the risk. It places no order and creates no protective stop.'))return;
-  state.busy=true;notify('');notify('',true);updateControls();
-  try{
-    const result=await api('/api/trading/protection-override',{acknowledge:true});
-    if(result?.trading)state.trading=result.trading;
-    const cleared=Array.isArray(result?.cleared)?result.cleared:[];
-    const held=Array.isArray(result?.held)?result.held:[];
-    notify(cleared.length
-      ? `Block cleared for ${cleared.join(', ')}. ${held.length?`${held.join(', ')} could not be cleared: a stop may still be live at the broker, so check it there first.`:'Those holdings remain unprotected.'}`
-      : held.length?`Nothing was cleared. ${held.join(', ')} may still have a live stop at the broker; resolve it there or cancel it here first.`
-      :'There was no protection block to clear.');
-  }catch(error){notify(error.message,true);}
-  finally{state.busy=false;await load();}
 }
 
 // The live book, on the screen where the owner types a limit. Without it they

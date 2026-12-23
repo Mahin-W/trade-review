@@ -1710,9 +1710,9 @@ test('pause and order controls call only their exact owner routes without a subm
  await h.click('trading-pause');assert.equal(h.backend.trading.paused,false);
 });
 
-test('new buy review requires whole shares and shows the exact preauthorized protective stop',async()=>{
+test('a buy stop is optional; a supplied one needs whole shares and shows the exact preauthorized protective stop',async()=>{
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus()});
- h.fillTrade();h.elements.get('trade-side').value='buy';
+ h.fillTrade();h.elements.get('trade-side').value='buy';h.elements.get('trade-stop').value='101.00';
  await h.click('trade-create');assert.equal(h.requests.filter(r=>r.method==='POST').length,0);
  h.elements.get('trade-qty').value='1';h.elements.get('trade-stop').value='95.00';
  await h.click('trade-create');
@@ -1724,12 +1724,11 @@ test('new buy review requires whole shares and shows the exact preauthorized pro
  h.contextPayloadLeft=request.body;
  assert.equal(h.run(`sameTradePayload(${JSON.stringify(request.body)},${JSON.stringify(changed)})`),false);
 });
-test('legacy unprotected buy remains visible but cannot be newly approved',async()=>{
- const base=tradeIntent(),legacy={...base,payload:{...base.payload,order:{...base.payload.order,side:'buy',qty:'1'}}};
- const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[legacy]});
- assert.match(h.text(),/protective stop.*not.*approved/i);
- assert.equal(h.tradeButtons().find(b=>b.dataset.decision==='approve').disabled,true);
- assert.equal(h.tradeButtons().find(b=>b.dataset.decision==='decline').disabled,false);
+test('a buy without a stop can be approved and says no stop will be placed',async()=>{
+ const base=tradeIntent(),bare={...base,payload:{...base.payload,order:{...base.payload.order,side:'buy',qty:'1'}}};
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[bare]});
+ assert.match(h.text(),/No protective stop comes with this buy/);
+ assert.equal(h.tradeButtons().find(b=>b.dataset.decision==='approve').disabled,false);
 });
 
 test('a successful in-flight read cannot re-enable actions after an offline event',async()=>{
@@ -3250,23 +3249,14 @@ test('a routine refresh does not tear down the chart the owner is reading',async
  assert.equal(h.run("state.holdingViews.AAPL?.chartHost?.sentinel??'rebuilt'"),'rebuilt','and coming back builds a fresh one');
 });
 
-test('a buy cannot be approved while a holding is unprotected, and the card says why',async()=>{
- // The server refuses this, so the button must not offer it. Pressing Approve
- // and meeting a refusal is how a card gets burned: by the time the block
- // clears, the quote has moved and the retry fails for a different reason.
- const buy=tradeIntent({payload:{...tradeIntent().payload,
-  order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.00',timeInForce:'day'},
-  protection:{type:'stop',stopPrice:'90.00',timeInForce:'gtc',extendedHours:false}}});
- const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
-  intents:[buy],trading:tradingStatus({protectionReady:false})});
- const approve=h.tradeButtons().find(button=>button.dataset.decision==='approve');
- assert.equal(approve.disabled,true,'the approve button is not offered');
- const note=tradeNodes(h).map(node=>node.textContent).join(' ');
- assert.match(note,/no working protective stop yet, so no buy can be sent/);
- assert.match(note,/clears on its own/,'and says the wait is finite');
- assert.match(note,/Override in Status & Alerts/,'and names the way out for someone who will not wait');
- // Declining is always available: nothing about protection stops you saying no.
- assert.equal(h.tradeButtons().find(button=>button.dataset.decision==='decline').disabled,false);
+test('an unprotected holding never greys a buy, with or without a stop mandate',async()=>{
+ const buy=tradeIntent({payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'4',limitPrice:'100.00',timeInForce:'day'}}});
+ for(const protectionRequired of [true,false]){
+  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
+   intents:[buy],trading:tradingStatus({protectionRequired,protectionReady:false,unresolvedProtection:1})});
+  assert.equal(h.tradeButtons().find(button=>button.dataset.decision==='approve').disabled,false);
+  assert.doesNotMatch(statusText(h),/Buys stopped/);
+ }
 });
 
 const unprotectedBuy=()=>tradeIntent({payload:{...tradeIntent().payload,
@@ -3287,24 +3277,7 @@ test('with stops not mandated, unresolved coverage no longer blocks a buy',async
  assert.doesNotMatch(note,/Override in Status & Alerts/,'nor send the owner to an override they do not need');
 });
 
-test('the mandate flag alone decides the block, so coverage still blocks while stops are required',async()=>{
- // Guards the pairing: reading protectionReady without protectionRequired was
- // the bug, and ignoring protectionReady once required would be the opposite
- // one -- a buy sent into a refusal.
- const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
-  intents:[unprotectedBuy()],trading:tradingStatus({protectionRequired:true,protectionReady:false,unresolvedProtection:1})});
- assert.equal(h.tradeButtons().find(button=>button.dataset.decision==='approve').disabled,true);
- assert.match(tradeNodes(h).map(node=>node.textContent).join(' '),/no working protective stop yet/);
-});
 
-test('Status stops announcing that buys are stopped once stops are not mandated',async()=>{
- const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),
-  trading:tradingStatus({protectionRequired:false,protectionReady:false,unresolvedProtection:1})});
- assert.doesNotMatch(statusText(h),/Buys stopped/,'no banner for a block that is not in force');
- h.backend.trading=tradingStatus({protectionRequired:true,protectionReady:false,unresolvedProtection:1});
- await h.click('refresh');
- assert.match(statusText(h),/Buys stopped/,'and it returns if the mandate is turned back on');
-});
 
 const statusText=h=>descendants(h.elements.get('trading-status')).map(node=>node.textContent).join(' ');
 
@@ -3427,7 +3400,7 @@ test('a protect-a-holding card is shown, priced against the market and approvabl
   [{path:`/api/trade-intents/${card.id}/decision`,body:{decision:'approve',payloadHash:card.payloadHash}}]);
 });
 
-test('a protect card stays approvable while unresolved protection blocks every buy',async()=>{
+test('a protect card and a buy both stay approvable while protection is unresolved',async()=>{
  // The buy path is frozen in exactly this state, and this card is the way out
  // of it. If the button were greyed here the owner's only remedy would be to
  // sell the position.
@@ -3436,12 +3409,12 @@ test('a protect card stays approvable while unresolved protection blocks every b
  assert.equal(approve.disabled,false);
  const blocked=tradeNodes(h).find(node=>node.className?.includes?.('approve-blocked'));
  assert.equal(blocked.textContent,'');
- // A buy card in the same state is still blocked, and says why.
+ // A buy card in the same state is approvable too.
  const buy=tradeIntent({id:'4b8d66e2-3333-4c44-ad66-eeeeffff0000',
   payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'2',limitPrice:'100.00',timeInForce:'day'},
    protection:{type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false}}});
  h.backend.intents=[buy];await h.click('refresh');
- assert.match(tradeNodes(h).map(n=>n.textContent).join(' '),/no working protective stop yet/);
+ assert.equal(tradeNodes(h).find(node=>node.tagName==='BUTTON'&&node.dataset?.decision==='approve').disabled,false);
 });
 
 test('an approved protect card reports the stop itself, not just that the approval was recorded',async()=>{
@@ -3574,15 +3547,6 @@ test('an unprotected buy is approvable when the desk says stops are not required
  assert.doesNotMatch(text,/request a new protected buy review/);
 });
 
-test('an unprotected buy stays blocked while the desk still requires stops',async()=>{
- const bare=tradeIntent({id:'5c9e77f3-4444-4d55-be77-00001111aaaa',
-  payload:{...tradeIntent().payload,order:{symbol:'AAPL',side:'buy',qty:'2',limitPrice:'100.00',timeInForce:'day'}}});
- const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[bare]});
- h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,positions:[],reviewedChildren:[],unresolvedProtection:0};
- await h.click('refresh');
- const blocked=tradeNodes(h).find(node=>node.className?.includes?.('approve-blocked'));
- assert.match(blocked.textContent,/protective stop terms are not valid for this buy/);
-});
 
 test('a stop that is present is still verified even with stops not required',async()=>{
  // Unhedged is a risk choice. Malformed approved terms are not.

@@ -434,7 +434,7 @@ test('subrequest budget: entry approve, leg-1 advance, leg-2 advance and the idl
   assert.ok(leg1Total<=45,`leg-1 advance (${leg1})`);
   assert.ok(stopTotal<=45,`stop-placement advance (${stopAdv})`);
   assert.ok(leg2Total<=45,`leg-2 advance (${leg2})`);
-  assert.equal(leg1Total,37,'leg-1 advance unchanged');assert.equal(leg2Total,44,'leg-2 advance: the 43 it always cost plus the one stop-state read');
+  assert.equal(leg1Total,37,'leg-1 advance unchanged');assert.equal(leg2Total,43,'leg-2 advance: a buy leg reads no protection state');
   assert.equal(idleTotal,1,'an idle minute tick is one read');
  }finally{h.close();}
 });
@@ -615,10 +615,11 @@ test('stop placement is idempotent: concurrent and repeated advances place exact
  }finally{h.close();}
 });
 
-test('with stop-required policy a pair entry is refused PAIR_STOPS_REQUIRED before anything is created',async()=>{
+test('a stop mandate no longer refuses a pair entry: only the short leg needs a stop',async()=>{
  const h=await setup({stops:true});try{
-  await assert.rejects(h.service().create(entryCard()),code('PAIR_STOPS_REQUIRED'));
-  assert.equal((await h.db.prepare('SELECT COUNT(*) AS n FROM trade_intents').first()).n,0);
+  const intent=await h.propose();
+  assert.equal(intent.payload.pair.legs[0].protection.type,'stop');assert.equal(intent.payload.pair.legs[1].protection,undefined);
+  assert.equal((await h.approve(intent)).pair.state,'OPENING');
  }finally{h.close();}
 });
 

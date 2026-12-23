@@ -267,18 +267,11 @@ test('fractional sell quantities and fills retain exact reviewed decimals withou
   } finally { f.db.close(); }
 });
 
-test('an old unprotected approved buy cannot newly dispatch but its existing order remains reconcilable',async()=>{
+test('an approved buy without a stop dispatches',async()=>{
  const f=await fixture(order,{unprotected:true});try{
   assert.equal(f.item.payload.protection,undefined);
-  await assert.rejects(f.engine.execute(f.item.id),code('PROTECTION_REQUIRED'));
-  assert.equal(f.posts.length,0);assert.equal((await f.store.getIntent(f.item.id,{now:NOW})).state,'APPROVED');
-  const clientOrderId=await tradeClientOrderIdFor(f.item);
-  await f.store.claimIntent(f.item.id,{expectedHash:f.item.payloadHash,clientOrderId,remainingQty:2,reservedCash:200,claimedAt:iso(NOW)});
-  f.broker.getOrderByClientId=async()=>accepted({client_order_id:clientOrderId,symbol:'DEMO',side:'buy',qty:'2',limit_price:'100.00',type:'limit',time_in_force:'day',extended_hours:false});
-  f.setNow(NOW+3600000);
-  const result=await f.engine.reconcile(f.item.id);
-  assert.equal(result.state,'ACKNOWLEDGED');assert.equal(result.payload.protection,undefined);assert.equal(result.payloadHash,f.item.payloadHash);
-  assert.equal(f.posts.length,0);assert.equal(result.reservedCash,200);
+  await f.engine.execute(f.item.id);
+  assert.equal(f.posts.length,1);
  }finally{f.db.close();}
 });
 

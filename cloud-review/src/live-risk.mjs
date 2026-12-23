@@ -213,11 +213,10 @@ export function validateLiveOrderQuote(payload,quote,now,{policy=LIVE_POLICY}={}
   check(Number(payload.protection.stopPrice)>ask,'PROTECTION_PRICE','The reviewed buy-stop must be above the current ask.');
  }
  if(order.side==='buy'){
-  // A stop that IS offered is still checked exactly as before, whether or not
-  // policy demands one: an unhedged account is the owner's choice, a stop
-  // sitting above the bid is a broken order.
-  try{validateProtectivePlan(payload,{required:policy.protectionRequired!==false});}
-  catch{fail('PROTECTION_REQUIRED','A new buy requires whole shares and an exact reviewed GTC stop.');}
+  // No buy needs a stop. One that IS offered is still checked: a stop sitting
+  // above the bid is a broken order.
+  try{validateProtectivePlan(payload);}
+  catch{fail('PROTECTION_REQUIRED','A supplied buy stop must be an exact reviewed GTC stop on whole shares.');}
   if(payload.protection!==undefined)check(Number(payload.protection.stopPrice)<bid,'PROTECTION_PRICE','The reviewed protective stop must be below the current bid.');
  }
  return {bid,ask};
@@ -382,7 +381,9 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
   const coverStop=shortingActive&&nativeCoverStop(order)&&heldShort.has(order.symbol);
   check(resting||exitPair||native||coverStop,'EXTERNAL_ORDER','An existing order must be resolved before another trade.');
   const freeRemainderSell=native&&o.side==='sell',freeRemainderCover=coverStop&&o.side==='cover';
-  check(order.symbol!==o.symbol||freeRemainderSell||freeRemainderCover,'PROTECTED_POSITION','An existing order already reserves this position; manage it in Alpaca before selling or adding.');
+  check(order.symbol!==o.symbol||freeRemainderSell||freeRemainderCover,'PROTECTED_POSITION',['stop','stop_limit','trailing_stop','limit'].includes(order.type)&&(order.type!=='limit'||order.order_class==='oco')
+   ?`A live stop at Alpaca reserves ${order.symbol}. Open the ${order.symbol} holding, tap "Cancel this stop" (or "Cancel this broker stop"), then send the card again.`
+   :`An open order already reserves ${order.symbol}. Cancel it on its card in Proposals (or in Alpaca), then send the card again.`);
  }
  // Long gross, sectors and names count long holdings only; a short is
  // measured on its own, as shortExposure, against its own limit. Alpaca reports
@@ -423,10 +424,6 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
  if(o.side==='buy'){
   check(!(position?.held<0),'SHORT_POSITION','This symbol is held short; buy it back with a cover instead.');
   if(policy.transition)check(!policy.transition.inventory.some(row=>row.symbol===o.symbol),'TRANSITION_ORIGINAL_BUY','Original transition inventory cannot be repurchased during the transition.');
-  // Gating buys on coverage is only coherent while something is maintaining
-  // coverage. With protection off every holding reads as a gap, so this would
-  // block every buy for ever -- the nine-day NEE deadlock on every symbol.
-  if(policy.protectionRequired!==false)check(s.protectionReady!==false,'PROTECTION_UNRESOLVED','Existing reviewed protection is unresolved.');
   check(meetsMinimumBuy(o),'MINIMUM_BUY','Buy orders must have at least one dollar of reviewed notional value.');
   // Short-sale proceeds land in cash but are owed back, so a long may not
   // spend them: that would be buying stock with borrowed money.
@@ -459,13 +456,13 @@ export function validateLiveSnapshot({intent,snapshot,now,policy=LIVE_POLICY}){
   // Shares a working buy-stop already reserves are not free to cover: two
   // closing orders for the same shares would buy back more than is short.
   let reserved=0;for(const order of s.orders)if(order.symbol===o.symbol&&order.side==='buy'&&WORKING_ORDER_STATES.includes(order.status))reserved+=Math.max(0,n(order.qty,'Order quantity')-n(order.filled_qty,'Filled quantity'));
-  check(qty<=Math.abs(position.held)-reserved,'INSUFFICIENT_SHARES','The cover exceeds the short shares not already reserved by its stop.');
+  check(qty<=Math.abs(position.held)-reserved,'INSUFFICIENT_SHARES',`The cover exceeds the ${o.symbol} short shares not reserved by its stop. Open the ${o.symbol} holding and tap "Cancel this stop" first.`);
   check(notional<=Math.floor(cash*100)/100-buffer,'INSUFFICIENT_CASH','The cover exceeds available cash after the cash buffer.');
  }else{
   if(policy.transition){
    check(transitionInventoryAllows(policy,o.symbol,s.positions.find(row=>row.symbol===o.symbol)?.qty),'TRANSITION_INVENTORY','Only verified remaining initial transition inventory may be sold.');
   }
-  check(qty<=(position?.held>0?position.available:0),'INSUFFICIENT_SHARES','The sell exceeds available shares; reserved shares and short sales are blocked.');
+  check(qty<=(position?.held>0?position.available:0),'INSUFFICIENT_SHARES',`The sell exceeds available ${o.symbol} shares. If a stop reserves them, open the ${o.symbol} holding and tap "Cancel this stop" (or "Cancel this broker stop") first.`);
  }
  // There is deliberately no day-trade count here. FINRA retired the
  // pattern-day-trader rule on 2026-06-04 and Alpaca removed pattern_day_trader

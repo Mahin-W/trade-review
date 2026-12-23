@@ -809,19 +809,24 @@ test('local non-dispatch proof cannot acknowledge a different or malformed histo
  }
 });
 
-test('new protected buys require recent maintenance while covered sells and read-only recovery remain available',async()=>{
- const h=harness();try{
-  await h.db.prepare("DELETE FROM health_observations WHERE component='protection'").run();await h.service().activate();
-  assert.equal((await h.service().status()).protectionReady,false);
-  await assert.rejects(h.service().create(payload()),e=>e.code==='PROTECTION_UNRESOLVED');
-  assert.equal((await h.service().maintainProtection()).healthy,true);assert.equal((await h.service().status()).protectionReady,true);
-  assert.equal(h.writes().filter(c=>c.method==='POST').length,0);
-  h.state.now+=900001;await h.service().reconcileAll();
-  assert.equal((await h.service().status()).protectionReady,false);await assert.rejects(h.service().create(payload()),e=>e.code==='PROTECTION_UNRESOLVED');
-  const sale=payload();sale.order.side='sell';sale.order.limitPrice='99.99';delete sale.protection;h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];
-  const draft=await h.service().create(sale);assert.equal(draft.intent.state,'PENDING');
-  assert.equal((await h.service().decide(draft.intent.id,{decision:'approve',payloadHash:draft.intent.payloadHash})).intent.state,'ACKNOWLEDGED');
- }finally{h.close();}
+test('no card waits on protection health: stale, unresolved or unreadable protection blocks no buy or sell',async()=>{
+ for(const break_ of [
+  h=>h.db.prepare("DELETE FROM health_observations WHERE component='protection'").run(),
+  h=>h.db.prepare("UPDATE health_observations SET ok=0,code='PROTECTION_UNRESOLVED' WHERE component='protection'").run(),
+  h=>h.db.prepare("UPDATE health_observations SET ok=0,code='PROTECTION_UNAVAILABLE',last_success=1 WHERE component='protection'").run()]){
+  for(const side of ['buy','sell']){
+   const h=harness();try{
+    await h.service().activate();await break_(h);
+    assert.equal((await h.service().status()).protectionReady,false);
+    const card=payload();delete card.protection;
+    if(side==='sell'){card.order.side='sell';card.order.limitPrice='99.99';h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];}
+    const context=await h.service().context(['AAPL']);
+    assert.ok(!context.drafting.blockers.includes('PROTECTION_UNRESOLVED'),String(context.drafting.blockers));
+    const draft=await h.service().create(card);assert.equal(draft.intent.state,'PENDING');
+    assert.equal((await h.service().decide(draft.intent.id,{decision:'approve',payloadHash:draft.intent.payloadHash})).intent.state,'ACKNOWLEDGED');
+   }finally{h.close();}
+  }
+ }
 });
 test('reviewed protection survives ticket expiry and discretionary pause, without changing its exact GTC stop',async()=>{
  const h=harness();try{
@@ -1422,8 +1427,8 @@ test('a protect card is accepted while protection is unresolved, because it is t
   const result=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
   assert.equal(result.placed,true);
   assert.equal(h.calls.filter(c=>c.method==='STOP').length,1);
-  // A buy under the same conditions is still refused.
-  await assert.rejects(h.service().create(payload()),error=>error.code==='PROTECTION_UNRESOLVED');
+  // A buy under the same conditions is accepted too.
+  assert.equal((await h.service().create(payload())).intent.state,'PENDING');
  }finally{h.close();}
 });
 
@@ -1601,7 +1606,7 @@ test('with protection off the desk stops advertising a protection mandate it no 
  assert.ok(!listed.trading.blockReasons.includes('PROTECTION_UNRESOLVED'));
 });
 
-test('with protection off an uncovered holding no longer blocks every buy',async()=>{
+test('an uncovered holding blocks no buy, with protection on or off',async()=>{
  // This is the trap the flag exists to avoid. Cancelling a stop makes
  // covered!==bought, which sets unresolvedProtection and pins protectionReady
  // false. While a mandate is in force that is correct. With no mandate it
@@ -1610,7 +1615,7 @@ test('with protection off an uncovered holding no longer blocks every buy',async
  const on=harness();await on.service().activate();
  on.state.positions=[{symbol:'AAPL',qty:'6',qty_available:'6',market_value:'600'}];
  on.db.prepare("UPDATE health_observations SET ok=0,code='PROTECTION_UNRESOLVED' WHERE component='protection'").run();
- await assert.rejects(()=>on.service().create(payload()),error=>error.code==='PROTECTION_UNRESOLVED'||/PROTECTION_UNRESOLVED/.test(String(error?.message)));
+ assert.equal((await on.service().create(payload())).intent.state,'PENDING');
 
  const off=await unhedgedHarness();
  off.state.positions=[{symbol:'AAPL',qty:'6',qty_available:'6',market_value:'600'}];
@@ -1696,8 +1701,7 @@ test('only an explicit false turns protection off',async()=>{
   if(value!==undefined)h.env.AUTOMATIC_PROTECTION_ENABLED=value;
   await h.service().activate();
   assert.equal((await h.service().list()).protection.automaticNewPositionProtection,true,`value ${JSON.stringify(value)} must keep protection on`);
-  await assert.rejects(()=>h.service().create(bareBuy()),
-   error=>error!=null,`value ${JSON.stringify(value)} must still demand a stop`);
+  assert.equal((await h.service().create(bareBuy())).intent.state,'PENDING',`value ${JSON.stringify(value)}: a buy needs no stop`);
  }
 });
 
@@ -1944,6 +1948,22 @@ test('an open short whose stop is gone still blocks another short',async()=>{
   const context=await h.service().context(['NVDA']);
   assert.ok(context.drafting.symbols[0].shortBlockers.includes('PROTECTION_UNRESOLVED'));
  }finally{h.close();}
+});
+test('an open short whose stop is gone blocks no long buy and no sell',async()=>{
+ for(const side of ['buy','sell']){
+  const h=await staleLongHarness();try{
+   const card=await h.service().create({...shortCard(),order:{...shortCard().order,symbol:'MSFT'}});
+   const sent=await h.service().decide(card.intent.id,{decision:'approve',payloadHash:card.intent.payloadHash});
+   Object.assign(h.state.sent.get(sent.intent.clientOrderId),{status:'filled',filled_qty:'2',filled_avg_price:'99.99'});
+   h.state.positions.push({symbol:'MSFT',qty:'-2',qty_available:'-2',market_value:'-200'});h.state.account.short_market_value='-200';
+   await h.service().reconcileAll();h.state.orders.length=0;h.state.now+=3600000;await h.service().reconcileAll();
+   const next=payload();delete next.protection;
+   if(side==='sell'){next.order.side='sell';next.order.limitPrice='99.99';}
+   const draft=await h.service().create(next);
+   const done=await h.service().decide(draft.intent.id,{decision:'approve',payloadHash:draft.intent.payloadHash});
+   assert.equal(done.intent.state,'ACKNOWLEDGED',String(done.intent.reason));
+  }finally{h.close();}
+ }
 });
 test('a filled long with no stop is retired once its shares are gone, not before',async()=>{
  const h=await staleLongHarness();try{

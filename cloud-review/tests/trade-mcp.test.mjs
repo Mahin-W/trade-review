@@ -453,8 +453,8 @@ test('the tool stops advertising protect cards when protection is off',async t=>
  assert.match(seen.get('create_trade_proposal:false'),/NOT accepted on this account/);
  assert.match(seen.get('create_trade_proposal:false'),/do not treat coverage none .* as a problem to fix/);
  // The exit-pair instruction is retracted on the same flag, for the same reason.
- assert.match(seen.get('create_trade_proposal:true'),/Supply protection.takeProfitPrice to attach a one-cancels-other exit pair/);
- assert.doesNotMatch(seen.get('create_trade_proposal:false'),/Supply protection.takeProfitPrice/);
+ assert.match(seen.get('create_trade_proposal:true'),/supply protection.takeProfitPrice to attach a one-cancels-other exit pair/);
+ assert.doesNotMatch(seen.get('create_trade_proposal:false'),/supply protection.takeProfitPrice/);
  assert.match(seen.get('create_trade_proposal:false'),/Do NOT send protection with an order/);
 });
 

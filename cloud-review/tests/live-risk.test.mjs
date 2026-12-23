@@ -147,20 +147,15 @@ test('whole-share buys below one dollar reject while small covered fractional se
  f.snapshot.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'.5'}];f.snapshot.positions[0].market_value='0.5';assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
 });
 
-test('new buys require a reviewed whole-share stop below the fresh bid and healthy coverage',()=>{
- const f=fixture();f.intent.payload.order.qty='1';delete f.intent.payload.protection;
- assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_REQUIRED');
+test('a buy needs no stop and never waits on coverage, but a supplied stop is still checked',()=>{
+ const f=fixture();f.intent.payload.order.qty='1';delete f.intent.payload.protection;f.snapshot.protectionReady=false;
+ assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
  f.intent.payload.protection={type:'stop',stopPrice:'95.00',timeInForce:'gtc',extendedHours:false};
  assert.doesNotThrow(()=>risk.validateLiveSnapshot(f));
- // A stop above the fresh bid is still its own distinct rejection. The quote is
- // widened here so the stop can clear the 2% minimum distance and still sit
- // above the bid, which a one-cent spread makes impossible.
  f.snapshot.quote.bp=96;f.snapshot.quote.ap=96.5;
  f.intent.payload.protection.stopPrice='97.00';assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_PRICE');
  f.snapshot.quote.bp=99.99;f.snapshot.quote.ap=100;
- f.intent.payload.protection.stopPrice='95.00';f.snapshot.protectionReady=false;
- assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_UNRESOLVED');
- delete f.snapshot.protectionReady;f.intent.payload.order.qty='0.4';
+ f.intent.payload.protection.stopPrice='95.00';f.intent.payload.order.qty='0.4';
  assert.throws(()=>risk.validateLiveSnapshot(f),error=>error.code==='PROTECTION_REQUIRED');
 });
 

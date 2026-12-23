@@ -14,9 +14,9 @@ test('only the owner route normalizes minimal orders and never performs an appro
  assert.deepEqual(f.calls[0].order,minimal.order);assert.match(f.calls[0].rationale,/Owner-entered manual order/);
  assert.equal((await response.json()).intent.payload.sources[0].url,origin+'/#trade-ticket');
 });
-test('signed-out, non-owner, cross-origin, missing protection and injected authority are denied before creation',async t=>{
+test('signed-out, non-owner, cross-origin, a short without its stop and injected authority are denied before creation',async t=>{
  for(const [identity,status]of [[null,401],[{id:'other'},403]]){const f=fixture(t,identity);assert.equal((await f.request()).status,status);assert.equal(f.calls.length,0);}
  const f=fixture(t);assert.equal((await f.request(minimal,'https://foreign.example.com')).status,403);
- for(const input of [{...minimal,order:{...minimal.order,side:'buy',qty:'1'}},{...minimal,contextReceiptId:crypto.randomUUID()},{...minimal,origin:'claude'}])assert.equal((await f.request(input)).status,400);
+ for(const input of [{...minimal,order:{...minimal.order,side:'short',qty:'1'}},{...minimal,contextReceiptId:crypto.randomUUID()},{...minimal,origin:'claude'}])assert.equal((await f.request(input)).status,400);
  assert.equal(f.calls.length,0);
 });

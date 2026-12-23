@@ -17,7 +17,7 @@ test('minimal owner-entered order receives honest non-research audit metadata wi
 });
 test('manual simplification keeps strict order/protection and rejects injected origin or model authority',()=>{
  assert.equal(typeof api.normalizeManualOrder,'function');
- for(const input of [{order:buy.order},{...buy,protection:{...buy.protection,stopPrice:'101.00'}},{...buy,order:{...buy.order,qty:'0.5'}},{...sell,protection:buy.protection},{...sell,origin:'claude'},{...sell,contextReceiptId:crypto.randomUUID()},{...sell,sources:[]},{...sell,rationale:'',risk:'',sources:[]}])assert.throws(()=>api.normalizeManualOrder(input,{origin}),e=>e.status===400);
+ for(const input of [{order:{...buy.order,side:'short'}},{...buy,protection:{...buy.protection,stopPrice:'101.00'}},{...buy,order:{...buy.order,qty:'0.5'}},{...sell,protection:buy.protection},{...sell,origin:'claude'},{...sell,contextReceiptId:crypto.randomUUID()},{...sell,sources:[]},{...sell,rationale:'',risk:'',sources:[]}])assert.throws(()=>api.normalizeManualOrder(input,{origin}),e=>e.status===400);
  for(const value of ['', 'http://review.example.com','https://review.example.com/path','https://review.example.com:8443'])assert.throws(()=>api.normalizeManualOrder(sell,{origin:value}));
  assert.throws(()=>normalizeTradePayload(sell),e=>e.status===400,'Claude/shared payload validation must remain strict');
 });

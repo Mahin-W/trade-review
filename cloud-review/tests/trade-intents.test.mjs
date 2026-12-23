@@ -567,7 +567,7 @@ test('optional reviewed protection is exact and hash-bound while legacy payloads
  assert.doesNotThrow(()=>validateProtectivePlan(protectedValue));
  assert.notEqual(await hashTradeProposalPayload(protectedValue),await hashTradeProposalPayload({...protectedValue,protection:{...protectedValue.protection,stopPrice:'94.00'}}));
  assert.equal(Object.hasOwn(normalizeTradePayload(value),'protection'),false);
- assert.throws(()=>validateProtectivePlan(value));
+ assert.equal(validateProtectivePlan(value),null);
  for(const change of [{qty:'0.4'},{qty:'1.1'}])assert.throws(()=>validateProtectivePlan({...protectedValue,order:{...value.order,...change}}));
  for(const change of [{stopPrice:'100.00'},{stopPrice:'95.001'},{extendedHours:true},{timeInForce:'day'},{type:'stop_limit'},{extra:true}])assert.throws(()=>normalizeTradePayload({...protectedValue,protection:{...protectedValue.protection,...change}}));
  assert.throws(()=>normalizeTradePayload({...protectedValue,order:{...value.order,side:'sell'}}));
