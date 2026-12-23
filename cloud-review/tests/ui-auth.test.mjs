@@ -508,16 +508,16 @@ test('partial research coverage stays visible in Research when opening the simpl
   const card=h.elements.get('research-reports').children[0];
   const summary=descendants(card).find(el=>el.tagName==='SUMMARY');
   assert.match(descendants(summary).map(el=>el.textContent).join(' '),/Limited source coverage/);
-  assert.match(h.text(),/2 source retrievals were unavailable/);
+  assert.match(h.text(),/Only 1 source loaded, fewer than the 4 expected/);
   assert.match(h.text(),/model-reported.*not independently verified/);
   descendants(card).find(el=>el.tagName==='BUTTON').events.get('click')();await h.settle();
   assert.equal(h.elements.has('trade-risk'),false);
-  assert.match(h.text(),/2 source retrievals were unavailable/);
+  assert.match(h.text(),/Only 1 source loaded, fewer than the 4 expected/);
   assert.equal(h.requests.some(r=>r.path==='/api/trade-intents'&&r.method==='POST'),false);
 });
 
 test('legacy and complete-declared research do not claim independent verification',async()=>{
-  const complete={...researchReport('347cb4d8-abaa-4912-8015-4e9bac5d940e'),sourceCoverage:{sourceCount:1,unavailableSources:0,sourceVerification:'model_reported_unverified'}};
+  const complete={...researchReport('347cb4d8-abaa-4912-8015-4e9bac5d940e'),sourceCoverage:{sourceCount:4,unavailableSources:2,sourceVerification:'model_reported_unverified'}};
   const h=await makeHarness({enrolled:true,authenticated:true,reports:[researchReport(),complete]});
   assert.equal(h.elements.get('research-reports').children.length,2);
   assert.doesNotMatch(h.text(),/Limited source coverage/);

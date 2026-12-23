@@ -28,7 +28,10 @@ export function validResearchRunKey(key){return typeof key==='string'&&(/^(?:res
 // elsewhere -- 3 of 6 searches but 5 of 5 sources -- so only its source cap moves.
 // Raising these without raising the prompts would flag every run overBudget, and
 // raising the prompts without these would do the same; they move together.
-function limits(row){return row.kind==='scheduled'&&row.scheduled_hour===9?{webSearches:6,sourceOpens:8,market:3,context:2,proposal:0,reportWords:400,sources:7}:row.kind==='scheduled'?{webSearches:8,sourceOpens:10,market:3,context:3,proposal:5,reportWords:400,sources:7}:{webSearches:6,sourceOpens:8,market:3,context:3,proposal:5,reportWords:400,sources:5};}
+// Source caps leave room to replace pages that fail to load and still reach
+// RESEARCH_LIMITS.minSources: on the 14 days to 2026-12-23, 36 of 66 runs ended
+// below four loaded sources.
+function limits(row){const {runSources:sources,runSourceOpens:sourceOpens}=RESEARCH_LIMITS;return row.kind==='scheduled'&&row.scheduled_hour===9?{webSearches:6,sourceOpens,market:3,context:2,proposal:0,reportWords:400,sources}:row.kind==='scheduled'?{webSearches:8,sourceOpens,market:3,context:3,proposal:5,reportWords:400,sources}:{webSearches:6,sourceOpens,market:3,context:3,proposal:5,reportWords:400,sources};}
 function progress(row){
  const cap=limits(row),used={market:row.used_market,context:row.used_context,proposal:row.used_proposal};
  return {budget:{used,remaining:Object.fromEntries(Object.entries(used).map(([operation,count])=>[operation,Math.max(0,cap[operation]-count)]))},publicResearchSaved:Boolean(row.public_report_id&&row.coverage),privateStarted:row.private_started===1};
@@ -58,7 +61,7 @@ function coverage(value,row,at){
  // honest evidence. The budget stays an instruction in the prompts; here an
  // overrun is RECORDED, never punished. The admitted tool counts
  // (market/context/proposal) are gated before the spend and stay hard.
- for(const key of ['searches','sourceOpens','unavailableSources'])if(!Number.isInteger(value[key])||value[key]<0||value[key]>1000)fail(400,'Declared research coverage must be whole, non-negative and plausible counts.');
+ for(const key of ['searches','sourceOpens','unavailableSources'])if(!Number.isInteger(value[key])||value[key]<0||value[key]>RESEARCH_LIMITS.coverageCount)fail(400,'Declared research coverage must be whole, non-negative and plausible counts.');
  const overBudget=Object.fromEntries([['searches',cap.webSearches],['sourceOpens',cap.sourceOpens],['sources',cap.sources]]
   .filter(([key,max])=>(key==='sources'?value.sources?.length??0:value[key])>max)
   .map(([key,max])=>[key,(key==='sources'?value.sources.length:value[key])-max]));

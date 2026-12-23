@@ -407,9 +407,10 @@ function validResearchReport(report) {
 }
 
 function researchSourceGap(report) {
-  const count=report.sourceCoverage?.unavailableSources;
-  return Number.isInteger(count)&&count>0
-    ? `${count} source retrieval${count===1?' was':'s were'} unavailable. This report has limited source coverage; review its omissions and risks.` : '';
+  // Mirrors RESEARCH_LIMITS.minSources. Failed retrievals that other sources replaced are not a gap.
+  const count=report.sourceCoverage?.sourceCount;
+  return Number.isInteger(count)&&count<4
+    ? `Only ${count} source${count===1?'':'s'} loaded, fewer than the 4 expected. This report has limited source coverage; review its omissions and risks.` : '';
 }
 
 function safeSourceURL(value) {

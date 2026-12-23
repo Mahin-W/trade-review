@@ -4,6 +4,12 @@ import { ReviewError } from './errors.mjs';
 // Text and URLs are inert data here; callers must render them as text, not HTML.
 export const RESEARCH_LIMITS = Object.freeze({
   reportCharacters: 12_000, titleCharacters: 120, sources: 12,
+  // Source budget, shared by the run writer and the list reader so the two can
+  // never disagree. A report backed by fewer than minSources loaded sources is
+  // shown as limited coverage (public/app.js mirrors minSources, sources and
+  // displayedUnavailable; tests/research-coverage.test.mjs holds them equal).
+  minSources: 4, runSources: 8, runSourceOpens: 14,
+  coverageCount: 1000, displayedUnavailable: 8,
   sourceTitleCharacters: 160, sourceUrlCharacters: 2_048,
   payloadBytes: 60_000, ageMilliseconds: 24 * 60 * 60 * 1_000,
   futureMilliseconds: 5 * 60 * 1_000, retentionDays: 90,
@@ -152,16 +158,16 @@ export async function listResearch(db, owner, now = Date.now()) {
     let coverage;
     try{coverage=JSON.parse(row.run_coverage);}catch{throw new ReviewError(503,'Research source coverage is unavailable.');}
     // These bounds are the ones research-runs.mjs ENFORCES when it saves
-    // coverage (sources 1..12, counts whole and <=1000). Overruns of the soft
+    // coverage (the shared RESEARCH_LIMITS bounds). Overruns of the soft
     // search/open budgets are recorded, not punished, so older or busier runs
     // legitimately hold 7 sources or 10 opens. Tighter bounds here once made
     // one such row fail the WHOLE list with a 503 and blanked the Research page.
     if(!Array.isArray(coverage?.sources)||coverage.sources.length<1||coverage.sources.length>RESEARCH_LIMITS.sources||
-      !Number.isInteger(coverage.unavailableSources)||coverage.unavailableSources<0||coverage.unavailableSources>1000||
-      !Number.isInteger(coverage.sourceOpens)||coverage.sourceOpens<coverage.sources.length+coverage.unavailableSources||coverage.sourceOpens>1000){
+      !Number.isInteger(coverage.unavailableSources)||coverage.unavailableSources<0||coverage.unavailableSources>RESEARCH_LIMITS.coverageCount||
+      !Number.isInteger(coverage.sourceOpens)||coverage.sourceOpens<coverage.sources.length+coverage.unavailableSources||coverage.sourceOpens>RESEARCH_LIMITS.coverageCount){
       throw new ReviewError(503,'Research source coverage is unavailable.');
     }
-    return {...report,sourceCoverage:{sourceCount:coverage.sources.length,unavailableSources:Math.min(coverage.unavailableSources,8),sourceVerification:'model_reported_unverified'}};
+    return {...report,sourceCoverage:{sourceCount:coverage.sources.length,unavailableSources:Math.min(coverage.unavailableSources,RESEARCH_LIMITS.displayedUnavailable),sourceVerification:'model_reported_unverified'}};
   });
 }
 

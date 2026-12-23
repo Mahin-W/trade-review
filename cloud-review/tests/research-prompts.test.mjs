@@ -170,11 +170,11 @@ test('terminal receipts require completed workflow and zero-card reasons remain 
  assert.match(morning,/ranked exits\/retains\/new ideas with reasons, investment gap\/binding constraints/);
 });
 test('bounded public work and compact private summaries preserve subscription efficiency',()=>{
- assert.match(hourly,/Max 8 searches\/10 attempted opens\/3 compact market calls\/7 sources\/400-word report\/5 candidates/);
- assert.match(morning,/Max 6 searches\/8 attempted opens\/3 compact market calls\/7 sources\/400-word report\/3 research candidates/);
+ assert.match(hourly,/Max 8 searches\/14 attempted opens\/3 compact market calls\/8 sources\/400-word report\/5 candidates/);
+ assert.match(morning,/Max 6 searches\/14 attempted opens\/3 compact market calls\/8 sources\/400-word report\/3 research candidates/);
  // The prompt's numbers must equal the server's, or every run is flagged
  // overBudget for obeying its own instructions.
- assert.match(hourly,/Opens are the evidence; searches only locate it/);
+ assert.match(hourly,/Searches only locate; opens are the evidence/);
  each([/No extra model run\/cadence/]);
  assert.match(hourly,/PRIVATE: reviewed\/total\/hold\/exit\/unavailable/);
  assert.match(schedule.promptGeneration.status,/Local.*live Claude save\/readback.*pending/);

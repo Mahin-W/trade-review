@@ -938,3 +938,23 @@ without the field hiding the whole page.
 ## One over-budget research row blanked the whole Research page
 
 On 2026-12-21 the Research page showed "Research could not be loaded". `listResearch` re-checked each report's stored run coverage against the **old** bounds (at most 5 sources, 8 source opens) and threw a 503 for the entire list on the first row that exceeded them. Runs on 2026-12-17 had saved 7 sources and 10 opens, which `research-runs.mjs` deliberately records rather than punishes, so the saved data was valid and the reader was the stale copy. The reader now uses the bounds the writer enforces (1 to 12 sources, whole counts up to 1000) and clamps the displayed unavailable-source count to the browser's limit of 8. Structurally malformed coverage still fails safe with a 503. A planted regression in `tests/research-store.test.mjs` (7 sources, 10 opens) fails without the fix.
+
+## Every report needs four loaded sources
+
+About a quarter of recent runs had a failed page retrieval, and the desk warned
+"limited source coverage" for any failure, however many other pages had loaded.
+The larger problem was thinner: in the 14 days to December 23, 2026, 36 of 66
+runs ended with fewer than four loaded sources.
+
+- **Warning rule.** A report shows limited coverage only when fewer than 4
+  sources loaded. Failed retrievals that other sources replaced show nothing.
+- **Budget.** A run may list 8 sources from up to 14 opens (previously 7 and
+  10), so failed pages can be replaced.
+- **One set of limits.** `RESEARCH_LIMITS` in `src/research-store.mjs` feeds both
+  the run writer and the list reader. `public/app.js` mirrors three of them and a
+  test holds them equal.
+- **Prompts.** The policy and the scheduled prompts require at least 4
+  independent loaded sources, replacing pages that fail.
+
+The server does not reject a report with fewer than four sources: the research
+has already been paid for, so it is stored and labeled instead.
