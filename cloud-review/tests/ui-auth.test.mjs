@@ -1585,9 +1585,11 @@ test('the monitor pill ignores expected and unverifiable records but shows real 
   const at=new Date().toISOString();
   const row=(component,code)=>({component,subject:'',ok:false,code,lastAttemptAt:at,lastSuccessAt:null,consecutiveFailures:1});
   const incident=(kind,code)=>({id:crypto.randomUUID(),kind,subject:'',code,firstSeenAt:at,lastSeenAt:at,resolvedAt:null,notification:{accepted:0,failed:0,deliveryConfirmed:false}});
-  h.backend.health=healthStatus({healthy:false,observations:[row('requests','UNVERIFIED'),row('protection','PROTECTION_UNRESOLVED')],
-    incidents:[incident('requests','UNVERIFIED'),incident('protection','PROTECTION_UNRESOLVED')]});
+  h.backend.health=healthStatus({healthy:false,observations:[row('requests','UNVERIFIED')],incidents:[incident('requests','UNVERIFIED')]});
   await h.click('refresh'); assert.equal(monitorPill(h),'ok:OK');
+  // The server raises this only for a short now, so it must be seen.
+  h.backend.health=healthStatus({healthy:false,observations:[row('protection','PROTECTION_UNRESOLVED')],incidents:[incident('protection','PROTECTION_UNRESOLVED')]});
+  await h.click('refresh'); assert.equal(monitorPill(h),'warn:1 issue');
   h.backend.health=healthStatus({healthy:false,observations:[row('broker','BROKER_UNAVAILABLE')],incidents:[incident('broker','BROKER_UNAVAILABLE')]});
   await h.click('refresh'); assert.equal(monitorPill(h),'warn:1 issue');
   h.backend.health=healthStatus({healthy:false,lastCronAt:new Date(Date.now()-600000).toISOString()});
@@ -1784,10 +1786,10 @@ test('a buy stop is optional; a supplied one needs whole shares and shows the ex
  h.contextPayloadLeft=request.body;
  assert.equal(h.run(`sameTradePayload(${JSON.stringify(request.body)},${JSON.stringify(changed)})`),false);
 });
-test('a buy without a stop can be approved and says no stop will be placed',async()=>{
+test('a buy without a stop can be approved and is never nagged about a stop',async()=>{
  const base=tradeIntent(),bare={...base,payload:{...base.payload,order:{...base.payload.order,side:'buy',qty:'1'}}};
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus(),intents:[bare]});
- assert.match(h.text(),/No protective stop comes with this buy/);
+ assert.doesNotMatch(h.text(),/No protective stop|left unprotected|add one later/);
  assert.equal(h.tradeButtons().find(b=>b.dataset.decision==='approve').disabled,false);
 });
 
@@ -2951,34 +2953,22 @@ test('an empty desk says so rather than showing an empty box',async()=>{
   assert.equal(h.elements.get('alerts-count').textContent,'Nothing outstanding');
 });
 
-test('a holding row says whether it is actually protected, and the exposed ones can be isolated',async()=>{
- // Coverage lived in a collapsed disclosure on another tab, so on the screen
- // where you decide what to sell, an unprotected position looked exactly like
- // a covered one.
+test('only a short is flagged for a missing stop; a long never is',async()=>{
  const base=positionSnapshot().positions[0];
  const broker={...positionSnapshot(),positionsCount:2,positions:[base,{...base,symbol:'MSFT',qtyAvailable:'2.5'}]};
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker,trading:tradingStatus()});
- h.backend.protection={automaticNewPositionProtection:true,guaranteedFill:false,unresolvedProtection:0,
-  positions:[{symbol:'AAPL',coverage:'full',heldQty:'2.5',protectedQty:'2.5',unprotectedQty:'0'},
-             {symbol:'MSFT',coverage:'none',heldQty:'2.5',protectedQty:'0',unprotectedQty:'2.5'}],
-  reviewedChildren:[{id:'12345678-1234-1234-1234-123456789abc',parentId:tradeIntent().id,parentPayloadHash:'b'.repeat(64),
-    symbol:'AAPL',qty:2,filledQty:0,stopPrice:'95.00',state:'ACKNOWLEDGED'}]};
+ h.backend.protection={automaticNewPositionProtection:false,guaranteedFill:false,unresolvedProtection:0,reviewedChildren:[],
+  positions:[{symbol:'AAPL',coverage:'none',heldQty:'2.5',protectedQty:'0',unprotectedQty:'2.5'},
+             {symbol:'MSFT',coverage:'none',heldQty:'2.5',protectedQty:'0',unprotectedQty:'2.5'}]};
  await h.click('refresh');
  const rows=()=>descendants(h.elements.get('holdings-list')).map(node=>node.textContent).join(' ');
- assert.match(rows(),/Stop \$95\.00/,'a covered holding must show the stop it is covered by');
- assert.match(rows(),/No stop/,'an uncovered holding must say so on its own row');
- assert.match(rows(),/Shares reserved/,'AAPL has 0.5 of 2.5 available, so its shares are reserved');
-
- const chips=descendants(h.elements.get('holding-filters')).filter(node=>node.tagName==='BUTTON');
- const exposed=chips.find(node=>node.textContent.startsWith('No complete stop'));
- assert.ok(exposed,'an exposed-positions filter must appear when something is exposed');
- assert.match(exposed.textContent,/1$/,'and it must count them');
- exposed.events.get('click')();await h.settle();
- assert.match(rows(),/MSFT/);
- assert.doesNotMatch(rows(),/AAPL/,'the filter must actually remove the covered holding');
- exposed.events.get('click')();await h.settle();
- assert.match(rows(),/AAPL/,'and tapping it again must restore the full list');
- assert.equal(h.requests.some(request=>request.method==='POST'),false,'filtering must never send anything');
+ // Planted regression: an unhedged long must produce no warning anywhere.
+ assert.doesNotMatch(rows(),/No stop|Stop unknown|Part covered/);
+ assert.match(rows(),/Shares reserved/,'broker-reserved shares are still reported');
+ assert.equal(descendants(h.elements.get('holding-filters')).some(node=>node.textContent.startsWith('Short without stop')),false);
+ assert.doesNotMatch(h.text(),/no complete (buy-)?stop|unprotected/i);
+ assert.match(h.run('String(holdingIsExposed({side:"short",symbol:"AAPL"}))'),/true/,'an uncovered short is still exposed');
+ assert.equal(h.run('String(holdingIsExposed({side:"long",symbol:"AAPL"}))'),'false');
 });
 
 test('a buy card states the money at stake, not just a quantity and two prices',async()=>{
@@ -3568,6 +3558,16 @@ test('a protect card that reports a filled quantity is refused, not shown',async
 });
 
 // --- Unhedged buys in the browser ----------------------------------------
+test('the manual ticket refuses a stop on a buy when automatic protection is off',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus()});
+ h.backend.protection={automaticNewPositionProtection:false,guaranteedFill:false,positions:[],reviewedChildren:[],unresolvedProtection:0};
+ await h.click('refresh');
+ h.fillTrade();h.elements.get('trade-side').value='buy';h.elements.get('trade-qty').value='1';h.elements.get('trade-stop').value='95.00';
+ await h.click('trade-create');
+ assert.equal(h.requests.filter(r=>r.method==='POST').length,0);
+ assert.match(h.text(),/Buys carry no stop/);
+});
+
 test('an unprotected buy is approvable when the desk says stops are not required',async()=>{
  // The client refuses to approve terms it cannot verify, so a buy with no stop
  // would be rendered with a permanently blocked approve button while the server
@@ -3582,10 +3582,9 @@ test('an unprotected buy is approvable when the desk says stops are not required
  assert.ok(approve,'an unprotected buy must still render its approve button');
  assert.equal(approve.disabled,false);
  const text=tradeNodes(h).map(node=>node.textContent).join(' ');
- // And it must say what the owner is accepting, in plain words.
- assert.match(text,/No protective stop comes with this buy/);
- assert.match(text,/nothing will limit the loss/);
- assert.match(text,/This position is left unprotected/);
+ // Planted regression: longs never get a stop, and nothing asks for one.
+ assert.doesNotMatch(text,/No protective stop|nothing will limit the loss|left unprotected/);
+ assert.doesNotMatch(text,/No stop is placed/);
  assert.doesNotMatch(text,/request a new protected buy review/);
 });
 

@@ -24,7 +24,16 @@ const todaySchema=z.object({status:z.enum(['available','unavailable']),reason:z.
  open:price,high:price,low:price,last:price,vwap:price,iexVolume:z.number().finite().nonnegative().max(1e13).nullable(),previousClose:price,
  changePercent:pct,fromOpenPercent:pct,rangePositionPercent:z.number().finite().min(0).max(100).nullable(),excessVsSPYPercentagePoints:pct});
 const UNAVAILABLE_TODAY={status:'unavailable',reason:'INVALID_RESPONSE',sessionDate:null,asOf:null,open:null,high:null,low:null,last:null,vwap:null,iexVolume:null,previousClose:null,changePercent:null,fromOpenPercent:null,rangePositionPercent:null,excessVsSPYPercentagePoints:null};
-const positionSchema=z.object({symbol,qty:signed,qtyAvailable:signed,marketValue:signed,
+// Soft stop: a long down at least max(2%, 2 daily moves) from its average entry
+// should be proposed for sale by the research run. Optional so snapshots saved
+// before these fields existed still verify; null means unknown, never "fine".
+const entryFields={avgEntryPrice:z.string().max(40).optional(),unrealizedPercent:z.number().finite().optional()};
+export function softStopFields({qty,unrealizedPercent},volatility20dPercent){
+ const threshold=Number.isFinite(volatility20dPercent)&&volatility20dPercent>=0?Math.round(Math.max(2,2*volatility20dPercent/15.87)*100)/100:null;
+ if(!(Number(qty)>0))return {};
+ return {softStopPercent:threshold,softStop:threshold===null||!Number.isFinite(unrealizedPercent)?null:unrealizedPercent<=-threshold};
+}
+const positionSchema=z.object({symbol,qty:signed,qtyAvailable:signed,marketValue:signed,...entryFields,softStopPercent:z.number().finite().positive().nullable().optional(),softStop:z.boolean().nullable().optional(),
  protection:z.object({coverage:z.enum(['none','partial','full','unknown']),protectedQty:decimal.nullable(),unprotectedQty:decimal.nullable()}),
  quote:quoteSchema,history:z.object({status:z.enum(['complete','partial','unavailable']),reason:reasons,asOfDate:date,expectedThroughDate:date}),
  returns:returnSchema,relativeToSPY:relativeSchema,usableForExitReview:z.boolean(),today:todaySchema.optional()});
@@ -57,7 +66,7 @@ function reusable(row,at){if(row.valid_until<=at)fail(409,'This run already has 
 function holdings(context){
  if(!Array.isArray(context?.positions)||context.positions.length>50)fail(409,'Private portfolio review supports at most 50 holdings; no holdings were silently omitted.');
  try{
-  const values=z.array(z.object({symbol,qty:signed,qtyAvailable:signed,marketValue:signed})).parse(context.positions);
+  const values=z.array(z.object({symbol,qty:signed,qtyAvailable:signed,marketValue:signed,...entryFields})).parse(context.positions);
   // A short is a NEGATIVE quantity, with its available shares negative too.
   // Rejecting every non-positive quantity made one open short fail the whole
   // research review; zero and a sign mismatch are still refused.
@@ -81,7 +90,7 @@ function compactPosition(position,raw,context,asOf){
   });
   const protection=context.protection?.positions?.find(p=>p.symbol===position.symbol)??{coverage:'unknown',protectedQty:null,unprotectedQty:null};
   const parsedToday=todaySchema.safeParse(raw.today),today=parsedToday.success?parsedToday.data:UNAVAILABLE_TODAY;
-  return positionSchema.parse({...position,protection,quote,history,returns,relativeToSPY,usableForExitReview:usable,today});
+  return positionSchema.parse({...position,...softStopFields(position,raw.metrics?.volatility20d?.valuePercent),protection,quote,history,returns,relativeToSPY,usableForExitReview:usable,today});
  }catch{fail(503,'A private portfolio observation could not be verified.');}
 }
 

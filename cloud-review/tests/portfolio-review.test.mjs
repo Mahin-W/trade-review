@@ -196,3 +196,23 @@ test('holdings carry today’s session for intraday exits, and a bad block degra
  assert.match(saved.interpretation,/today’s partial IEX session/);
  assert.ok(api.portfolioReviewSchema.safeParse({...saved,interpretation:'Dated Alpaca IEX observations; completed adjusted sessions, not today’s intraday returns, original entry thesis, forecasts, or execution authority. Source access is private; selected-symbol context and owner approval remain required.'}).success,'a review saved before this change still verifies');
 });
+
+test('a long past max(2%, 2 daily moves) from its average entry is flagged as a soft stop',async t=>{
+ const f=await fixture(t,['AAPL','MSFT','NVDA']);
+ // 31.74% annualised volatility is a 2% daily move, so the threshold is 4%.
+ const rows=['AAPL','MSFT','NVDA'].map(symbol=>{const row=available(symbol);row.metrics.volatility20d={valuePercent:31.74};return row;});
+ delete rows[2].metrics.volatility20d;
+ f.context.positions[0]={...f.context.positions[0],avgEntryPrice:'105',unrealizedPercent:-4};
+ f.context.positions[1]={...f.context.positions[1],avgEntryPrice:'103',unrealizedPercent:-3.99};
+ f.context.positions[2]={...f.context.positions[2],avgEntryPrice:'200',unrealizedPercent:-50};
+ const saved=await f.create({readMarket:async()=>({retrievedAt:iso(AT),calendar:{status:'available'},symbols:rows,benchmark:available('SPY')})});
+ assert.deepEqual(saved.positions.map(p=>[p.avgEntryPrice,p.unrealizedPercent,p.softStopPercent,p.softStop]),
+  [['105',-4,4,true],['103',-3.99,4,false],['200',-50,null,null]]);
+});
+
+test('the soft stop floor is 2 percent and shorts never get one',()=>{
+ assert.deepEqual(api.softStopFields({qty:'1',unrealizedPercent:-2},8),{softStopPercent:2,softStop:true});
+ assert.deepEqual(api.softStopFields({qty:'1',unrealizedPercent:-1.9},8),{softStopPercent:2,softStop:false});
+ assert.deepEqual(api.softStopFields({qty:'1'},8),{softStopPercent:2,softStop:null});
+ assert.deepEqual(api.softStopFields({qty:'-1',unrealizedPercent:-90},8),{});
+});

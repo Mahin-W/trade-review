@@ -1921,7 +1921,8 @@ async function staleLongHarness(){
 const protectionHealth=async h=>h.db.prepare("SELECT ok,code FROM health_observations WHERE component='protection' AND subject=''").first();
 test('a stale unstopped long does not block a new short when no short is open',async()=>{
  const h=await staleLongHarness();try{
-  assert.equal((await protectionHealth(h)).code,'PROTECTION_UNRESOLVED');
+  // Planted regression: an unhedged long must never fail the protection check.
+  assert.deepEqual({...(await protectionHealth(h))},{ok:1,code:'OK'});
   const context=await h.service().context(['MSFT']);
   assert.ok(!context.drafting.symbols[0].shortBlockers.includes('PROTECTION_UNRESOLVED'),String(context.drafting.symbols[0].shortBlockers));
   const short=shortCard();short.order.symbol='MSFT';
@@ -1932,7 +1933,7 @@ test('a stale unstopped long does not block a new short when no short is open',a
 });
 test('a failed protection monitor still blocks a new short',async()=>{
  const h=await staleLongHarness();try{
-  await h.db.prepare("UPDATE health_observations SET code='PROTECTION_UNAVAILABLE' WHERE component='protection' AND subject=''").run();
+  await h.db.prepare("UPDATE health_observations SET ok=0,code='PROTECTION_UNAVAILABLE' WHERE component='protection' AND subject=''").run();
   assert.ok((await h.service().context(['MSFT'])).drafting.symbols[0].shortBlockers.includes('PROTECTION_UNRESOLVED'));
  }finally{h.close();}
 });

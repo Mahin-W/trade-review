@@ -47,6 +47,14 @@ The general lesson, twice over now: **a client-side mirror of a server rule is a
 
 Display only; trading logic is unchanged. Surfaces are neutral and colour now means state: green on/OK/gain, grey idle, amber needs attention, red error/blocked/loss. A status strip in the top bar shows market, order availability, shorting and monitor health from data the page already loads. The Monitor pill reads “Checking…” until a current reading arrives and warns only for a late scheduled run or a real failure; unhedged-long protection records and old `UNVERIFIED` request failures stay on the Status tab. Any new health component or code added in `src/watchdog.mjs` must also be named in `public/app.js`, (a test enforces this). A name the page does not know renders as one generic “Unrecognised check” row and keeps the rest of the panel. API responses carry `X-App-Version`, and an open page reloads itself after a deploy once nothing typed would be lost; before this, the Refresh button refetched data only, so a Home Screen app kept running old code and showed “Health status unavailable” after `pair_bars` was added. Every control is a bordered button with hover, pressed, focus, disabled and busy states; cancelling a stop or turning shorting off is red, and approving a real order is the only solid amber button.
 
+## Longs have no stops; research runs sell them instead (2026-12-23)
+
+**Soft stop.** A swing long that is down at least `max(2%, 2 daily moves)` from its average entry price must be proposed as a SELL card by the next hourly research run (daily move = `volatility20d / 15.87`). The private portfolio review now carries `avgEntryPrice`, `unrealizedPercent`, `softStopPercent` and `softStop` per holding; `null` means unknown and the run says so. Pair legs are excluded and keep their z, time and stop rules. It is still a card: nothing sells without your approval, so it does not limit a gap down or act between runs.
+
+- The prompts and the packaged research skill no longer ask for a stop or take-profit on a buy. The skill zips were rebuilt; an installed copy changes only when re-uploaded.
+- The app flags missing stops on shorts only. The stop column is now "Flags", the settings section is "Short stops", and the manual ticket refuses a stop on a buy while automatic protection is off. A long stop still live at Alpaca can still be cancelled from the app.
+- With `AUTOMATIC_PROTECTION_ENABLED="false"` the `protection` health check and `unresolvedProtection` count only shorts, so a `PROTECTION_UNRESOLVED` alert now always means an unprotected short.
+
 ## Only shorts require stops (2026-12-23)
 
 **A short needs a protective buy-stop. Nothing else waits on protection.** The owner removed the stop blocks on 2026-12-23. This replaces every older statement in this file that a buy needs a stop, or that an unresolved, mismatched or unhealthy stop blocks buys or pairs, whatever `AUTOMATIC_PROTECTION_ENABLED` says.

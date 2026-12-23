@@ -344,7 +344,9 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
     // A bounded complete open-order read checks every existing stop's current
     // presence even though only one child journal is reconciled this cycle.
     const orders=parents.length?await broker.getOrders():[];
-    const coverage=reviewedProtectionCoverage(parents,children,orders),healthy=coverage.coverageReady;
+    // Unhedged by choice: a long without a stop is not a fault, so only shorts
+    // are counted toward the health check and the unresolved total.
+    const coverage=reviewedProtectionCoverage(claimNewProtection?parents:parents.filter(p=>p.payload?.order?.side==='short'),children,orders),healthy=coverage.coverageReady;
     await health(healthy,healthy?'OK':'PROTECTION_UNRESOLVED');return {processed,protection:child,healthy,...coverage};
    }catch{
     await health(false,'PROTECTION_UNAVAILABLE');return {processed,protection:child,healthy:false,unresolvedProtection:1,pendingProtectionShares:null};

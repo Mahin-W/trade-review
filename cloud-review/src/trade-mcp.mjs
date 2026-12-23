@@ -108,7 +108,7 @@ const contextSchema = z.object({
   trading: z.object({ configured: z.boolean(), enabled: z.boolean(), mode: z.literal('live'),
     policyVersion: z.string().min(1).max(100), requiresCashOnlyActivation: z.boolean(), checkedAt: time,
     shorting:z.object({activated:z.boolean(),brokerEnabled:z.boolean(),configured:z.boolean(),enabled:z.boolean(),grossPercent:z.number().finite().min(0).max(100),minimumEquity:z.number().finite().min(0)}).optional(),protectionReady:z.boolean().optional(),unresolvedProtection:z.number().int().nonnegative().optional(),paused:z.boolean().optional(),monitoringReady:z.boolean().optional(),executionDiscrepancy:z.boolean().optional(),blockReasons:z.array(z.string().max(256)).max(16).optional(),transition:z.object({id:z.literal('transition-20261118-noon-v1'),active:z.literal(true),activatedAt:time,expiresAt:time,inventoryHash:z.string().regex(/^[a-f0-9]{64}$/)}).optional() }),
-  positions: z.array(z.object({ symbol, qty: decimal, qtyAvailable: decimal, marketValue: decimal })).max(1000),
+  positions: z.array(z.object({ symbol, qty: decimal, qtyAvailable: decimal, marketValue: decimal, avgEntryPrice: z.string().max(40).optional(), unrealizedPercent: z.number().finite().optional() })).max(1000),
   limits: z.object(Object.fromEntries(['grossPercent', 'namePercent', 'sectorPercent', 'dailyTurnoverPercent', 'slicePercent',
     'minIntervalMinutes', 'openDelayMinutes', 'closeBufferMinutes'].map(name => [name, z.number().finite().min(0).max(name==='dailyTurnoverPercent'?400:100)]))),
   drafting:z.object({indicative:z.literal(true),pendingDraftsReserveFunds:z.literal(false),checkedAt:time,cashBuffer:decimal,cashAvailableAfterBuffer:decimal,

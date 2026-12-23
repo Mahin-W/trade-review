@@ -112,9 +112,9 @@
                 <div class="trade-field"><label for="trade-side">Side</label><select id="trade-side"><option value="">Choose…</option><option value="buy">Buy</option><option value="sell">Sell</option><option value="short">Short (sell borrowed shares)</option><option value="cover">Cover (buy back a short)</option></select></div>
                 <div class="trade-field"><label for="trade-qty">Shares</label><input id="trade-qty" type="text" inputmode="decimal" maxlength="20" autocomplete="off" placeholder="e.g. 0.5"></div>
                 <div class="trade-field"><label for="trade-limit">Limit price (USD)</label><input id="trade-limit" type="text" inputmode="decimal" maxlength="17" autocomplete="off" placeholder="e.g. 100.00"><div id="ticket-quote" class="ticket-quote"></div></div>
-                <div class="trade-field"><label for="trade-stop">Protective stop for a short, optional for a buy (USD)</label><input id="trade-stop" type="text" inputmode="decimal" maxlength="17" autocomplete="off"><p class="tiny-note">Required for every short (at least 2% above the limit). Optional for a whole-share buy (below the limit). Leave blank for a sell or cover.</p></div>
+                <div class="trade-field"><label for="trade-stop">Buy-stop for a short (USD)</label><input id="trade-stop" type="text" inputmode="decimal" maxlength="17" autocomplete="off"><p class="tiny-note">Required for every short (at least 2% above the limit). Leave blank for a buy, sell or cover.</p></div>
                 <section id="ticket-preview" class="ticket-preview" aria-label="If this fills in full"></section>
-                <p class="trade-terms">DAY limit entry · Regular session only. Buy approval also authorizes the exact GTC stop after confirmed whole-share fills. A triggered stop becomes a market sell.</p>
+                <p class="trade-terms">DAY limit entry · Regular session only. Short approval also authorizes its exact GTC buy-stop. A triggered stop becomes a market order.</p>
               </div>
               <details id="trade-analysis" class="trade-supporting">
                 <summary>Attach research (optional)</summary>
@@ -158,7 +158,7 @@
               <button id="claude-drafts-disable" class="button button-quiet full-width" type="button" hidden disabled>Disable Claude account access and drafts</button>
               <p id="claude-drafts-status" class="tiny-note" role="status"></p>
             </div></section>
-<details class="protection-settings"><summary>Protective stops and coverage</summary><div id="protection-coverage"></div></details>
+<details class="protection-settings"><summary>Short stops</summary><div id="protection-coverage"></div></details>
 <aside class="setup" aria-labelledby="setup-title">
           <div class="setup-heading"><span class="bell" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9Z"/><path d="M10 21h4"/></svg></span><div><p class="eyebrow">ON YOUR IPHONE</p><h2 id="setup-title">Ready when you are.</h2></div></div>
           <p class="setup-copy">Get an alert, open the proposal, then choose Approve or Decline.</p>

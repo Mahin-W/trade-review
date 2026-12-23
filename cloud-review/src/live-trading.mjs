@@ -124,7 +124,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   let snapshot;
   try{snapshot=await protectionStore().coverageSnapshot();}catch{return {protectionReady:false,shortProtectionReady:false,unresolvedProtection:1};}
   const {health,parents,children}=snapshot;
-  const coverage=reviewedProtectionCoverage(parents,children,orders),at=time();
+  const at=time();
   const fresh=health?.ok===1&&Number.isSafeInteger(health.last_success)&&health.last_success<=at&&at-health.last_success<=PROTECTION_MONITOR_MAX_AGE_MS&&health.last_attempt===health.last_success;
   // A short's stop is judged on its own. Legacy long ranges left unresolved by
   // the owner's unhedged choice must not block shorts, and an unprotected short
@@ -136,6 +136,8 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   const open=positions&&new Set(positions.filter(p=>String(p.qty).startsWith('-')).map(p=>p.symbol));
   const shortParents=parents.filter(p=>p?.payload?.order?.side==='short'&&(!open||open.has(p.payload.order.symbol)));
   const shortCoverage=reviewedProtectionCoverage(shortParents,children,orders);
+  // With automatic protection off a long without a stop is the owner's choice.
+  const coverage=stopsRequired()?reviewedProtectionCoverage(parents,children,orders):shortCoverage;
   return {...coverage,protectionReady:fresh&&coverage.coverageReady,shortProtectionReady:monitored&&shortCoverage.coverageReady};
  }
  function protectionCoordinator(){
@@ -1034,7 +1036,12 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   if(account?.id!==env.ALPACA_EXPECTED_ACCOUNT_ID||!Array.isArray(positions)||!instant(clock?.timestamp)||!instant(clock?.next_open)||!instant(clock?.next_close)||typeof clock?.is_open!=='boolean')fail('CONTEXT_UNAVAILABLE',503);
   const holdings=positions.map(position=>{
    if(typeof position.symbol!=='string'||!/^[A-Z][A-Z0-9.-]{0,14}$/.test(position.symbol))fail('CONTEXT_UNAVAILABLE',503);
-   return {symbol:position.symbol,qty:decimal(position.qty),qtyAvailable:decimal(position.qty_available),marketValue:decimal(position.market_value)};
+   // Average entry and unrealized percent feed the research soft stop. Omitted,
+   // never guessed, when the broker value is missing or unusable.
+   const entry=typeof position.avg_entry_price==='string'&&Number(position.avg_entry_price)>0?position.avg_entry_price:null;
+   const ratio=typeof position.unrealized_plpc==='string'&&position.unrealized_plpc.trim()?Number(position.unrealized_plpc):NaN;
+   return {symbol:position.symbol,qty:decimal(position.qty),qtyAvailable:decimal(position.qty_available),marketValue:decimal(position.market_value),
+    ...(entry&&entry.length<=40?{avgEntryPrice:entry}:{}),...(Number.isFinite(ratio)&&Math.abs(ratio)<=1e4?{unrealizedPercent:Math.round(ratio*1e6)/1e4}:{})};
   });
   const observations=symbols.map(symbol=>{
    const quote=quotes[symbol];

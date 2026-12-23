@@ -16,13 +16,12 @@ const hourlyFiles=[hourly,...schedule.tasks.filter(t=>t.scheduledHour!==9).map(t
 const eachHourly=patterns=>{for(const text of hourlyFiles)for(const pattern of patterns)assert.match(text,pattern);};
 const section=(text,start,end)=>text.slice(text.indexOf(start),end?text.indexOf(end):undefined);
 
-function protectionContract(text){
- const raw=text.match(/payload\.protection=(\{[^\n]*?\})/);
- assert.ok(raw,'Exact buy protection shape must be explicit');
- assert.deepEqual(JSON.parse(raw[1]),{type:'stop',stopPrice:'<exact decimal string chosen and justified by Claude>',timeInForce:'gtc',extendedHours:false});
- for(const pattern of [/BUY quantity (?:must be )?whole shares/i,/DAY limit/,/SELL (?:must omit|omits) protection/i,/fractional.*sell|SELL.*fractional/i,/confirmed whole-share fills/,/separate GTC stop/,/regular-session stop-market/,/gap before protection/,/no overnight trigger/,/slippage/,/broker expiration/,/discretionary exit.*separate.*phone approval/i,/no default stop percentage/i])assert.match(text,pattern);
+// Longs carry no stop (owner, 2026-12-23). No prompt or packaged skill may ask
+// for one again: this is the planted regression for that rule.
+function noLongStops(text){
+ assert.match(text,/longs carry no protection field; never attach a stop or takeProfitPrice to BUY\/SELL/);
+ for(const gone of [/payload\.protection=/,/STOP DISTANCE/,/EXIT PAIRS/,/BUY quantity whole shares/i,/unprotected buy/,/lastBar\.low/,/must include payload\.protection/])assert.doesNotMatch(text,gone);
 }
-
 test('canonical scheduled prompts stay compact without extra model cadence',()=>{
  // Raised from 8600/8200 when resting orders, bid-based exit pricing and the
 // wider churn objective were added, and again to 12050/9300 for the connector
@@ -91,7 +90,7 @@ test('source timing, coverage and honest partial evidence remain explicit',()=>{
  each([/Coverage=review period, not publication window/,/record publishedAt\/event\/period\/accessedAt separately/,/No new release alone is no failure/,/old\/stale\/undated pages\/empty searches can't prove coverage/,/Access\/publication model-reported\/unverified/,/current asOf, UTC ISO coverage windows, counts, sources\[\{url,accessedAt\}\]/,/sourceOpens=ALL opens; unavailableSources=failures; sources=accessed support/,/sources\.length \+ unavailableSources <= sourceOpens/,/Require current opened support; disclose peripheral failures/,/Essential evidence\/data stale\/missing=>SOURCE_UNAVAILABLE\/DATA_UNAVAILABLE; quota=>TOOL_LIMIT/]);
 });
 test('practical supported setups do not invent prerequisites or indicators',()=>{
- each([/momentum\/rebounds\/affordable names\/ETFs/,/1\/5\/20-day returns, SPY/,/supported rationale\+plausible failure condition/,/address counterevidence\/unknowns/,/Negative long-term returns\/uncertainty alone: no veto/,/No news\/catalyst\/exhaustive fundamentals\/counterthesis\/probability\/indicator prerequisite/,/1 current primary source\+prices can suffice/,/drop unsupported claims/,/Essential identity\/rationale\/price\/sizing\/stop gaps block card/,/peripheral gaps: disclose in report\/card risk/,/Keep freshness\/quality; missing!=zero; news may lag 15min/]);
+ each([/momentum\/rebounds\/affordable names\/ETFs/,/1\/5\/20-day returns, SPY/,/supported rationale\+plausible failure condition/,/address counterevidence\/unknowns/,/Negative long-term returns\/uncertainty alone: no veto/,/No news\/catalyst\/exhaustive fundamentals\/counterthesis\/probability\/indicator prerequisite/,/1 current primary source\+prices can suffice/,/drop unsupported claims/,/Essential identity\/rationale\/price\/sizing gaps block card/,/peripheral gaps: disclose in report\/card risk/,/Keep freshness\/quality; missing!=zero; news may lag 15min/]);
  // The morning run is premarket, so it has no session yet; the hourly runs now
  // receive today's partial IEX session and are told to use only those fields.
  assert.match(morning,/lastBar=completed adjusted IEX daily, not intraday; IEX=one exchange/);assert.match(morning,/Never invent VWAP\/ATR\/RSI\/intraday bars\/volume averages/);
@@ -107,7 +106,7 @@ test('report first, every-holding pass next, selected candidate context last',()
  each([/BEFORE private access, create_research_draft even if quiet/,/even without buys: get_trade_context\(\{runKey,runToken,symbols:\[\]\}\)/,/After durable report/,/portfolioReview\.scope=private_portfolio_research and portfolioReview\.canExecute=false/,/else DATA_UNAVAILABLE/,/dated snapshot\/status\/holdingsCount\/returnedCount\/usableCount\/unavailableSymbols\/quoteIssueSymbols/,/EVERY holding: hold\/trim\/sell from quantities\/available shares\/protection\/quotes\/returns\/SPY/,/Count unavailable; partial!=full coverage; empty!=buy instruction/,/NO public web\/search\/market\/report\/external queries/]);
 });
 test('supported holdings exits and allocation transition remain practical and constrained',()=>{
- each([/Sustained SPY underperformance=relative weakness, a valid exit/,/absolute loss alone is not/,/sub-scale/,/Never invent entry thesis\/date\/age\/origin\/legacy shares/,/allocation objective/,/target.*not minimum\/promise/,/Sells and buys both consume gross turnover/,/cash\/whole-share\/name-sector\/protection\/open orders/,/never raise/,/Transition profile only if returned.*active/,/No reused cash\/prospective sale proceeds/]);
+ each([/Sustained SPY underperformance=relative weakness, a valid exit/,/sub-scale/,/Never invent entry thesis\/date\/age\/origin\/legacy shares/,/allocation objective/,/target.*not minimum\/promise/,/Sells and buys both consume gross turnover/,/cash\/whole-share\/name-sector\/protection\/open orders/,/never raise/,/Transition profile only if returned.*active/,/No reused cash\/prospective sale proceeds/]);
  const exits=section(hourly,'EXIT PLAN:','CANDIDATE CONTEXT:');
  assert.match(exits,/Exits before buys; no inertia\/headline requirement: broken thesis\/SPY weakness\/better allocation/);
  assert.match(exits,/explain holds\/blockers/);
@@ -154,10 +153,19 @@ test('receipt replay, exact approval and fresh execution keep distinct authority
  assert.equal(schedule.freshnessControls.ticketReviewSeconds,3600);
  assert.equal(schedule.freshnessControls.executionQuoteAgeSeconds,10);
 });
-test('all scheduled prompts preserve exact protected buys and supported fractional sells',()=>{
+test('longs never get a stop in any scheduled prompt',()=>{
+ for(const text of all){noLongStops(text);assert.match(text,/Claude never approves\/submits\/cancels\/modifies orders\/activates accounts/);}
+});
+test('every run treats a long past its soft stop as a sell, pair legs excluded',()=>{
  for(const text of all){
-  protectionContract(text);
-  for(const pattern of [/lastBar\.low/,/date\/low\/adjusted IEX age\/downward cent rounding/,/below both reviewed buy limit and fresh bid/,/omit unsupported buy/,/Unsupported schema\/policy=>stop, no unprotected buy/,/Claude never approves\/submits\/cancels\/modifies orders\/activates accounts/])assert.match(text,pattern);
+  assert.match(text,/absolute loss alone is not, except a soft stop/);
+  assert.match(text,/softStop/);assert.match(text,/avgEntryPrice/);assert.match(text,/max\(2%, 2 daily moves\)/);assert.match(text,/[Pp]air legs excluded/);
+ }
+ for(const text of hourlyFiles){
+  const exits=section(text,'EXIT PLAN:','LIMIT PRICING:');
+  assert.match(exits,/softStopPercent=max\(2, 2\*volatility20d\/15\.87\)/);
+  assert.match(exits,/softStop true \(down >= max\(2%, 2 daily moves\)\) => you MUST propose a SELL card for that position this same run, calling it a soft stop in rationale/);
+  assert.match(exits,/softStop null=unknown/);
  }
 });
 test('terminal receipts require completed workflow and zero-card reasons remain private',()=>{
@@ -182,8 +190,8 @@ test('bounded public work and compact private summaries preserve subscription ef
 });
 test('revised native and packaged skills preserve separate public and optional protected private stages',()=>{
  for(const path of ['integrations/tradermonty/REVISED-NATIVE-SKILL.md','integrations/tradermonty/trade-review-market-research/SKILL.md']){
-  const text=read(path);protectionContract(text);
-  assert.match(text,/public research stage/i);assert.match(text,/separately authorized/i);assert.match(text,/not proof.*deployed|deployment.*pending/i);
+  const text=read(path);noLongStops(text);
+  assert.match(text,/public research stage/i);assert.match(text,/separately authorized/i);
  }
 });
 test('packaged skill manifest covers unchanged license and current source bytes',()=>{
@@ -191,13 +199,6 @@ test('packaged skill manifest covers unchanged license and current source bytes'
  for(const row of manifest.files){const data=readFileSync(new URL('../integrations/tradermonty/'+row.path,import.meta.url));assert.equal(data.length,row.bytes);assert.equal(hash(data),row.sha256);}
  const data=readFileSync(new URL('../integrations/tradermonty/'+manifest.archive,import.meta.url));assert.equal(data.length,manifest.archive_bytes);assert.equal(hash(data),manifest.archive_sha256);
  assert.match(read('integrations/tradermonty/trade-review-market-research/LICENSE.md'),/MIT License/);
-});
-
-test('every prompt sizes the stop from volatility rather than yesterday low',()=>{
- // A stop anchored to the previous day's low sits inside ordinary intraday
- // movement: all four real stop-outs triggered within 24 hours, one after 1.4
- // hours on a 1.2% stop.
- each([/STOP DISTANCE/,/volatility20d\.valuePercent\/15\.87/,/2 daily moves below entry/,/never closer than 2%/]);
 });
 
 // Three ILMN exits were refused PRICE_MOVED on 2026-11-25: the limits sat at
@@ -290,20 +291,6 @@ test('hourly prompts state the IOC first leg, both-symbol context, the 90-minute
  assert.match(morning,/review then <=90 minutes/);
 });
 
-// The exit pair is the one construct that sells without a further approval, so
-// the prompt has to carry both how to use it and what it costs to use badly.
-test('the exit pair is explained with its economics, not just its syntax',()=>{
- eachHourly([/EXIT PAIRS:/,/optional protection\.takeProfitPrice \(>=1% above buy limit\)/,
-  /one-cancels-other/,/cancels the unfilled one/,
-  /NO further run\/approval\/tokens/,
-  /Size BOTH legs from volatility20d/,/state reward:risk in rationale/,
-  /0\.5:1, needs 67% win rate/,/must also clear round-trip IEX spread/,
-  /only after confirmed whole-share fill \(no fractional buys\)/,
-  /Omit takeProfitPrice for bare stop/]);
- // The morning task drafts nothing, so it must not invite a pair it cannot create.
- assert.doesNotMatch(morning,/EXIT PAIRS:/);
-});
-
 // Shorts were added on 2026-12-15. The prompt has to carry the rules the
 // server enforces, or every short a run drafts is refused at approval, and it
 // has to say that a short's stop is mandatory even while longs are unhedged --
@@ -315,9 +302,6 @@ test('hourly prompts permit shorts only under the enforced rules, with a mandato
   /Protection is MANDATORY even while longs are unhedged/,/stopPrice above ask and >= max\(2%, 2 daily moves\) ABOVE limit, no takeProfitPrice/,
   /side "cover" \(buys back; whole shares <= coverAvailableQty, limit >= fresh ask, no protection\)/,
   /Buy of a symbol held short is refused: cover instead/]);
- // The unhedged rule leads the protection line, so a run never sends a stop
- // on a buy that the server will refuse.
- eachHourly([/PROTECTION: If get_trade_context protection\.automaticNewPositionProtection is false/,/BUY\/SELL\/COVER carry NO protection field/]);
  assert.doesNotMatch(morning,/SHORTS:/,'the morning run drafts nothing');
  for(const text of all)assert.doesNotMatch(text,/No shorts/);
 });

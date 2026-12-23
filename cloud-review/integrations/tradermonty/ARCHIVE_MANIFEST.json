@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "archive": "trade-review-market-research.zip",
-  "archive_bytes": 14119,
-  "archive_sha256": "d9e908fd46db7474d5a292766c08ec24ae24ef5f434eb7800249a549708be1c6",
+  "archive_bytes": 13160,
+  "archive_sha256": "d314df85bdb42761ee7cdc23af22f52348db84fb55e3222939bef45484fc274e",
   "root_folder": "trade-review-market-research",
   "file_count": 5,
   "files": [
@@ -18,8 +18,8 @@
     },
     {
       "path": "trade-review-market-research/SKILL.md",
-      "bytes": 12754,
-      "sha256": "55c0108b4921b4d29331764dffc2836001963991baf152a5c409ca487be5f5ff"
+      "bytes": 10294,
+      "sha256": "cb88e82881e61c2cba5d78cbeacd725716bbafd6ad79bd872881437dffa76d6c"
     },
     {
       "path": "trade-review-market-research/references/company-and-fund-research.md",
@@ -52,11 +52,11 @@
     "No upstream code was executed.",
     "No installation or live model run was performed during packaging."
   ],
-  "revision_note": "2026-11-17 local practical research profile: observed price/relative-performance setups, essential versus peripheral evidence gaps, and unchanged owner/protection authority. Native skill UI save is separate and unverified by packaging. Original INSTALLED-v1 export remains historical.",
+  "revision_note": "2026-11-17 local practical research profile: observed price/relative-performance setups, essential versus peripheral evidence gaps, and unchanged owner/protection authority. Native skill UI save is separate and unverified by packaging. Original INSTALLED-v1 export remains historical. 2026-12-23: long stops removed from the private drafting contract; shorts unchanged.",
   "plugin_archive": {
     "path": "trade-review-market-research-plugin-v2.zip",
-    "bytes": 6434,
-    "sha256": "e24a6965fa6979c3d20378a9a0510e64c73d82effa3d4a7a6f87d316280121be",
+    "bytes": 5486,
+    "sha256": "cc14dbc8a22f66310fe85a64bd2b7e2b4cc3805bec6bf56af432bc81f2d75a44",
     "file_count": 2,
     "native_skill_matches_source": true,
     "plugin_metadata_unchanged": true

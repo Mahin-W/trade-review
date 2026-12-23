@@ -517,7 +517,9 @@ function protectionFor(symbol){
   const child=(state.protection?.reviewedChildren??[]).find(entry=>entry.symbol===symbol&&WORKING_PROTECTION_STATES.includes(entry.state));
   return {coverage:row.coverage,stopPrice:child?.stopPrice??null};
 }
+// Longs carry no stop by the owner's choice, so only a short can be exposed.
 function holdingIsExposed(position){
+  if(position.side!=='short')return false;
   const info=protectionFor(position.symbol);
   return Boolean(info&&(info.coverage==='none'||info.coverage==='partial'));
 }
@@ -541,6 +543,7 @@ function sellBlockedByOwnStop(position){
   return child??null;
 }
 function protectionBadge(position){
+  if(position.side!=='short')return null;
   const info=protectionFor(position.symbol);
   if(!info)return null;
   const label=info.coverage==='full'?(info.stopPrice?`Stop ${usd(info.stopPrice)}`:'Stop in place')
@@ -1367,7 +1370,9 @@ function renderPosition(){
   detail(mine,'Time held','Unknown');
   yours.append(mine,element('p','tiny-note','Purchase cost is Alpaca’s cost basis for the remaining shares, not all-time gross purchases. Unrealized P&L covers the unsold holding and is not realized profit. The broker does not publish an acquisition time.'));
 
-  const guard=panel('Protection');
+  const live=(state.protection?.reviewedChildren??[]).find(entry=>entry.symbol===symbol&&WORKING_PROTECTION_STATES.includes(entry.state));
+  if(position.side==='short'||live){
+  const guard=panel(position.side==='short'?'Short stop':'Live stop at broker');
   const info=protectionFor(symbol);
   const row=(state.protection?.positions??[]).find(entry=>entry.symbol===symbol);
   if(!info)guard.append(element('p','tiny-note','Protective coverage for this holding is not available in the current snapshot.'));
@@ -1376,10 +1381,10 @@ function renderPosition(){
     const facts=element('dl','position-metrics');
     detail(facts,'Stop price',info.stopPrice?usd(info.stopPrice):'Unavailable');
     const price=Number(position.currentPrice),stop=Number(info.stopPrice);
-    detail(facts,'Distance',Number.isFinite(price)&&price>0&&Number.isFinite(stop)&&stop>0?`${((price-stop)/price*100).toFixed(2)}% below the mark`:'Unavailable');
+    detail(facts,'Distance',Number.isFinite(price)&&price>0&&Number.isFinite(stop)&&stop>0?`${(Math.abs(price-stop)/price*100).toFixed(2)}% ${position.side==='short'?'above':'below'} the mark`:'Unavailable');
     detail(facts,'Shares covered',row?`${row.protectedQty??'Unknown'} of ${row.heldQty}`:'Unknown');
     guard.append(facts);
-    guard.append(element('p','tiny-note','A GTC stop triggers in the regular session only — not overnight. A triggered stop becomes a market sell, so the fill can be below the trigger. It can sell without asking you; you authorised it when you approved the buy.'));
+    guard.append(element('p','tiny-note','A GTC stop triggers in the regular session only — not overnight. A triggered stop becomes a market order, so the fill can be worse than the trigger. It can trade without asking you; you authorised it when you approved the order.'));
     const child=(state.protection?.reviewedChildren??[]).find(entry=>entry.symbol===symbol&&WORKING_PROTECTION_STATES.includes(entry.state));
     if(child&&cancellableProtection(child)){
       const cancel=element('button','button button-danger','Cancel this stop');cancel.type='button';
@@ -1387,6 +1392,7 @@ function renderPosition(){
       cancel.addEventListener('click',()=>void cancelReviewedProtection(child));
       guard.append(cancel);
     }
+  }
   }
 
   const history=holdingHistoryRow(symbol),gap=holdingVsIndex(history);
@@ -1463,7 +1469,7 @@ function renderHoldingFilters(rows){
   const host=$('holding-filters');if(!host)return;
   host.replaceChildren();
   const options=[['all','All',rows.length],
-    ['exposed','No complete stop',rows.filter(holdingIsExposed).length],
+    ['exposed','Short without stop',rows.filter(holdingIsExposed).length],
     ['reserved','Shares reserved',rows.filter(holdingIsReserved).length],
     ['losing','Down',rows.filter(p=>p.unrealizedPlPercent!==null&&Number(p.unrealizedPlPercent)<0).length]];
   for(const [key,label,count] of options){
@@ -1495,7 +1501,7 @@ function renderHoldings(){
   const head=element('thead'),headRow=element('tr');
   for(const [label,className] of [['Position','col-position'],['Last','col-number'],['Today','col-number'],
     [state.holdingRange,'col-number'],[`vs ${state.compareIndex}`,'col-number'],['Value','col-number'],
-    ['Open P&L','col-number'],['Stop','col-stop'],['Act','col-act']]){
+    ['Open P&L','col-number'],['Flags','col-stop'],['Act','col-act']]){
     const cell=element('th',className,label);cell.setAttribute('scope','col');headRow.append(cell);
   }
   head.append(headRow);table.append(head);
@@ -1527,7 +1533,7 @@ function renderHoldings(){
     const stopCell=element('td','col-stop'),stop=protectionBadge(position);
     if(stop)stopCell.append(stop);
     if(holdingIsReserved(position))stopCell.append(element('span','holding-stop-badge is-reserved','Shares reserved'));
-    if(!stopCell.children.length)stopCell.append(element('span','holding-stop-badge','Stop unknown'));
+    if(!stopCell.children.length&&position.side==='short')stopCell.append(element('span','holding-stop-badge','Stop unknown'));
     row.append(stopCell);
     const actCell=element('td','col-act');
     if(position.side==='short'){
@@ -1740,17 +1746,17 @@ function tradeDeadline(intent) {
   return deadlines.reduce((a,b)=>Date.parse(a)<Date.parse(b)?a:b);
 }
 
-const healthComponents = {cron:'Scheduled checks',broker:'Broker',quotes:'Market quotes',calendar:'Trading calendar',research:'Claude research',order:'Order status',reconciliation:'Order reconciliation',requests:'Service requests',push:'Notifications',backup:'Backup monitor',protection:'Protective stops',pair_bars:'Pair price history'};
+const healthComponents = {cron:'Scheduled checks',broker:'Broker',quotes:'Market quotes',calendar:'Trading calendar',research:'Claude research',order:'Order status',reconciliation:'Order reconciliation',requests:'Service requests',push:'Notifications',backup:'Backup monitor',protection:'Short stops',pair_bars:'Pair price history'};
 const healthCodes = {OK:'Check passed',UNSPECIFIED:'Check needs attention',CRON_FAILED:'Scheduled check failed',BROKER_UNAVAILABLE:'Broker unavailable',ACCOUNT_BLOCKED:'Broker account is not ready for trading',STALE_CLOCK:'Broker clock is stale',STALE_QUOTE:'Market quote is stale',MARKET_CLOSED:'Market closed; quotes not checked',CALENDAR_UNAVAILABLE:'Trading calendar unavailable',RESEARCH_MISSING:'Research completion missing',RESEARCH_FAILED:'Research run failed',ORDER_UNCERTAIN:'Order outcome is uncertain',ORDER_SUBMITTING_STUCK:'Order submission needs review',RECONCILIATION_FAILED:'Order status could not be reconciled',REQUEST_FAILED:'Service request failed',PUSH_FAILED:'Notification request failed',PUSH_UNAVAILABLE:'Notification service unavailable',NO_SUBSCRIPTIONS:'No notification subscription',BACKUP_MISSING:'Backup monitor heartbeat missing'};
 const researchOutcomes = {report_created:'Report saved',no_material_change:'No material change',market_closed:'Market closed',failed:'Run failed'};
-Object.assign(healthCodes,{QUOTE_PROVIDER_UNAVAILABLE:'Quote provider unavailable',MONITOR_CAPACITY:'Monitoring storage needs attention',BACKUP_NOT_READY:'Backup notification configuration is not ready',READINESS_BLOCKED:'Required account configuration is blocked',UNVERIFIED:'Previous condition has not been reverified',PROTECTION_UNRESOLVED:'Protective coverage requires attention',PROTECTION_UNAVAILABLE:'Protective stop monitoring is unavailable'});
+Object.assign(healthCodes,{QUOTE_PROVIDER_UNAVAILABLE:'Quote provider unavailable',MONITOR_CAPACITY:'Monitoring storage needs attention',BACKUP_NOT_READY:'Backup notification configuration is not ready',READINESS_BLOCKED:'Required account configuration is blocked',UNVERIFIED:'Previous condition has not been reverified',PROTECTION_UNRESOLVED:'A short is missing its buy-stop',PROTECTION_UNAVAILABLE:'Protective stop monitoring is unavailable'});
 Object.assign(healthCodes,{INVALID_TIME:'Data timestamp was invalid',PAGINATION_LIMIT:'Data request was too large',INVALID_RESPONSE:'Data provider response was invalid',MISSING_SYMBOL:'Price history is missing a symbol',DB_ERROR:'Stored data could not be read or written',PROVIDER_UNAVAILABLE:'Data provider unavailable'});
 Object.assign(healthCodes,{RESEARCH_NOT_STARTED:'Scheduled research has not started',CONNECTOR_INPUT_REJECTED:'Claude tool request was invalid'});
 function healthAction(code) {
   if(['RESEARCH_MISSING','RESEARCH_NOT_STARTED','RESEARCH_FAILED','CONNECTOR_INPUT_REJECTED'].includes(code)) return 'Check the latest run in Claude Scheduled tasks. If Trade Review tools are missing, use Refresh tools list in the connector settings, verify its research permissions, then start a new run of that scheduled task. This app cannot repair Claude permissions or its scheduler.';
   if(['ORDER_UNCERTAIN','ORDER_SUBMITTING_STUCK','RECONCILIATION_FAILED'].includes(code)) return 'Refresh the existing order and check Alpaca before taking another action. Do not create a replacement trade while the original outcome is uncertain.';
   if(['PUSH_FAILED','PUSH_UNAVAILABLE','NO_SUBSCRIPTIONS'].includes(code)) return 'Reopen the Home Screen app, reconnect notifications, and send a test. Check the phone for the alert; provider acceptance alone does not confirm delivery.';
-  if(['PROTECTION_UNRESOLVED','PROTECTION_UNAVAILABLE'].includes(code)) return 'Review Protective stops and the existing orders in Alpaca. Shares may be unprotected. Removing a stop does not sell the shares.';
+  if(['PROTECTION_UNRESOLVED','PROTECTION_UNAVAILABLE'].includes(code)) return 'Review Short stops and the existing orders in Alpaca. A short may be unprotected.';
   if(['STALE_QUOTE','QUOTE_PROVIDER_UNAVAILABLE'].includes(code)) return 'Wait for a fresh quote and refresh the card. A stale or unavailable quote cannot authorize an order.';
   return null;
 }
@@ -2299,7 +2305,7 @@ async function retryBlockedTrade(intent){
     if(order.side==='short'){
       stop=Number.isFinite(Number(oldStop))&&Number(oldStop)>0?retryShortStop(order.limitPrice,oldStop,repriced,live.ask):retryShortStop(repriced,repriced,repriced,live.ask);
       stopNote=` Your buy-stop was recomputed to ${usd(stop)}, at least 2% above the new limit and above the ask.`;
-    }else if(order.side==='buy'&&oldStop!==undefined){
+    }else if(order.side==='buy'&&oldStop!==undefined&&stopsMandated()){
       stop=oldStop;
       const value=Number(oldStop);
       if(value>=live.bid||value>Number(repriced)*0.98)stopNote=` Your ${usd(oldStop)} stop is no longer below the bid and at least 2% below the new limit, so lower or clear it before creating this.`;
@@ -2488,7 +2494,7 @@ function prefillTrade(report) {
   goTo('proposals');
   $('trade-ticket').open = true;
   $('trade-symbol').focus();
-  notify('Manual ticket opened. Choose the exact order terms and a protective stop for a buy. The research note remains in Research. No trade was requested.');
+  notify('Manual ticket opened. Choose the exact order terms; a short also needs its buy-stop. The research note remains in Research. No trade was requested.');
 }
 
 // Rendered on its own rather than threaded through the buy/sell card: a protect
@@ -2800,7 +2806,6 @@ function tradeCard(intent) {
   if(order.side==='short')main.append(element('p','proposal-disclaimer',`This is a SHORT: it sells ${order.qty} ${order.symbol} shares you do not own, borrowed through Alpaca. It profits if the price falls and loses if it rises, and unlike a purchase the loss has no ceiling. Your approval also authorizes one GTC BUY stop at ${usd(intent.payload.protection.stopPrice)} after the short fills, which buys the shares back if the price rises through it. The stop becomes a market order, so a gap or halt can fill it well above the trigger. A hard-to-borrow recall can force a buy-in at any time.`));
   else if(order.side==='cover')main.append(element('p','proposal-disclaimer','This is a COVER: it buys back shares this account is short, closing that much of the short. It spends cash.'));
   else if(validTradeProtection(intent.payload))main.append(element('p','proposal-disclaimer','Your approval also authorizes separate GTC sell stop orders at this exact trigger after confirmed whole-share fills. Protection is not active during the delay before Alpaca accepts the stop. Stops trigger during regular hours and become market orders; the sale price can be worse than the trigger. Broker expiry limits apply. An earlier discretionary exit requires another approval.'));
-  else if(order.side==='buy')main.append(element('p','proposal-disclaimer','No protective stop comes with this buy, so nothing will limit the loss if this position falls, and no stop will be placed after it fills. You can add one later from the holding.'));
   const sources = element('ul', 'research-sources');
   for (const source of hasResearch?intent.payload.sources:[]) {
     const row = element('li');
@@ -2910,7 +2915,7 @@ function tradeCard(intent) {
       `One ${restingIntent(intent)?'GTC':'day'} limit order goes to Alpaca. One.`,
       ...(validTradeProtection(intent.payload)
         ?[`If all ${order.qty} shares fill, the ${exitPair(intent)?'stop and target pair is':'protective stop is'} placed.`]
-        :order.side==='buy'?['No stop is placed. This position is left unprotected.']:[])])
+        :[])])
       list.append(element('li','',step));
     steps.append(list);
     if(validTradeProtection(intent.payload))steps.append(element('p','tiny-note','There is a gap between the fill and the protection being live. If placing it fails you are told, and the shares are unprotected until you act.'));
@@ -3087,15 +3092,19 @@ function renderTrades() {
     if(trading.monitoringReady===false)status.append(element('p','tiny-note','Order reconciliation is not current. New orders are blocked; monitoring or a read-only order check can restore readiness.'));
   }
   const protection=$('protection-coverage');protection.replaceChildren();
-  if(verified&&state.protection){
-    // Same reason: unresolved coverage is what blocks new buys, so the section
-    // that explains it must not stay folded away.
-    const needsOwner=(state.protection.reviewedChildren??[]).some(c=>c.state==='UNKNOWN'&&c.reason===PROTECTION_MISMATCH_REASON);
+  const shorts=(state.protection?.positions??[]).filter(p=>String(p.heldQty).startsWith('-'));
+  const stops=(state.protection?.reviewedChildren??[]).filter(c=>cancellableProtection(c)||shorts.some(p=>p.symbol===c.symbol));
+  const section=protection.closest('details');
+  if(section)section.hidden=!(verified&&state.protection&&(shorts.length||stops.length));
+  if(verified&&state.protection&&(shorts.length||stops.length)){
+    // Unresolved short coverage blocks new shorts, so the section that explains
+    // it must not stay folded away.
+    const needsOwner=stops.some(c=>c.state==='UNKNOWN'&&c.reason===PROTECTION_MISMATCH_REASON);
     if(needsOwner||state.protection.unresolvedProtection)protection.closest('details')?.setAttribute('open','');
-    protection.append(element('p','tiny-note','Protection coverage is based on broker orders. A buy approval authorizes only its exact reviewed stop after confirmed whole-share fills. Stops have gaps, regular-session triggers, and broker expiry limits; they do not guarantee a sale price.'));
-    for(const p of state.protection.positions)protection.append(element('p','tiny-note',`${p.symbol}: ${p.coverage} coverage; held ${p.heldQty}, protected ${p.protectedQty??'unknown'}, unprotected ${p.unprotectedQty??'unknown'} shares.`));
-    if(state.protection.unresolvedProtection)protection.append(element('p','message message-error',`${state.protection.unresolvedProtection} reviewed purchase(s) have no complete stop. This blocks nothing except a new short while a short is unprotected.`));
-    for(const child of state.protection.reviewedChildren??[]){
+    protection.append(element('p','tiny-note','Stop coverage is based on broker orders. Stops have gaps, regular-session triggers, and broker expiry limits; they do not guarantee a fill price.'));
+    for(const p of shorts)protection.append(element('p','tiny-note',`${p.symbol}: ${p.coverage} coverage; held ${p.heldQty}, protected ${p.protectedQty??'unknown'}, unprotected ${p.unprotectedQty??'unknown'} shares.`));
+    if(state.protection.unresolvedProtection)protection.append(element('p','message message-error',`${state.protection.unresolvedProtection} short(s) have no complete buy-stop. New shorts are blocked until this is fixed.`));
+    for(const child of stops){
       const row=element('div','protective-order');
       row.append(element('p','tiny-note',`${child.symbol}: reviewed stop USD ${child.stopPrice} for ${child.qty} shares · ${child.state.replaceAll('_',' ')} · ${child.filledQty} sold.`));
       // A broker that moves a reviewed stop away from its approved trigger used
@@ -3154,6 +3163,7 @@ async function createTrade() {
     payload.protection={type:'stop',stopPrice:value('stop'),timeInForce:'gtc',extendedHours:false};
     if(!validTradeProtection(payload)){notify('A short needs its protective buy-stop: enter an exact stop at least 2% ABOVE the short limit. No stop price is chosen automatically.',true);return;}
   }
+  if(payload.order.side==='buy'&&value('stop')&&!stopsMandated()){notify('Buys carry no stop. Clear the stop field; only a short takes one.',true);return;}
   if(payload.order.side==='buy'&&value('stop')){
     if(!/^[1-9]\d*$/.test(payload.order.qty)){notify('A buy with a stop needs a positive whole-share quantity. Clear the stop to buy without one.',true);return;}
     payload.protection={type:'stop',stopPrice:value('stop'),timeInForce:'gtc',extendedHours:false};
@@ -3525,9 +3535,9 @@ function needsYouItems(){
   for(const row of recentFills().filter(row=>row.kind==='stop'&&now-Date.parse(row.at)<=7*day).slice(0,3))
     items.push({kind:'alert',tone:'warn',title:`A stop sold ${row.symbol} without asking you`,
       detail:`${row.qty} ${row.qty===1?'share':'shares'}${row.price===null?'':` at ${usdTotal(String(row.price))}`} on ${readableTime(row.at)}. You authorised this when you approved the buy.`});
-  const exposed=(state.protection?.positions??[]).filter(row=>row.coverage==='none'||row.coverage==='partial');
+  const exposed=(state.protection?.positions??[]).filter(row=>String(row.heldQty).startsWith('-')&&(row.coverage==='none'||row.coverage==='partial'));
   if(exposed.length)items.push({kind:'alert',tone:'warn',
-    title:`${exposed.length} ${exposed.length===1?'position has':'positions have'} no complete stop`,
+    title:`${exposed.length} ${exposed.length===1?'short has':'shorts have'} no complete buy-stop`,
     detail:`${exposed.slice(0,6).map(row=>row.symbol).join(', ')}.`,action:{label:'Open Status & Alerts',tab:'settings'}});
   const incidents=(state.health?.incidents??[]).filter(row=>!row.resolvedAt&&!row.pending);
   if(incidents.length)items.push({kind:'alert',tone:'info',
@@ -3639,9 +3649,9 @@ function renderStatusStrip(){
   // Judge the scheduled run against the reading's own time, not the screen's.
   const ran=Date.parse(h.lastCronAt),lag=Date.parse(h.checkedAt)-ran;
   const onTime=Number.isFinite(ran)&&lag>=-2000&&lag<=180000;
-  // Two records are expected and stay on the Status tab only: longs are held
-  // unhedged by choice, and an old request failure nothing can reverify.
-  const quiet=code=>code==='PROTECTION_UNRESOLVED'||code==='UNVERIFIED';
+  // An old request failure nothing can reverify stays on the Status tab only.
+  // PROTECTION_UNRESOLVED now means an unprotected short, so it is shown.
+  const quiet=code=>code==='UNVERIFIED';
   const open=h.incidents.filter(row=>row.resolvedAt===null&&!row.pending&&!quiet(row.code)).length;
   const failing=h.observations.filter(row=>!row.ok&&!row.pending);
   if(!onTime)pill('warn','Monitor','Late');
