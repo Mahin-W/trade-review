@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <meta name="theme-color" content="#08090b">
+    <meta name="theme-color" content="#0b0e13">
     <meta name="description" content="Review each proposal before approving. Private, explicit, and in your control.">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -23,7 +23,7 @@
     </header>
     <nav class="desk-rail" id="desk-rail" aria-label="Trade Review sections" hidden><a class="rail-brand" href="/" aria-label="Trade Review home"><img src="/icon.svg" width="30" height="30" alt=""><span>Trade Review</span></a><div class="desk-tabs" role="tablist" aria-label="Sections"><button id="tab-today" type="button" role="tab" aria-controls="panel-today" aria-selected="true" tabindex="0"><svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12l9-8 9 8"/><path d="M5 10v10h14V10"/></svg><span class="rail-label">Today</span><span class="rail-meta" id="meta-today" aria-hidden="true"></span></button><button id="tab-holdings" type="button" role="tab" aria-controls="panel-holdings" aria-selected="false" tabindex="-1"><svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg><span class="rail-label">Holdings</span><span class="rail-meta" id="meta-holdings" aria-hidden="true"></span></button><button id="tab-proposals" type="button" role="tab" aria-controls="panel-proposals" aria-selected="false" tabindex="-1"><svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg><span class="rail-label">Proposals</span><span class="rail-meta" id="meta-proposals" aria-hidden="true"></span></button><button id="tab-settings" type="button" role="tab" aria-controls="panel-settings" aria-selected="false" tabindex="-1"><svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span class="rail-label">Status &amp; Alerts</span><span class="rail-meta" id="meta-settings" aria-hidden="true"></span></button><button id="tab-research" type="button" role="tab" aria-controls="panel-research" aria-selected="false" tabindex="-1"><svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M9 12h7M9 16h5"/></svg><span class="rail-label">Research</span><span class="rail-meta" id="meta-research" aria-hidden="true"></span></button></div><div class="rail-foot"><p class="rail-eyebrow">Live account</p><p class="rail-note">Claude proposes. <strong>You approve every order.</strong></p></div></nav>
     <main id="review-desk">
-      <div class="desk-topbar"><button id="desk-back" class="button button-quiet desk-back" type="button" hidden><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg><span id="desk-back-label">Back</span></button><p id="market-pill" class="market-pill" hidden></p><button class="button button-quiet refresh-button" id="refresh" type="button" disabled><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg><span id="refresh-label">Refresh</span></button></div>
+      <div class="desk-topbar"><button id="desk-back" class="button button-quiet desk-back" type="button" hidden><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg><span id="desk-back-label">Back</span></button><div class="status-strip" aria-label="Status"><p id="market-pill" class="market-pill" hidden></p><div id="status-pills" class="status-pills"></div></div><button class="button button-quiet refresh-button" id="refresh" type="button" disabled><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg><span id="refresh-label">Refresh</span></button></div>
       
       <div id="message" class="message" role="status" aria-live="polite" tabindex="-1" hidden></div>
       <div id="error" class="message message-error" role="alert" tabindex="-1" hidden></div>
@@ -149,7 +149,7 @@
 <div id="shorting-settings" class="trading-activation" hidden>
               <p id="shorting-status"></p>
               <button id="shorting-enable" class="button button-secondary full-width" type="button" disabled>Enable shorting</button>
-              <button id="shorting-disable" class="button button-quiet full-width" type="button" hidden disabled>Turn shorting off</button>
+              <button id="shorting-disable" class="button button-danger full-width" type="button" hidden disabled>Turn shorting off</button>
             </div>
 <div id="claude-drafts-access" class="trading-activation" hidden>
               <p>Shares account cash, holdings and requested quotes with your connected Claude account. Claude can prepare review cards; only your explicit approval on your phone or Mac can send an order.</p>
@@ -174,7 +174,7 @@
             <button id="security-add" class="button button-secondary full-width" type="button">Add backup passkey</button>
             <button id="security-recovery-create" class="button button-secondary full-width" type="button">Create a new recovery code</button>
             <div id="security-recovery-output" hidden><label for="security-recovery-code">Save this private recovery code</label><input id="security-recovery-code" type="text" readonly autocomplete="off" spellcheck="false"><p class="tiny-note">Store it in your password manager. Anyone with this code can replace your passkeys. It is shown only in this page session; a new code replaces the old one.</p></div>
-            <button id="security-logout-all" class="button button-quiet full-width" type="button">Sign out every device</button>
+            <button id="security-logout-all" class="button button-danger full-width" type="button">Sign out every device</button>
           </details>
         </aside>
 </section>

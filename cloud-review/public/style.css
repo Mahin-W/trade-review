@@ -726,3 +726,168 @@ body:has(#desk-rail:not([hidden])) .wordmark{display:none}
 .pair-leg-line{font-weight:600;padding:10px 12px;border-radius:8px;background:#161b22;border:1px solid #2b3340}
 .pair-signal,.pair-hold{margin:6px 0}
 .pair-leg-tag{display:inline-block;margin:0 0 8px;font-size:12px;font-weight:600;color:var(--accent,#8ab4f8)}
+
+/* ===== Design system =====================================================
+   Neutral surfaces, one border. Colour is reserved for state and money:
+   green ok/on/gain, grey idle, amber needs attention, red error/blocked/loss.
+   A whole panel is tinted only when something is actually wrong. */
+:root{--paper:#0b0e13;--white:#12161d;--surface-raised:#1a202a;--input:#0d1117;--ink:#eef1f6;--muted:#9aa4b5;--line:#252c38;--line-strong:#465164;--teal:#6ea8fe;--teal-dark:#9cc4ff;--teal-light:#16243a;--amber:#f5b942;--red:#ff7b72;--positive:#3fd68f;--negative:#ff7b72;--action:#2563c9;--radius:10px;--idle:#7c879a;--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;--speed:180ms}
+h1,h2,h3,p,dd{overflow-wrap:break-word}
+body{overflow-wrap:break-word}
+.desk-panel,.account-controls,.trading-activation,.trading-status,.health-panel,.setup,main,.desk-topbar{min-width:0;max-width:100%}
+
+/* Prices, sizes and P&L in tabular figures. */
+.today-value,.hero-change,.holdings-table .col-number,.holdings-summary-metrics dd,.broker-balances dd,.order-details dd,.position-price,.position-metrics dd,.trade-figure-value,.ticket-quote-value,.ticket-preview-list dd,.activity-qty,.activity-price,.needs-item-clock,.portfolio-period-metrics dd{font-family:var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.today-value{letter-spacing:-.05em}
+
+/* ---- Buttons -------------------------------------------------------- */
+button{cursor:pointer}
+.button,.desk-topbar .refresh-button,.desk-back,.needs-alert .button,.holdings-table .col-act .button,.holding-footer .button,.order-controls .button,.ticket-quote-apply,.sign-out{
+  min-height:44px;padding:10px 16px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface-raised);color:var(--ink);font-size:13px;font-weight:650;cursor:pointer;
+  transition:background-color var(--speed),border-color var(--speed),color var(--speed),transform var(--speed),filter var(--speed)}
+.button:hover:not(:disabled),.desk-topbar .refresh-button:hover:not(:disabled),.desk-back:hover:not(:disabled),.needs-alert .button:hover:not(:disabled),.holding-footer .button:hover:not(:disabled){background:#242c39;border-color:#66738a;color:var(--ink)}
+.button-primary,.button.button-primary:hover:not(:disabled){background:var(--action);border-color:#3b7de0;color:#fff}
+.button.button-primary:hover:not(:disabled){background:#2f6fd8}
+.button.button-quiet,.desk-topbar .refresh-button,.desk-back,.needs-alert .button,.sign-out{background:transparent;color:#cfd6e2}
+.button.button-danger{background:transparent;border-color:#b4534e;color:#ff9d96}
+.button.button-danger:hover:not(:disabled){background:#3a1c1e;border-color:var(--red);color:#ffd4d0}
+/* Approving sends a real order: the only solid amber control on the site. */
+.trade-actions .button[data-decision=approve],.trade-actions .button[data-decision=approve]:hover:not(:disabled){background:var(--amber);border-color:var(--amber);color:#17110a;font-weight:750}
+.trade-actions .button[data-decision=approve]:hover:not(:disabled){filter:brightness(1.1)}
+.needs-alert .button{color:var(--teal-dark);margin-top:6px}
+button:active:not(:disabled),summary:active{transform:translateY(1px) scale(.99);filter:brightness(.92)}
+button:disabled,.button:disabled{cursor:not-allowed;opacity:.45}
+button[aria-busy=true],button[aria-busy=true]:disabled{cursor:progress;opacity:.85}
+button[aria-busy=true]::before{content:"";flex:none;display:inline-block;width:13px;height:13px;margin-right:2px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite;vertical-align:-2px}
+button[aria-busy=true]>svg{display:none}
+@keyframes spin{to{transform:rotate(360deg)}}
+button:focus-visible,a:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--teal-dark);outline-offset:2px}
+.holding-records>summary,.trade-supporting>summary{margin:6px 0}
+
+/* Disclosures are controls, so they look like them. */
+summary{cursor:pointer;transition:background-color var(--speed),border-color var(--speed)}
+details>summary:not(.research-summary):not(.trade-history-summary){display:flex;align-items:center;gap:10px;min-height:44px;padding:10px 14px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface-raised);color:var(--ink);font-size:13px;font-weight:600;list-style:none}
+details>summary:not(.research-summary):not(.trade-history-summary)::-webkit-details-marker{display:none}
+details>summary:not(.research-summary):not(.trade-history-summary)::before{content:"";flex:none;width:6px;height:6px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform var(--speed)}
+details[open]>summary:not(.research-summary):not(.trade-history-summary)::before{transform:rotate(45deg)}
+details>summary:hover{background:#242c39}
+.research-summary:hover,.trade-history-summary:hover{background:var(--surface-raised)}
+.trade-history-summary{min-height:56px;padding:10px 0;cursor:pointer}
+.trade-ticket,.trade-ticket:not([open]){padding:12px 16px}
+.trade-ticket>summary{margin:0}
+.trade-ticket[open]>summary{margin-bottom:14px}
+
+/* Segmented controls and toggles. */
+.holding-range-controls,.chart-range-group,.chart-style-group,.expanded-chart-modes{background:var(--input);border:1px solid var(--line)}
+.holding-range-controls button,.chart-range-group button,.chart-style-group button,.expanded-chart-toolbar button{min-height:40px;cursor:pointer;transition:background-color var(--speed),color var(--speed)}
+.holding-range-controls button[aria-pressed=true],.chart-range-group button[aria-pressed=true],.chart-style-group button[aria-pressed=true],.expanded-chart-modes button[aria-pressed=true]{background:#2a3546;color:#fff;box-shadow:inset 0 0 0 1px #5b6b85}
+.holding-filter,.benchmark-toggle,.compare-index-option{min-height:40px;border:1px solid var(--line-strong);cursor:pointer;transition:background-color var(--speed),border-color var(--speed)}
+.holding-filter.is-on{background:var(--teal-light);border-color:var(--teal);color:#fff}
+.holding-toggle,.position-crumb,.research-index-item{min-height:44px;cursor:pointer;border-radius:8px}
+.holding-toggle{padding:4px 6px;margin:0 -6px}
+.holding-toggle::after{content:"";flex:none;margin-left:auto;width:6px;height:6px;border-top:2px solid var(--muted);border-right:2px solid var(--muted);transform:rotate(45deg)}
+.holding-toggle:hover{background:#232b38}
+.position-crumb{display:inline-flex;align-items:center;padding:8px 14px;border:1px solid var(--line-strong)}
+.position-crumb:hover{background:var(--surface-raised)}
+.desk-tabs button{cursor:pointer;transition:background-color var(--speed),color var(--speed)}
+input,select,textarea{min-height:44px}
+input[type=range],input[type=checkbox]{min-height:0}
+.expanded-volume-toggle{min-height:44px;cursor:pointer}
+
+/* ---- Status ---------------------------------------------------------- */
+.desk-topbar{gap:10px 14px;align-items:center}
+.status-strip{display:flex;flex:1 1 auto;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.status-pills{display:contents}
+.status-pill,.market-pill,.market-pill.is-open,.mode-label{display:inline-flex;align-items:center;gap:7px;min-height:28px;margin:0;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--white);color:var(--ink);font-size:12px;font-weight:600;line-height:1.3;white-space:nowrap}
+.status-pill::before,.market-pill::before,.mode-label::before{content:"";flex:none;width:7px;height:7px;border-radius:50%;background:var(--idle)}
+.status-pill-name{color:var(--muted);font-weight:500}
+.status-pill.is-ok::before,.market-pill.is-open::before,.mode-label.is-live::before{background:var(--positive)}
+.status-pill.is-warn::before{background:var(--amber)}
+.status-pill.is-bad::before{background:var(--red)}
+.status-pill.is-warn{border-color:#6e5526}
+.status-pill.is-bad{border-color:#7d3b39}
+.market-pill::before{background:var(--idle)}
+.mode-label{font-size:11px;text-transform:uppercase;letter-spacing:.08em}
+.desk-topbar .refresh-button{margin-left:auto;display:inline-flex;align-items:center;gap:7px;min-height:44px;padding:8px 14px;border:1px solid var(--line-strong);font-size:12px;font-variant-numeric:tabular-nums}
+.desk-back{order:-1;display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:8px 14px;border:1px solid var(--line-strong)}
+.desk-back[hidden]{display:none}
+
+/* ---- Panels ---------------------------------------------------------- */
+.auth-panel,.proposal,.research-report,.broker-card,.trade-ticket,.trade-history,.account-controls,.health-panel,.setup,.today-hero,.needs-item,.position-chart,.position-panel,.research-grid,.health-tile,.holdings-table-wrap,#holdings-summary,.portfolio-performance,.today-capacity #capacity-body,.research-index{background:var(--white);border:1px solid var(--line);border-radius:var(--radius);box-shadow:none}
+.proposal.trade-card.is-pending{border-color:var(--line-strong);border-radius:var(--radius)}
+.account-controls,.health-panel{padding:18px}
+.test-notice,.test-notice:has(.is-live){margin:0 0 12px;padding:10px 12px;background:var(--input);border:1px solid var(--line);border-radius:8px;color:var(--muted)}
+.test-notice p{font-size:12.5px;line-height:1.6}
+.test-notice p.is-live::before{content:"LIVE";display:inline-block;margin-right:8px;padding:0 6px;border:1px solid #2f7a57;border-radius:4px;color:var(--positive);font-size:10px;font-weight:750;letter-spacing:.08em}
+.notice-icon{border-color:var(--idle);color:var(--muted)}
+.trading-status{padding:14px;background:var(--input);border:1px solid var(--line);border-radius:8px;color:var(--ink);margin-bottom:12px}
+.trading-status:empty{display:none}
+.trading-status>p:first-child{display:flex;align-items:baseline;gap:9px}
+.trading-status>p:first-child::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:var(--idle)}
+.trading-status.is-ok>p:first-child::before{background:var(--positive)}
+.trading-status.is-warn>p:first-child::before{background:var(--amber)}
+.trading-status.is-bad>p:first-child::before{background:var(--red)}
+.trading-status.is-bad{border-color:#7d3b39;background:#1d1416}
+.trading-status.is-warn{border-color:#6e5526}
+#trading-pause{margin:0 0 12px;width:100%}
+.trading-activation{padding:14px;background:var(--input);border:1px solid var(--line);border-radius:8px;color:var(--ink);margin:0 0 12px}
+.trading-activation p{color:var(--muted);white-space:normal;overflow-wrap:anywhere}
+.trading-activation .button+.button{margin-top:8px}
+.full-width{width:100%;max-width:100%}
+.button{white-space:normal;text-align:center;max-width:100%}
+.message,.trade-result,.decision-result,.setup-link-ready{background:var(--input);border:1px solid var(--line);border-left:3px solid var(--teal);border-radius:8px;color:var(--ink)}
+.trade-result,.decision-result{border-left-color:var(--idle)}
+.message-error{background:#1f1416;border-color:#7d3b39;border-left-color:var(--red);color:#ffc2bd}
+.health-tile{border-left:1px solid var(--line)}
+.health-tile-name{display:flex;align-items:center;gap:8px}
+.health-tile-name::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:var(--idle)}
+.health-tile.is-ok .health-tile-name::before{background:var(--positive)}
+.health-tile.is-bad .health-tile-name::before{background:var(--amber)}
+.health-tile.is-bad{border-color:#6e5526}
+.needs-item.needs-alert{border-left:3px solid var(--line-strong)}
+.needs-item.needs-warn{border-left-color:var(--amber)}
+.needs-item.needs-decision{border-color:#6e5526;box-shadow:none}
+.holding-stop-badge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:3px 9px;background:transparent;border:1px solid var(--line);color:var(--ink);white-space:nowrap}
+.holding-stop-badge::before{content:"";flex:none;width:6px;height:6px;border-radius:50%;background:var(--idle)}
+.holding-stop-badge.is-covered,.holding-stop-badge.is-exposed,.holding-stop-badge.is-unsure,.holding-stop-badge.is-reserved{background:transparent;border-color:var(--line);color:var(--ink)}
+.holding-stop-badge.is-covered::before{background:var(--positive)}
+.holding-stop-badge.is-exposed::before{background:var(--amber)}
+.holdings-table thead th{color:var(--muted)}
+.hero-sub,.holding-shares,.rail-meta,.trade-figure-sub,.trade-quote-age{color:var(--muted)}
+
+/* ---- Widths ---------------------------------------------------------- */
+.today-grid>*,.trade-card-grid>*,.research-layout>*,.trade-fields>*{min-width:0}
+.health-components{grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr))}
+.position-panels{grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))}
+.research-grid{overflow-x:auto}
+@media(max-width:899px){
+  .desk-rail .desk-tabs{overflow:hidden}
+  .desk-rail .desk-tabs button{min-width:0;flex:1 1 0;white-space:normal;line-height:1.2}
+}
+@media(max-width:760px){
+  .holding-range-controls button,.chart-range-group button,.chart-style-group button,.holding-filter,.benchmark-toggle,.compare-index-option,.holding-footer .button,.holdings-table .col-act .button{min-height:44px}
+  .chart-range-group button{min-width:0;padding:0 4px}
+  input,select,textarea{font-size:16px}
+  .holdings-table .col-act{box-shadow:-10px 0 10px -10px #000}
+}
+@media(max-width:600px){
+  .desk-topbar,.desk-topbar:has(#desk-back:not([hidden])){flex-wrap:wrap}
+  .status-strip{order:2;flex-basis:100%}
+  .market-pill{flex:0 1 auto}
+  .desk-topbar:has(#desk-back:not([hidden])) .market-pill{display:inline-flex}
+  .market-pill[hidden]{display:none!important}
+  .account-controls,.health-panel{padding:14px}
+}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;scroll-behavior:auto!important}button[aria-busy=true]::before{animation:none;border-right-color:currentColor;border-style:dotted}}
+.desk-topbar .refresh-button #refresh-label{font-size:12px;font-weight:650;line-height:1.3}
+.health-tile,.health-tile.is-ok,.health-tile.is-bad{border-left-width:1px;border-left-color:var(--line)}
+.health-tile.is-bad{border-color:#6e5526}
+.sign-out,.wordmark span{white-space:nowrap}
+@media(max-width:600px){
+  .portfolio-period-metrics dd{font-size:19px}
+  .holdings-summary-metrics dd{font-size:17px}
+  .site-header,body:has(#desk-rail:not([hidden])) .site-header{padding-left:16px;padding-right:16px;gap:8px}
+  .header-actions{gap:8px}
+  .mode-label{font-size:10px;letter-spacing:.04em;padding:4px 8px}
+  .wordmark{font-size:15px;gap:8px}
+}

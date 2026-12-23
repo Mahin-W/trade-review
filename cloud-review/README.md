@@ -43,6 +43,10 @@ The general lesson, twice over now: **a client-side mirror of a server rule is a
 
 **Two honest gaps.** The native runtime smoke builds its own bindings and does not set the flag, so it still exercises the *hedged* path; unhedged behaviour is covered by unit tests and planted regressions only — which is why the missed client mirror above reached the owner's screen rather than a test. And the stops already live are not cancelled by this change — they stay reserved, and therefore unsellable, until the owner cancels each from its holding.
 
+## Dashboard restyle (2026-12-23)
+
+Display only; trading logic is unchanged. Surfaces are neutral and colour now means state: green on/OK/gain, grey idle, amber needs attention, red error/blocked/loss. A status strip in the top bar shows market, order availability, shorting and monitor health from data the page already loads. Every control is a bordered button with hover, pressed, focus, disabled and busy states; cancelling a stop or turning shorting off is red, and approving a real order is the only solid amber button.
+
 ## Only shorts require stops (2026-12-23)
 
 **A short needs a protective buy-stop. Nothing else waits on protection.** The owner removed the stop blocks on 2026-12-23. This replaces every older statement in this file that a buy needs a stop, or that an unresolved, mismatched or unhealthy stop blocks buys or pairs, whatever `AUTOMATIC_PROTECTION_ENABLED` says.

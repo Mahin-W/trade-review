@@ -88,6 +88,18 @@ function element(tag, className, text) {
   return el;
 }
 
+// The button that started a request shows a spinner until it finishes. Display
+// only: it reads the busy flags and never gates anything.
+document.addEventListener('click', event => {
+  if (!state.busy && !state.authBusy) state.pressed = event.target?.closest?.('button') ?? null;
+}, true);
+function showPressedState() {
+  const button = state.pressed;
+  if (!button) return;
+  if (state.busy || state.authBusy) button.setAttribute('aria-busy', 'true');
+  else button.removeAttribute('aria-busy');
+}
+
 function notify(text, error = false) {
   const target = $(error ? 'error' : 'message');
   target.textContent = text;
@@ -324,7 +336,7 @@ function renderSecurity() {
   target.append(element('p','tiny-note',state.security.recoveryConfigured?'A recovery code is configured.':'No recovery code is configured.'));
   for(const key of state.security.credentials) {
     const row=element('div','security-key');row.append(element('p','tiny-note',`Passkey added ${readableTime(key.createdAt)}`));
-    const button=element('button','button button-quiet','Revoke this passkey and sign out all devices');
+    const button=element('button','button button-danger','Revoke this passkey and sign out all devices');
     button.type='button';button.disabled=state.security.credentials.length<2 || state.busy || state.loading || state.authBusy;
     button.addEventListener('click',()=>void securityAction('revoke',key.id));row.append(button);target.append(row);
   }
@@ -1201,7 +1213,7 @@ function renderHoldingDetailBody(body,position,{chart=true,totals:withTotals=tru
     body.append(element('p','tiny-note',e.note));
     for(const proposal of e.proposals){const section=element('div','holding-evaluation');section.append(element('p','',`${proposal.side==='buy'?'Buy':'Sell'} ${proposal.qty} shares · Limit ${usd(proposal.limitPrice)} · ${proposal.state.replaceAll('_',' ')}`),element('p','tiny-note',`Saved ${readableTime(proposal.createdAt)}`),reviewText('Saved rationale',proposal.rationale));const more=element('details','holding-records');more.append(element('summary','','Saved risk'),element('p','tiny-note',proposal.risk));section.append(more);const open=element('button','button button-quiet','Open saved proposal');open.type='button';open.addEventListener('click',()=>showHoldingProposal(proposal.id));section.append(open);body.append(section);}
   }else if(!entry?.loading&&!entry?.error&&!state.offline)body.append(element('p','tiny-note','Expand this holding to load additional details.'));
-  const refresh=element('button','button button-quiet',entry?.loading?'Loading details…':'Refresh details');refresh.type='button';refresh.dataset.refreshHolding=position.symbol;
+  const refresh=element('button','button button-quiet',entry?.loading?'Loading details…':'Refresh details');refresh.type='button';refresh.dataset.refreshHolding=position.symbol;if(entry?.loading)refresh.setAttribute('aria-busy','true');
   refresh.disabled=Boolean(entry?.loading||state.offline||!state.ready||!state.auth?.authenticated);refresh.addEventListener('click',()=>void loadHoldingDetails(position.symbol,true));body.append(refresh);
 }
 // A stop Trade Review never placed reserves shares exactly like one it did,
@@ -1218,7 +1230,7 @@ function renderForeignStops(body,symbol,stops){
     if(stop.trailPrice)detail(facts,'Trails by',usd(stop.trailPrice));
     if(stop.highWaterMark)detail(facts,'High-water mark',usd(stop.highWaterMark));
     box.append(facts,element('p','tiny-note','This order was placed outside Trade Review, so no card approved it and the app does not track it. While it is open its shares cannot be sold here.'));
-    const cancel=element('button','button button-quiet','Cancel this broker stop');cancel.type='button';
+    const cancel=element('button','button button-danger','Cancel this broker stop');cancel.type='button';
     cancel.disabled=!tradeAvailable()||state.busy||state.loading||state.authBusy;
     cancel.addEventListener('click',()=>void cancelForeignStop(symbol,stop));
     box.append(cancel);body.append(box);
@@ -1295,7 +1307,7 @@ function renderPosition(){
   const actions=element('div','position-actions');actions.append(sell);
   const reserving=sellBlockedByOwnStop(position);
   if(reserving){
-    const free=element('button','button button-quiet','Cancel the stop to free these shares');
+    const free=element('button','button button-danger','Cancel the stop to free these shares');
     free.type='button';free.dataset.protectionId=reserving.id;
     free.disabled=!tradeAvailable()||state.busy||state.loading||state.authBusy;
     free.addEventListener('click',()=>void cancelReviewedProtection(reserving));
@@ -1351,7 +1363,7 @@ function renderPosition(){
     guard.append(element('p','tiny-note','A GTC stop triggers in the regular session only — not overnight. A triggered stop becomes a market sell, so the fill can be below the trigger. It can sell without asking you; you authorised it when you approved the buy.'));
     const child=(state.protection?.reviewedChildren??[]).find(entry=>entry.symbol===symbol&&WORKING_PROTECTION_STATES.includes(entry.state));
     if(child&&cancellableProtection(child)){
-      const cancel=element('button','button button-quiet','Cancel this stop');cancel.type='button';
+      const cancel=element('button','button button-danger','Cancel this stop');cancel.type='button';
       cancel.disabled=!tradeAvailable()||state.busy||state.loading||state.authBusy;
       cancel.addEventListener('click',()=>void cancelReviewedProtection(child));
       guard.append(cancel);
@@ -2594,7 +2606,7 @@ function protectCardView(intent){
   const child=protectChild(intent);
   if(child&&cancellableProtection(child)){
     const actions=element('div','order-controls');
-    const button=element('button','button button-quiet','Cancel this stop');
+    const button=element('button','button button-danger','Cancel this stop');
     button.type='button';button.dataset.protectionId=child.id;
     button.addEventListener('click',()=>void cancelReviewedProtection(child));
     actions.append(button);main.append(actions);
@@ -2851,7 +2863,7 @@ function tradeCard(intent) {
   }
   if(['SUBMITTING','UNKNOWN','ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED'].includes(intent.state)){
     const actions=element('div','order-controls');
-    const add=(action,label)=>{const button=element('button','button button-quiet',label);button.type='button';button.dataset.intentId=intent.id;button.dataset.action=action;button.addEventListener('click',()=>void controlTrade(intent,action));actions.append(button);};
+    const add=(action,label)=>{const button=element('button','button '+(action==='cancel'?'button-danger':'button-quiet'),label);button.type='button';button.dataset.intentId=intent.id;button.dataset.action=action;button.addEventListener('click',()=>void controlTrade(intent,action));actions.append(button);};
     add('reconcile','Check this order with Alpaca');
     if(['SUBMITTING','UNKNOWN'].includes(intent.state))add('confirm_not_submitted','Resolve only if submission never started');
     if(['ACKNOWLEDGED','PARTIALLY_FILLED'].includes(intent.state))add('cancel','Request cancellation of the unfilled remainder');
@@ -3031,10 +3043,13 @@ function renderTrades() {
       : 'Not allowed. Enable cash-only trading before granting this separate access.';
   $('trade-error').textContent = state.tradeError || state.tradeWarning; $('trade-error').hidden = !(state.tradeError || state.tradeWarning);
   $('trade-mode').textContent = enabled ? 'Live trading' : 'Review desk';
+  $('trade-mode').className = enabled ? 'mode-label is-live' : 'mode-label';
+  $('trade-notice').className = enabled ? 'is-live' : '';
   $('trade-notice').textContent = enabled
     ? 'Live trading is enabled. “Approve & send to Alpaca” attempts a real order.'
     : 'Real orders require verified trading availability and your explicit approval.';
   $('trade-sync').textContent = state.offline ? 'Offline · Actions disabled' : state.tradeError || (trading && !verified) ? 'Status unavailable' : trading ? `Checked ${readableTime(trading.checkedAt)}` : 'Not verified';
+  status.className = 'trading-status ' + (!verified ? 'is-bad' : !trading.configured ? 'is-idle' : enabled ? 'is-ok' : trading.paused ? 'is-warn' : 'is-bad');
   if (!state.auth?.authenticated) return;
   status.append(element('p', '', !verified ? 'Trading availability could not be verified. Refresh before taking action.' : !trading.configured ? 'Live trading is not configured.' : enabled ? `${trading.accountLabel} · Cash-only trading enabled` : 'Live trading is blocked.'));
   if (verified && trading.configured) {
@@ -3084,7 +3099,7 @@ function renderTrades() {
         review.append(element('summary','',mismatched?'Resolve this stop: the broker changed its trigger':'Review removal of this protective stop'));
         if(mismatched)review.append(element('p','message message-error',`The broker is holding this order at a trigger that does not match the USD ${child.stopPrice} you approved, so it does not count as protection. It blocks no buys. Cancelling removes the unapproved order and releases these shares; it does not sell them.`));
         review.append(element('p','proposal-disclaimer','Removing this stop leaves its remaining shares unprotected. It does not sell them. An earlier discretionary sale needs a separate trade approval. A cancellation request is not confirmation; the stop may fill first.'));
-        const button=element('button','button button-secondary','Approve cancellation of this exact stop');button.type='button';button.dataset.protectionId=child.id;
+        const button=element('button','button button-danger','Approve cancellation of this exact stop');button.type='button';button.dataset.protectionId=child.id;
         button.addEventListener('click',()=>void cancelReviewedProtection(child));review.append(button);row.append(review);
       }
       protection.append(row);
@@ -3589,6 +3604,30 @@ function renderRailMeta(){
 }
 // Market state and the time of the last successful read belong above the
 // content, not buried: a stale desk that looks live is the dangerous failure.
+// One pill per fact the desk already holds. Colour means state: ok, idle,
+// warn (needs attention) or bad (error or blocked).
+function renderStatusStrip(){
+  const host=$('status-pills');host.replaceChildren();
+  if(!state.auth?.authenticated)return;
+  const pill=(tone,name,value)=>{const item=element('span',`status-pill is-${tone}`);item.append(element('span','status-pill-name',name),element('span','status-pill-value',value));host.append(item);};
+  const trading=state.trading;
+  if(state.offline)pill('bad','Connection','Offline');
+  if(!state.ready||state.offline||state.tradeError||!trading)pill(state.loading?'idle':'bad','Orders',state.loading?'Checking':'Unverified');
+  else if(!trading.configured)pill('idle','Orders','Not set up');
+  else if(trading.paused)pill('warn','Orders','Paused');
+  else if(!trading.enabled)pill('bad','Orders','Blocked');
+  else pill('ok','Orders','Live');
+  if(trading?.shorting)pill(trading.shorting.enabled?'ok':'idle','Shorting',trading.shorting.enabled?'On':'Off');
+  const h=state.health;
+  if(state.healthError||!h){pill(state.loading?'idle':'bad','Monitor',state.loading?'Checking':'Unavailable');return;}
+  const ran=Date.parse(h.lastCronAt),age=Date.now()-ran;
+  const onTime=Number.isFinite(ran)&&age>=-2000&&age<=180000;
+  const open=h.incidents.filter(row=>row.resolvedAt===null).length;
+  if(!onTime)pill('warn','Monitor','Late');
+  else if(open)pill('warn','Monitor',`${open} ${open===1?'issue':'issues'}`);
+  else if(!h.healthy)pill('warn','Monitor','Check');
+  else pill('ok','Monitor','OK');
+}
 function renderTopbar(){
   const pill=$('market-pill'),label=$('refresh-label');
   const snapshot=state.broker;
@@ -3603,6 +3642,7 @@ function renderTopbar(){
     pill.textContent=snapshot.marketOpen?'Market open':closedAt?`Market closed · ${closedAt}`:'Market closed';
     pill.className='market-pill'+(snapshot.marketOpen?' is-open':'');
   }
+  renderStatusStrip();
   if(label)label.textContent=state.loading?'Refreshing…'
     :validTimestamp(snapshot?.checkedAt)?'Updated '+new Date(snapshot.checkedAt).toLocaleTimeString()
     :'Refresh';
@@ -3701,6 +3741,8 @@ function renderTicketQuote(){
 
 function updateControls() {
   $('refresh').disabled = state.loading || state.busy || state.authBusy;
+  $('refresh').setAttribute('aria-busy', String(Boolean(state.loading)));
+  showPressedState();
   renderTopbar();
   renderRailMeta();
   renderBackControl();
