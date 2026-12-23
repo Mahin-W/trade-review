@@ -16,7 +16,7 @@ test('coverage snapshot batches health and the same verified scoped parent and c
   const expectedParents=await s.listParents(),expectedChildren=await s.list();let batches=0;
   const batch=db.batch.bind(db);db.batch=async statements=>{batches++;return batch(statements);};
   const snapshot=await s.coverageSnapshot();assert.equal(batches,1);assert.deepEqual(snapshot.parents,expectedParents);assert.deepEqual(snapshot.children,expectedChildren);
-  assert.deepEqual({...snapshot.health},{ok:1,last_attempt:NOW,last_success:NOW});
+  assert.deepEqual({...snapshot.health},{ok:1,code:'OK',last_attempt:NOW,last_success:NOW});
   assert.deepEqual((await store(db,{accountId:'other-account'}).coverageSnapshot()).parents,[]);
   await parent(db,{state:'FILLED',filledQty:10,clientOrderId:'forged-unreviewed-client-id'});
   await assert.rejects(s.coverageSnapshot(),fail(409));

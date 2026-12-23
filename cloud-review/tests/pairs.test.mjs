@@ -72,7 +72,7 @@ test('PAIR_FILTER is the frozen middle-ground default', () => {
     { p: PAIR_FILTER.maxPValue, c: PAIR_FILTER.minCorrelation, lo: PAIR_FILTER.halfLifeMin, hi: PAIR_FILTER.halfLifeMax, lb: PAIR_FILTER.lookback, min: PAIR_FILTER.minPoints },
     { p: 0.2, c: 0.75, lo: 2, hi: 30, lb: 250, min: 180 },
   );
-  assert.deepEqual([PAIR_FILTER.entryZ, PAIR_FILTER.exitZ, PAIR_FILTER.stopZ], [2.0, 0.5, 3.5]);
+  assert.deepEqual([PAIR_FILTER.entryZ, PAIR_FILTER.exitZ, PAIR_FILTER.stopZ], [1.8, 0.5, 3.5]);
 });
 
 test('independent random walks mostly fail the middle filter (at most 3 of 10 seeds may pass)', () => {
@@ -124,14 +124,14 @@ test('flat price series never produces NaN', () => {
 });
 
 test('signalFromZ maps thresholds (STOP wins over entry)', () => {
-  assert.equal(signalFromZ(2.0), 'ENTER_SHORT_A_LONG_B');
+  assert.equal(signalFromZ(1.8), 'ENTER_SHORT_A_LONG_B');
+  assert.equal(signalFromZ(1.79), 'HOLD');
   assert.equal(signalFromZ(2.8), 'ENTER_SHORT_A_LONG_B');
-  assert.equal(signalFromZ(-2.0), 'ENTER_LONG_A_SHORT_B');
+  assert.equal(signalFromZ(-1.8), 'ENTER_LONG_A_SHORT_B');
   assert.equal(signalFromZ(-3.4), 'ENTER_LONG_A_SHORT_B');
   assert.equal(signalFromZ(0.5), 'EXIT');
   assert.equal(signalFromZ(-0.5), 'EXIT');
   assert.equal(signalFromZ(0), 'EXIT');
-  assert.equal(signalFromZ(1.99), 'HOLD');
   assert.equal(signalFromZ(-1.0), 'HOLD');
   assert.equal(signalFromZ(0.51), 'HOLD');
   assert.equal(signalFromZ(3.5), 'STOP');

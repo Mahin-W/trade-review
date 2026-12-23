@@ -251,9 +251,9 @@ test('a tampered child payload is refused PAIR_PARENT_MISMATCH and nothing is se
  }finally{h.close();}
 });
 
-test('creation refuses PAIR_SIGNAL_GONE when |z| fell below 2 or the sign flipped',async()=>{
+test('creation refuses PAIR_SIGNAL_GONE when |z| fell below 1.8 or the sign flipped',async()=>{
  const h=await setup();try{
-  for(const z of [1.99,0,-2.5,NaN]){h.state.z=z;await assert.rejects(h.service().create(entryCard()),code('PAIR_SIGNAL_GONE'),String(z));}
+  for(const z of [1.79,0,-2.5,NaN]){h.state.z=z;await assert.rejects(h.service().create(entryCard()),code('PAIR_SIGNAL_GONE'),String(z));}
   h.state.signals=()=>({pairs:[]});await assert.rejects(h.service().create(entryCard()),code('PAIR_SIGNAL_GONE'));
   h.state.signals=()=>{throw new Error('bars missing');};await assert.rejects(h.service().create(entryCard()),code('PAIR_SIGNAL_GONE'));
   h.state.signals=()=>({pairs:[{id:'XOM-CVX',status:'ok',z:2.1}]});

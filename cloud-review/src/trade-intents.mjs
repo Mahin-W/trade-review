@@ -306,7 +306,7 @@ function assertShortSideRules(order, hasProtection, allowIoc = false) {
  * no `order` key, so nothing can dispatch it as a single order; after approval
  * derivePairChildPayloads makes two ordinary order payloads. */
 export const isPairCard=payload=>payload!=null&&typeof payload==='object'&&own(payload,'pair');
-export const PAIR_ENTRY_Z=2, PAIR_MAX_Z=20;
+export const PAIR_ENTRY_Z=1.8, PAIR_MAX_Z=20;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function normalizeSignal(signal){
@@ -360,7 +360,7 @@ function validatePair(pair,{stored=false}={}){
   if(!stored&&!((s1===entry.a&&s2===entry.b)||(s1===entry.b&&s2===entry.a)))bad(`Pair legs must be exactly ${entry.a} and ${entry.b}.`);
   if(entering&&!stored){
     const abs=signal.units<0n?-signal.units:signal.units;
-    if(abs<BigInt(PAIR_ENTRY_Z)*10000n)bad(`A pair entry needs |z| of at least ${PAIR_ENTRY_Z}; this signal is ${signal.z}.`);
+    if(abs<BigInt(Math.round(PAIR_ENTRY_Z*10000)))bad(`A pair entry needs |z| of at least ${PAIR_ENTRY_Z}; this signal is ${signal.z}.`);
     const shortSymbol=signal.units>0n?entry.a:entry.b;
     if(s1!==shortSymbol)bad(`With z ${signal.z} a pair entry must short ${shortSymbol} and buy ${signal.units>0n?entry.b:entry.a}, not the reverse.`);
   }

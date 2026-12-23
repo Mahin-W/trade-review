@@ -183,7 +183,7 @@ export function zScore(residuals, window) {
   return sd > 0 ? (residuals[residuals.length - 1] - m) / sd : null;
 }
 
-export const SIGNAL_THRESHOLDS = { entry: 2.0, exit: 0.5, stop: 3.5 };
+export const SIGNAL_THRESHOLDS = { entry: 1.8, exit: 0.5, stop: 3.5 };
 
 /**
  * Default "middle ground" pair filter (owner's choice). Frozen so other modules and the UI can read it.

@@ -141,7 +141,7 @@ test('narrow private evidence is limited to supported held sells and never publi
 test('successful cards mean durable unique receipts rather than failed attempts or forced activity',()=>{
  each([/five distinct proposals per slot if evidence\/capacity support|five distinct actionable proposals\/day if evidence\/capacity support/,/turnover is capacity, not a target/,/Never manufacture a thesis to fill the count/,/not minimum\/fill promise/,/durable unique same-day receipts|durable unique same-day card receipts/,/progress unknown|daily progress unknown/i,/Failed tool attempts are not successful cards/,/split.*recycled.*expired/]);
  eachHourly([/Trade the swing horizon \(2-10 trading days\) the evidence supports/]);
- assert.match(hourly,/gap to ~80% total target \(50% swing \+ 30% pairs; new swing buys vs the 50% swing cap\)/);
+ assert.match(hourly,/gap to ~80% total target \(50% swing \+ 30% pairs\)/);
  assert.match(hourly,/Draft supported exact cards, not watchlist-only; <=5 total buys\/sells\/trims, zero valid after assessment/);
  assert.match(hourly,/create_trade_proposal: lease\/stable distinct requestKey\/contextReceiptId\/exact payload before contextReceipt\.createBefore \(10min\)/);
  assert.match(hourly,/get_trade_proposal_receipt\/replay same key\/receipt\/payload, no key evasion/);
@@ -262,11 +262,12 @@ test('the stated per-slot budget matches the quota the server actually enforces'
 // Owner, 2026-12-18: day trading is out; swing trading plus pair trading is in.
 test('hourly prompts state the 50/30/20 allocation, swing rules and rebalance-down duty, and no day trading',()=>{
  eachHourly([/ALLOCATION \(owner, 2026-12-18\): SWING TRADING plus PAIRS; NO day trading/,/~50% of equity in swing longs/,/SWING_LIMIT/,/~30% gross in pair trades/,/PAIR_SLEEVE_LIMIT/,/~20% cash buffer/,
-  /No day trading: no same-day round trips, by the owner's choice/,/ALLOCATION/,/REBALANCE DOWN: longs are ~81% of equity vs the 50% cap/,/propose 1-2 trims\/sells of the WEAKEST first/,/no fire-sale/,
+  /No day trading: no same-day round trips, by the owner's choice/,/ALLOCATION/,/swing longs over the 50% cap => propose/,/Else there is room: seek supported swing buys toward ~50%/,/cash above the ~20% buffer is idle; never manufacture a thesis/,/propose 1-2 trims\/sells of the WEAKEST first/,/no fire-sale/,
   /SWING \(hold 2-10 trading days\)/,/orderly pullback within an uptrend/,/only TIMES an entry\/exit, never the thesis/,/Profit target ~2 normal daily moves/,/exit if the thesis breaks/,/Time exit: propose closing a swing held ~10 trading days/]);
  for(const text of all)assert.doesNotMatch(text,/PDT/);
  for(const text of all)for(const gone of [/DAY TRADES:/,/same-session momentum/,/Same-day round trips are UNLIMITED/]) assert.doesNotMatch(text,gone);
- assert.match(morning,/SWING \+ PAIRS, no day trading/);assert.match(morning,/check get_pair_signals; handle pair orphans first, then pair exits/);assert.match(morning,/2-10 trading day hold and ~10 day time exit/);assert.match(morning,/trim toward the 50% swing cap, 1-2 weakest trims per run/);
+ assert.match(morning,/SWING \+ PAIRS, no day trading/);assert.match(morning,/check get_pair_signals; handle pair orphans first, then pair exits/);assert.match(morning,/2-10 trading day hold and ~10 day time exit/);assert.match(morning,/if swing longs exceed the 50% cap, 1-2 weakest trims per run; otherwise there is room for supported swing buys/);
+ for(const text of all)assert.doesNotMatch(text,/81%|new swing buys are refused/);
  for(const text of hourlyFiles)for(const gone of [/INTRADAY STYLE/,/Lean day-trader/,/DAY TRADES:/,/Same-day round trips are UNLIMITED/,/flatten positions held only for an intraday thesis/,/Do NOT self-limit on PDT/])assert.doesNotMatch(text,gone);
  for(const text of all)assert.doesNotMatch(text,/DAY_TRADE_LIMIT|day-trade budget/i);
 });
@@ -275,7 +276,7 @@ test('hourly prompts carry the pair-trading rules the server enforces',()=>{
   /Priority: ORPHANS, then EXITS, then entry/,
   /ORPHANS: if pairs\.orphans is non-empty \(one leg filled, or the short's stop hit\) propose unwinding the remaining leg as a plain cover\/sell BEFORE anything else/,/server blocks new pairs and shorts while one exists/,
   /signal EXIT \(\|z\|<=0\.5\), STOP \(\|z\|>=3\.5\) or daysOpen>=timeStopDays \(max 20\)/,/kind:'exit'/,/side:'cover',qty=pair short qty/,/side:'sell',qty=pair long qty/,
-  /at most ONE new pair card per run, only status 'ok', ELIGIBLE, an ENTER signal and legs present/,/z>=2 short A\/buy B, z<=-2 short B\/buy A/,/kind:'entry'/,/stopPrice>=2% above limit/,
+  /at most ONE new pair card per run, only status 'ok', ELIGIBLE, an ENTER signal and legs present/,/z>=1\.8 short A\/buy B, z<=-1\.8 short B\/buy A/,/kind:'entry'/,/stopPrice>=2% above limit/,
   /Short limit: SELL cushion; buy limit: BUY cushion/,/server buys after the short fully fills/,/PAIR_SYMBOL/,/skip marginal setups; prefer short halfLife/]);
 });
 

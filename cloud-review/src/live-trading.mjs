@@ -118,16 +118,21 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   .bind(ok?1:0,ok?'OK':'RECONCILIATION_FAILED',at,ok?at:null,ok?0:1).run();}
 
  const protectionStore=()=>createProtectionStore(env.DB,{owner:OWNER,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,now});
- async function protectionState(orders){
+ async function protectionState(orders,positions){
   const {health,parents,children}=await protectionStore().coverageSnapshot();
   const coverage=reviewedProtectionCoverage(parents,children,orders),at=time();
   const fresh=health?.ok===1&&Number.isSafeInteger(health.last_success)&&health.last_success<=at&&at-health.last_success<=PROTECTION_MONITOR_MAX_AGE_MS&&health.last_attempt===health.last_success;
   // A short's stop is judged on its own. Legacy long ranges left unresolved by
   // the owner's unhedged choice must not block shorts, and an unprotected short
-  // must block new shorts whatever the longs look like.
-  const shortParents=parents.filter(p=>p?.payload?.order?.side==='short');
+  // must block new shorts whatever the longs look like. The monitor's health
+  // row is shared, so a pass that finished and found only a coverage gap
+  // (PROTECTION_UNRESOLVED) still counts as monitored; the shorts' own coverage
+  // is recomputed here. A record with no open short behind it is history.
+  const monitored=fresh||(health?.ok===0&&health.code==='PROTECTION_UNRESOLVED'&&Number.isSafeInteger(health.last_attempt)&&health.last_attempt<=at&&at-health.last_attempt<=PROTECTION_MONITOR_MAX_AGE_MS);
+  const open=positions&&new Set(positions.filter(p=>String(p.qty).startsWith('-')).map(p=>p.symbol));
+  const shortParents=parents.filter(p=>p?.payload?.order?.side==='short'&&(!open||open.has(p.payload.order.symbol)));
   const shortCoverage=reviewedProtectionCoverage(shortParents,children,orders);
-  return {...coverage,protectionReady:fresh&&coverage.coverageReady,shortProtectionReady:fresh&&shortCoverage.coverageReady};
+  return {...coverage,protectionReady:fresh&&coverage.coverageReady,shortProtectionReady:monitored&&shortCoverage.coverageReady};
  }
  function protectionCoordinator(){
   const transport=client(true);
@@ -405,7 +410,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
     return {...after,asset,quote:quotes[symbol],clock,configuration,mode:'live',capturedAt:new Date(started).toISOString(),coherent:true,writerVerified:true};
    }};
   return createLiveExecutionEngine({store:journal,broker,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID,policyVersion:selected.version,protectionRequired:selected.protectionRequired!==false,now,pairLegCheck:pair.check,
-   async validateSnapshot(input){const {pairRows,...pace}=await pacing(input.intent,input.snapshot,input.now);input.snapshot.pacing=pace;input.snapshot.pairContext=await pair.context(input.intent,pairRows);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.protectiveExitClientOrderIds=await protectiveExitIds();input.snapshot.shortingActive=await shortingActive();if(['buy','short'].includes(input.intent.payload.order.side)){const state=await protectionState(input.snapshot.orders);input.snapshot.protectionReady=state.protectionReady;input.snapshot.shortProtectionReady=state.shortProtectionReady;}requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
+   async validateSnapshot(input){const {pairRows,...pace}=await pacing(input.intent,input.snapshot,input.now);input.snapshot.pacing=pace;input.snapshot.pairContext=await pair.context(input.intent,pairRows);input.snapshot.restingClientOrderIds=await restingOrderIds();input.snapshot.protectiveExitClientOrderIds=await protectiveExitIds();input.snapshot.shortingActive=await shortingActive();if(['buy','short'].includes(input.intent.payload.order.side)){const state=await protectionState(input.snapshot.orders,input.snapshot.positions);input.snapshot.protectionReady=state.protectionReady;input.snapshot.shortProtectionReady=state.shortProtectionReady;}requireGates();await requireCritical();const at=time(),current=effectiveLivePolicy(env,at);if(input.intent.policyVersion!==current.version)fail('POLICY_CHANGED');return validateLiveSnapshot({...input,now:at,policy:current});}});
  }
  async function recoveryJournal(intent){
   if(intent.accountId!==env.ALPACA_EXPECTED_ACCOUNT_ID||intent.mode!=='live')fail('WRONG_ACCOUNT');
@@ -1056,7 +1061,7 @@ export function createLiveTradingService(env,{now=Date.now,clientFactory=createA
   // counts as not shortable: the gate re-reads it before any short is sent.
   const assets={};
   if(trading.shorting?.enabled)await Promise.all(symbols.map(symbol=>Promise.resolve().then(()=>read.getAsset(symbol)).then(asset=>{assets[symbol]=asset;},()=>{})));
-  const protectionNow=await protectionState(orders);
+  const protectionNow=await protectionState(orders,positions);
   const output={canExecute:false,trading,asOf:clock.timestamp,cash:decimal(account.cash),equity:decimal(account.equity),positions:holdings,limits,
    protection:{...protectionSummary(positions,orders),...protectionNow},drafting:await draftingSummary({account,positions,orders,clock,configuration,active,trading,symbols,quotes,protectiveExits,assets,shortProtectionReady:protectionNow.shortProtectionReady!==false},time(),selected),
    allowedSymbols:Object.keys(selected.allowedAssets).sort(),clock:{isOpen:clock.is_open,timestamp:clock.timestamp,nextOpen:clock.next_open,nextClose:clock.next_close},quotes:observations};

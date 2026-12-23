@@ -47,7 +47,7 @@ The general lesson, twice over now: **a client-side mirror of a server rule is a
 
 The owner retired day trading on 2026-12-18. The desk now runs three sleeves:
 
-- **Swing trades, about 50%.** Positions are held 2 to 10 trading days. Entries come on multi-day strength or an orderly pullback, the target is about two average daily moves, and the time exit is around ten trading days. Live session data is used only for timing. There are no same-day round trips, by the owner's choice.
+- **Swing trades, about 50%.** Positions are held 2 to 10 trading days. Entries come on multi-day strength or an orderly pullback, the target is about two average daily moves, and the time exit is around ten trading days. Live session data is used only for timing. There are no same-day round trips, by the owner's choice. Rebalancing is conditional on the live numbers: the scheduled runs propose 1-2 trims of the weakest holdings only while swing longs are above the 50% cap, and otherwise look for supported swing buys toward it, without inventing a thesis.
 - **Pair trades, about 30%, gross across both legs.** Described below.
 - **Cash, about 20%.**
 
@@ -59,8 +59,9 @@ A pair trade shorts one stock and buys a related one, then closes when their pri
 
 - **Watchlist.** 52 pairs in `src/pair-watchlist.mjs`, plus 40 newly allowed symbols in `src/allowed-assets.mjs`. That file now holds the allowed list with no imports, which breaks an old import cycle.
 - **Statistics** (`src/pairs.mjs`). Engle-Granger cointegration (OLS on log prices, ADF with lag 1 and a constant, MacKinnon 1994 p-values verified against statsmodels), an AR(1) half-life, and a z-score.
-- **Filter ("middle ground").** Engle-Granger p below 0.20, return correlation at least 0.75, and half-life between 2 and 30 days. The z-score window is clamp(2.5 × half-life, 20, 60). Enter at |z| of at least 2, exit at |z| of at most 0.5, stop at |z| of at least 3.5, and time-stop after min(20, 2 × half-life) trading days.
+- **Filter ("middle ground").** Engle-Granger p below 0.20, return correlation at least 0.75, and half-life between 2 and 30 days. The z-score window is clamp(2.5 × half-life, 20, 60). Enter at |z| of at least 1.8 (lowered from 2 on 2026-12-23), exit at |z| of at most 0.5, stop at |z| of at least 3.5, and time-stop after min(20, 2 × half-life) trading days.
 - **Data.** A D1 cache of daily closes in `pair_bars` (migration `0032`). It is refreshed by the `0 13 * * 1-5` cron and self-heals from the `*/5` cron when it is empty or stale. It reports to `health_observations` as component `pair_bars`.
+- **Protection records and shorts.** Since 2026-12-23 a new short or pair entry is judged only on open shorts. Filled longs that never got a stop (the desk runs longs unhedged) had kept the shared protection health failing and refused every short with `PROTECTION_UNRESOLVED`. A short still needs its own stop, an open short with a missing or unresolved stop still blocks, and so does a protection monitor that did not finish a recent pass. The monitor also retires a finished entry that never had a stop once the broker shows its position is flat.
 - **Signals.** `src/pair-signals.mjs`, exposed through the `get_pair_signals` MCP tool. `get_trade_context` gains a pairs section covering open pairs, sleeve use and orphans.
 - **One card, one tap.** A pair parent card holds both legs, and one owner tap approves both. The server then creates two child orders bound to the parent's hash.
   - Leg 1, the short (or the cover on exit), is immediate-or-cancel.

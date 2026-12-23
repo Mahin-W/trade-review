@@ -220,7 +220,7 @@ export function createProtectionStore(db,{accountId,owner='owner',now=()=>Date.n
     async listParents(){return verifiedParents(await parentsQuery().all());},
     async coverageSnapshot(){
       const [health,parents,children]=await db.batch([
-        db.prepare("SELECT ok,last_attempt,last_success FROM health_observations WHERE component='protection' AND subject=''"),parentsQuery(),childrenQuery()
+        db.prepare("SELECT ok,code,last_attempt,last_success FROM health_observations WHERE component='protection' AND subject=''"),parentsQuery(),childrenQuery()
       ]);
       return {health:health.results[0]??null,parents:await verifiedParents(parents),children:bounded(children.results).map(child)};
     },

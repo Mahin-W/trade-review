@@ -1901,3 +1901,57 @@ test('a short is refused at approval when the name is hard to borrow, and nothin
   assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
  }finally{h.close();}
 });
+
+// 2026-12-23: DUK and KO filled with a protection block the unhedged desk never
+// armed. That left the shared protection health failing for two weeks and every
+// short and pair entry refused PROTECTION_UNRESOLVED with no short open at all.
+async function staleLongHarness(){
+ const h=await unhedgedHarness();h.state.account.equity='10000';await h.service().enableShorting();
+ const saved=await h.service().create(payload());
+ const submitted=await h.service().decide(saved.intent.id,{decision:'approve',payloadHash:saved.intent.payloadHash});
+ Object.assign(h.state.sent.get(submitted.intent.clientOrderId),{status:'filled',filled_qty:'1',filled_avg_price:'100'});
+ h.state.positions=[{symbol:'AAPL',qty:'1',qty_available:'1',market_value:'100'}];
+ await h.service().reconcileAll();await h.service().maintainProtection();
+ return h;
+}
+const protectionHealth=async h=>h.db.prepare("SELECT ok,code FROM health_observations WHERE component='protection' AND subject=''").first();
+test('a stale unstopped long does not block a new short when no short is open',async()=>{
+ const h=await staleLongHarness();try{
+  assert.equal((await protectionHealth(h)).code,'PROTECTION_UNRESOLVED');
+  const context=await h.service().context(['MSFT']);
+  assert.ok(!context.drafting.symbols[0].shortBlockers.includes('PROTECTION_UNRESOLVED'),String(context.drafting.symbols[0].shortBlockers));
+  const short=shortCard();short.order.symbol='MSFT';
+  const card=await h.service().create(short);
+  const sent=await h.service().decide(card.intent.id,{decision:'approve',payloadHash:card.intent.payloadHash});
+  assert.equal(h.state.sent.get(sent.intent.clientOrderId).side,'sell');
+ }finally{h.close();}
+});
+test('a failed protection monitor still blocks a new short',async()=>{
+ const h=await staleLongHarness();try{
+  await h.db.prepare("UPDATE health_observations SET code='PROTECTION_UNAVAILABLE' WHERE component='protection' AND subject=''").run();
+  assert.ok((await h.service().context(['MSFT'])).drafting.symbols[0].shortBlockers.includes('PROTECTION_UNRESOLVED'));
+ }finally{h.close();}
+});
+test('an open short whose stop is gone still blocks another short',async()=>{
+ const h=await staleLongHarness();try{
+  const card=await h.service().create({...shortCard(),order:{...shortCard().order,symbol:'MSFT'}});
+  const sent=await h.service().decide(card.intent.id,{decision:'approve',payloadHash:card.intent.payloadHash});
+  Object.assign(h.state.sent.get(sent.intent.clientOrderId),{status:'filled',filled_qty:'2',filled_avg_price:'99.99'});
+  h.state.positions.push({symbol:'MSFT',qty:'-2',qty_available:'-2',market_value:'-200'});h.state.account.short_market_value='-200';
+  await h.service().reconcileAll();
+  // The stop disappears from the broker's open orders.
+  h.state.orders.length=0;
+  const context=await h.service().context(['NVDA']);
+  assert.ok(context.drafting.symbols[0].shortBlockers.includes('PROTECTION_UNRESOLVED'));
+ }finally{h.close();}
+});
+test('a filled long with no stop is retired once its shares are gone, not before',async()=>{
+ const h=await staleLongHarness();try{
+  const retired=async()=>h.db.prepare("SELECT reason FROM trade_protection_retirements").first();
+  assert.equal(await retired(),null,'still held');
+  h.state.positions=[];h.state.now+=1000;
+  await h.service().maintainProtection();
+  assert.equal((await retired())?.reason,'VERIFIED_FLAT_POSITION');
+  assert.equal((await protectionHealth(h)).code,'OK');
+ }finally{h.close();}
+});

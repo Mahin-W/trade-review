@@ -304,7 +304,7 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
     if(!processed){
      if(cursor?.last_kind==='range'&&children.some(c=>ACTIVE.has(c.state))){child=await store.next();workKind='reconcile';}
      if(!child)for(const p of parents){if(!claimNewProtection&&p.payload?.order?.side!=='short')continue;const high=children.filter(c=>c.parentId===p.id).reduce((n,c)=>Math.max(n,c.toQty),0);if(protectedParentQty(p)>high){child=await store.claim(p);if(child){workKind='range';break;}}}
-     const flatCandidates=parents.some(p=>TERMINAL.has(p.state)&&children.some(c=>c.parentId===p.id)&&children.filter(c=>c.parentId===p.id).every(c=>TERMINAL.has(c.state)));
+     const flatCandidates=parents.some(p=>TERMINAL.has(p.state)&&children.filter(c=>c.parentId===p.id).every(c=>TERMINAL.has(c.state)));
      if(!child&&(!flatCandidates||Math.floor(clock()/120000)%2===1)){child=await store.next();workKind='reconcile';}
      if(child){processed=true;child=child.state==='CLAIMED'&&!child.dispatchStartedAt?await submit(child,parents.find(p=>p.id===child.parentId),leaseUntil):await reconcile(child);}
     }
@@ -313,7 +313,10 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
      // candidate deterministically so a still-held canceled range cannot
      // prevent later flat ranges from being retired. No authority is in this
      // cursor; every candidate is rechecked against the durable journal.
-     const candidates=parents.filter(p=>TERMINAL.has(p.state)&&children.some(c=>c.parentId===p.id)&&children.filter(c=>c.parentId===p.id).every(c=>TERMINAL.has(c.state)));
+     // A filled entry that never got a child (long stops are not armed when
+     // the account runs unhedged) is a candidate too: once its shares are gone
+     // nothing else would ever retire it.
+     const candidates=parents.filter(p=>TERMINAL.has(p.state)&&children.filter(c=>c.parentId===p.id).every(c=>TERMINAL.has(c.state)));
      const p=candidates[Math.floor(clock()/240000)%candidates.length];
      if(p){
       const parentSymbol=p.payload.protect?p.payload.protect.symbol:p.payload.order.symbol;

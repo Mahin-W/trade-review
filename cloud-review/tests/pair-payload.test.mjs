@@ -30,7 +30,8 @@ test('valid exit, with and without a signal', () => {
 test('wrong orientation and weak signal are refused for entry', () => {
   refused(entry('2.5', 'CVX', 'XOM'), /must short XOM/);
   refused(entry('-2.5', 'XOM', 'CVX'), /must short CVX/);
-  refused(entry('1.9999'), /\|z\|/);
+  refused(entry('1.7999'), /\|z\|/);
+  assert.ok(isPairCard(normalizeTradePayload(entry('1.8'))));
   refused(entry('-1.5', 'CVX', 'XOM'), /\|z\|/);
   refused(entry('20.0001'), /z-score/);
   refused(entry('2.12345'), /z-score/);
