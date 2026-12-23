@@ -46,6 +46,8 @@ test('service rows stay grey without evidence and show the reason when something
     incidents:[{component:'requests',subject:'pair-signals',code:'REQUEST_FAILED',first_seen:at('2026-12-22T15:00:00Z'),resolved_at:at('2026-12-22T15:03:00Z')}]});
   const row=key=>grid.services.find(r=>r.key===key).cells;
   assert.equal(row('cron')[0].level,'ok');
+  const restamped=buildGrid({at:NOW,monitoringStart:0,incidents:[{component:'protection',subject:'',code:'OK',first_seen:at('2026-11-18T16:00:00Z'),resolved_at:NOW}]});
+  assert.deepEqual(restamped.services.find(r=>r.key==='stops').cells.slice(0,2).map(c=>c.level),['ok','none'],'a healthy heartbeat row is not a month-long outage');
   assert.equal(row('push')[0].level,'none');
   assert.equal(row('pairs')[1].level,'warn');
   assert.match(row('pairs')[1].note,/request failed/);

@@ -169,7 +169,10 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
    db.prepare(`INSERT INTO health_incidents(id,component,subject,code,first_seen,last_seen,resolved_at)
     SELECT ?,'protection','',?,?,?,? WHERE (?=0 OR EXISTS(SELECT 1 FROM health_incidents WHERE id=?))
     AND EXISTS(SELECT 1 FROM health_observations WHERE component='protection' AND subject='' AND last_attempt=? AND ok=? AND code=?)
-    ON CONFLICT(id) DO UPDATE SET code=excluded.code,last_seen=excluded.last_seen,resolved_at=excluded.resolved_at,
+    ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen,
+    -- A healthy pass must not restamp a closed episode: its reason and end are the history.
+    code=CASE WHEN excluded.resolved_at IS NULL THEN excluded.code ELSE code END,
+    resolved_at=CASE WHEN excluded.resolved_at IS NULL THEN NULL ELSE COALESCE(resolved_at,excluded.resolved_at) END,
     first_seen=CASE WHEN resolved_at IS NOT NULL AND excluded.resolved_at IS NULL THEN excluded.first_seen ELSE first_seen END,
     generation=generation+CASE WHEN (resolved_at IS NULL)!=(excluded.resolved_at IS NULL) THEN 1 ELSE 0 END
     WHERE last_seen<=excluded.last_seen`).bind(INCIDENT_ID,code,at,at,healthy?at:null,healthy?1:0,INCIDENT_ID,at,healthy?1:0,code)

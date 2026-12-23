@@ -9,6 +9,9 @@ export const GRID_TTL=5*MINUTE;
 // sixteen, so a quiet day earlier than this proves nothing and stays grey.
 export const INCIDENT_HISTORY_FLOOR='2026-12-16';
 const INCIDENT_DAYS=16;
+// The protective monitor used to restamp its one incident on every healthy
+// pass, which erased its earlier episodes.
+export const PROTECTION_HISTORY_FLOOR='2026-12-23';
 // Mirrors RESEARCH_LIMITS.minSources.
 const MIN_SOURCES=4;
 const RANK={none:0,ok:1,warn:2,bad:3};
@@ -111,8 +114,10 @@ function summarize(cells,fallback){
   return cell(level,notes.slice(0,3).join(' ')+(notes.length>3?` And ${notes.length-3} more.`:''));
 }
 
-export function buildGrid({at,runs=[],incidents=[],components=[],intents=[],stops=[],sessions=new Map(),monitoringStart=null}){
-  const days=gridDays(at),seen=new Set([...components,...incidents.map(row=>row.component)]);
+export function buildGrid({at,runs=[],incidents:recorded=[],components=[],intents=[],stops=[],sessions=new Map(),monitoringStart=null}){
+  // A resolved row reading OK is that restamped heartbeat, not an episode.
+  const incidents=recorded.filter(row=>!(row.code==='OK'&&row.resolved_at!=null));
+  const days=gridDays(at),seen=new Set([...components,...recorded.map(row=>row.component)]);
   const normal=runs.map(run=>({...run,slot:run.slot_at??Date.parse(String(run.run_key).replace(/^(?:research|manual)-(\d{4})(\d{2})(\d{2})T(\d{2}).*$/,'$1-$2-$3T$4:00:00Z'))})).filter(run=>Number.isFinite(run.slot));
   const research=days.map(date=>({date,cells:runCells({date,runs:normal,at,session:sessions.get(date),monitoringStart})}));
   const rows=[...SERVICES.map(([key,label])=>[key,label])];
@@ -136,6 +141,7 @@ export function buildGrid({at,runs=[],incidents=[],components=[],intents=[],stop
     if(issues.length)return summarize(issues);
     const configured=SERVICES.find(([name])=>name===key)?.[2].some(component=>seen.has(component))||(key==='pairs'&&seen.has('pair_bars'));
     if(!configured)return cell('none','No check recorded for this service.');
+    if(key==='stops'&&date<PROTECTION_HISTORY_FLOOR)return cell('none','Stop monitor history for this day was not kept.');
     return covered?cell('ok','No incident recorded.'):cell('none','Incident history is no longer kept for this day.');
   })}));
   return {generatedAt:new Date(at).toISOString(),days,slots:[...SLOT_HOURS],runs:research,services};
