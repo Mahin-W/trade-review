@@ -45,7 +45,7 @@ The general lesson, twice over now: **a client-side mirror of a server rule is a
 
 ## Dashboard restyle (2026-12-23)
 
-Display only; trading logic is unchanged. Surfaces are neutral and colour now means state: green on/OK/gain, grey idle, amber needs attention, red error/blocked/loss. A status strip in the top bar shows market, order availability, shorting and monitor health from data the page already loads. Every control is a bordered button with hover, pressed, focus, disabled and busy states; cancelling a stop or turning shorting off is red, and approving a real order is the only solid amber button.
+Display only; trading logic is unchanged. Surfaces are neutral and colour now means state: green on/OK/gain, grey idle, amber needs attention, red error/blocked/loss. A status strip in the top bar shows market, order availability, shorting and monitor health from data the page already loads. The Monitor pill reads “Checking…” until a current reading arrives and warns only for a late scheduled run or a real failure; unhedged-long protection records and old `UNVERIFIED` request failures stay on the Status tab. Any new health component or code added in `src/watchdog.mjs` must also be named in `public/app.js`, or the whole health reading is rejected (a test enforces this). Every control is a bordered button with hover, pressed, focus, disabled and busy states; cancelling a stop or turning shorting off is red, and approving a real order is the only solid amber button.
 
 ## Only shorts require stops (2026-12-23)
 

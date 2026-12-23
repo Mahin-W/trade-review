@@ -8,6 +8,7 @@ const healthLabels = new Map([
   ['backup', 'Backup monitor'], ['cron', 'Scheduled monitor'],
   ['service', 'Trade Review service'],
   ['protection','Protective stops'],
+  ['pair_bars','Pair price history'],
 ]);
 const tradeLabels = new Map([
   ['ACKNOWLEDGED','Alpaca accepted your order. This is not a confirmed fill.'],

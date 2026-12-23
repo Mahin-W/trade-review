@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import {normalizeManualOrder} from '../src/manual-order.mjs';
+import {COMPONENTS,CODES} from '../src/watchdog.mjs';
 
 const originalSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 const markup = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
@@ -1533,6 +1534,35 @@ test('health is a read-only finite status view with explicit freshness and no pr
   assert.match(h.elements.get('health-summary').textContent,/Stale/); assert.doesNotMatch(h.elements.get('health-summary').textContent,/current/);
   h.windowEvents.get('offline')(); assert.match(h.elements.get('health-summary').textContent,/Offline/);
   assert.equal(h.requests.some(r=>r.method==='POST'),false);
+});
+
+const monitorPill=h=>descendants(h.elements.get('status-pills')).filter(el=>el.className.startsWith('status-pill is-'))
+  .filter(el=>el.children[0].textContent==='Monitor').map(el=>`${el.className.split(' is-')[1]}:${el.children[1].textContent}`)[0];
+
+test('every component and code the monitor can record is readable by the desk', async()=>{
+  const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus()});
+  const at=new Date().toISOString();
+  h.backend.health=healthStatus({
+    observations:[...COMPONENTS].map(component=>({component,subject:'',ok:true,code:'OK',lastAttemptAt:at,lastSuccessAt:at,consecutiveFailures:0}))
+      .concat([...CODES].map(code=>({component:'pair_bars',subject:code,ok:true,code,lastAttemptAt:at,lastSuccessAt:at,consecutiveFailures:0}))),
+  });
+  await h.click('refresh');
+  assert.equal(monitorPill(h),'ok:OK');
+});
+
+test('the monitor pill ignores expected and unverifiable records but shows real ones', async()=>{
+  const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus()});
+  const at=new Date().toISOString();
+  const row=(component,code)=>({component,subject:'',ok:false,code,lastAttemptAt:at,lastSuccessAt:null,consecutiveFailures:1});
+  const incident=(kind,code)=>({id:crypto.randomUUID(),kind,subject:'',code,firstSeenAt:at,lastSeenAt:at,resolvedAt:null,notification:{accepted:0,failed:0,deliveryConfirmed:false}});
+  h.backend.health=healthStatus({healthy:false,observations:[row('requests','UNVERIFIED'),row('protection','PROTECTION_UNRESOLVED')],
+    incidents:[incident('requests','UNVERIFIED'),incident('protection','PROTECTION_UNRESOLVED')]});
+  await h.click('refresh'); assert.equal(monitorPill(h),'ok:OK');
+  h.backend.health=healthStatus({healthy:false,observations:[row('broker','BROKER_UNAVAILABLE')],incidents:[incident('broker','BROKER_UNAVAILABLE')]});
+  await h.click('refresh'); assert.equal(monitorPill(h),'warn:1 issue');
+  h.backend.health=healthStatus({healthy:false,lastCronAt:new Date(Date.now()-600000).toISOString()});
+  await h.click('refresh'); assert.equal(monitorPill(h),'warn:Late');
+  h.run('state.health=null;state.healthError=false;renderStatusStrip()'); assert.equal(monitorPill(h),'idle:Checking…');
 });
 
 test('health failure and invalid response use fixed unavailable text, preserve draft, and 401 purges',async()=>{

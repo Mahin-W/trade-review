@@ -1721,10 +1721,11 @@ function tradeDeadline(intent) {
   return deadlines.reduce((a,b)=>Date.parse(a)<Date.parse(b)?a:b);
 }
 
-const healthComponents = {cron:'Scheduled checks',broker:'Broker',quotes:'Market quotes',calendar:'Trading calendar',research:'Claude research',order:'Order status',reconciliation:'Order reconciliation',requests:'Service requests',push:'Notifications',backup:'Backup monitor',protection:'Protective stops'};
+const healthComponents = {cron:'Scheduled checks',broker:'Broker',quotes:'Market quotes',calendar:'Trading calendar',research:'Claude research',order:'Order status',reconciliation:'Order reconciliation',requests:'Service requests',push:'Notifications',backup:'Backup monitor',protection:'Protective stops',pair_bars:'Pair price history'};
 const healthCodes = {OK:'Check passed',UNSPECIFIED:'Check needs attention',CRON_FAILED:'Scheduled check failed',BROKER_UNAVAILABLE:'Broker unavailable',ACCOUNT_BLOCKED:'Broker account is not ready for trading',STALE_CLOCK:'Broker clock is stale',STALE_QUOTE:'Market quote is stale',MARKET_CLOSED:'Market closed; quotes not checked',CALENDAR_UNAVAILABLE:'Trading calendar unavailable',RESEARCH_MISSING:'Research completion missing',RESEARCH_FAILED:'Research run failed',ORDER_UNCERTAIN:'Order outcome is uncertain',ORDER_SUBMITTING_STUCK:'Order submission needs review',RECONCILIATION_FAILED:'Order status could not be reconciled',REQUEST_FAILED:'Service request failed',PUSH_FAILED:'Notification request failed',PUSH_UNAVAILABLE:'Notification service unavailable',NO_SUBSCRIPTIONS:'No notification subscription',BACKUP_MISSING:'Backup monitor heartbeat missing'};
 const researchOutcomes = {report_created:'Report saved',no_material_change:'No material change',market_closed:'Market closed',failed:'Run failed'};
 Object.assign(healthCodes,{QUOTE_PROVIDER_UNAVAILABLE:'Quote provider unavailable',MONITOR_CAPACITY:'Monitoring storage needs attention',BACKUP_NOT_READY:'Backup notification configuration is not ready',READINESS_BLOCKED:'Required account configuration is blocked',UNVERIFIED:'Previous condition has not been reverified',PROTECTION_UNRESOLVED:'Protective coverage requires attention',PROTECTION_UNAVAILABLE:'Protective stop monitoring is unavailable'});
+Object.assign(healthCodes,{INVALID_TIME:'Data timestamp was invalid',PAGINATION_LIMIT:'Data request was too large',INVALID_RESPONSE:'Data provider response was invalid',MISSING_SYMBOL:'Price history is missing a symbol',DB_ERROR:'Stored data could not be read or written',PROVIDER_UNAVAILABLE:'Data provider unavailable'});
 Object.assign(healthCodes,{RESEARCH_NOT_STARTED:'Scheduled research has not started',CONNECTOR_INPUT_REJECTED:'Claude tool request was invalid'});
 function healthAction(code) {
   if(['RESEARCH_MISSING','RESEARCH_NOT_STARTED','RESEARCH_FAILED','CONNECTOR_INPUT_REJECTED'].includes(code)) return 'Check the latest run in Claude Scheduled tasks. If Trade Review tools are missing, use Refresh tools list in the connector settings, verify its research permissions, then start a new run of that scheduled task. This app cannot repair Claude permissions or its scheduler.';
@@ -3619,13 +3620,21 @@ function renderStatusStrip(){
   else pill('ok','Orders','Live');
   if(trading?.shorting)pill(trading.shorting.enabled?'ok':'idle','Shorting',trading.shorting.enabled?'On':'Off');
   const h=state.health;
-  if(state.healthError||!h){pill(state.loading?'idle':'bad','Monitor',state.loading?'Checking':'Unavailable');return;}
-  const ran=Date.parse(h.lastCronAt),age=Date.now()-ran;
-  const onTime=Number.isFinite(ran)&&age>=-2000&&age<=180000;
-  const open=h.incidents.filter(row=>row.resolvedAt===null).length;
+  // No reading yet is not a fault: only a read that failed says "Unavailable".
+  if(state.healthError){pill(state.loading?'idle':'bad','Monitor',state.loading?'Checking…':'Unavailable');return;}
+  const age=h?Date.now()-Date.parse(h.checkedAt):Infinity;
+  if(!h||age>180000){pill('idle','Monitor','Checking…');return;}
+  // Judge the scheduled run against the reading's own time, not the screen's.
+  const ran=Date.parse(h.lastCronAt),lag=Date.parse(h.checkedAt)-ran;
+  const onTime=Number.isFinite(ran)&&lag>=-2000&&lag<=180000;
+  // Two records are expected and stay on the Status tab only: longs are held
+  // unhedged by choice, and an old request failure nothing can reverify.
+  const quiet=code=>code==='PROTECTION_UNRESOLVED'||code==='UNVERIFIED';
+  const open=h.incidents.filter(row=>row.resolvedAt===null&&!quiet(row.code)).length;
+  const failing=h.observations.filter(row=>!row.ok);
   if(!onTime)pill('warn','Monitor','Late');
   else if(open)pill('warn','Monitor',`${open} ${open===1?'issue':'issues'}`);
-  else if(!h.healthy)pill('warn','Monitor','Check');
+  else if(failing.some(row=>!quiet(row.code))||(!h.healthy&&!failing.length&&!h.incidents.some(row=>row.resolvedAt===null)))pill('warn','Monitor','Check');
   else pill('ok','Monitor','OK');
 }
 function renderTopbar(){
