@@ -11,6 +11,7 @@ import { sanitizeActivationDiagnostic } from './activation-diagnostics.mjs';
 import { createWatchdog } from './watchdog.mjs';
 import { normalizeManualOrder } from './manual-order.mjs';
 import * as cronJobs from './cron-jobs.mjs';
+import {readStatusGrid,GRID_TTL} from './status-grid.mjs';
 
 const security = {
   'Cache-Control':'no-store',
@@ -92,6 +93,8 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
   // sends a duplicate item or turns push failure into an ambiguous trade write.
   const queuedNotification=async()=>({queued:true,attempted:false,deliveryConfirmed:false});
   const researchMcp=createResearchMcpHandler({now,tradingFactory,onCreated:queuedNotification,onTradeCreated:queuedNotification,onOperationalFailure:(value,env)=>observe(env,value),onOperationalSuccess:(value,env)=>observe(env,value)});
+  // Per isolate: an open Status tab costs one aggregation per five minutes.
+  const grids=new WeakMap();
   return async function handle(request,env) {
     const response=await route(request,env),version=env.CF_VERSION_METADATA?.id;
     // Lets an already-open page notice a deploy and reload itself.
@@ -152,6 +155,12 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
       if(url.pathname==='/api/health'){
         method(request,'GET');if(user.id!=='owner')throw new ReviewError(403,'Owner access is required.');
         return json(await watchdog(env).status());
+      }
+      if(url.pathname==='/api/health/grid'){
+        method(request,'GET');if(user.id!=='owner')throw new ReviewError(403,'Owner access is required.');
+        const at=now();let saved=grids.get(env.DB);
+        if(!saved||at-saved.at>=GRID_TTL||at<saved.at){saved={at,grid:await readStatusGrid(env.DB,{at,accountId:env.ALPACA_EXPECTED_ACCOUNT_ID??''})};grids.set(env.DB,saved);}
+        return json(saved.grid);
       }
       const portfolioReview=url.pathname.match(/^\/api\/trading\/portfolio-reviews\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/);
       if(portfolioReview){

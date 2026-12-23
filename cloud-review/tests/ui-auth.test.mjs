@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import {normalizeManualOrder} from '../src/manual-order.mjs';
 import {COMPONENTS,CODES} from '../src/watchdog.mjs';
+import {buildGrid} from '../src/status-grid.mjs';
 
 const originalSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 const markup = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
@@ -233,6 +234,7 @@ async function makeHarness({ enrolled = false, authenticated = false, fragment =
         if(backend.holdingDetailsPromise)return reply(200,await backend.holdingDetailsPromise);
         return backend.holdingDetailsFailure ? reply(backend.holdingDetailsFailure,{error:'Private holding details sentinel'}) : reply(200,backend.holdingDetails?.[symbol]??holdingDetailSnapshot(symbol));
       }
+      if (path === '/api/health/grid') return backend.grid ? reply(200,backend.grid) : reply(503,{error:'Unavailable'});
       if (path === '/api/health') return backend.healthFailure ? reply(backend.healthFailure,{error:'Private health sentinel'}) : reply(200,backend.health);
       if (path.startsWith('/api/quotes')) return backend.quotes ? reply(200,backend.quotes) : reply(503,{error:'Quotes are unavailable.'});
       if (path === '/api/trade-intents') {
@@ -3163,41 +3165,23 @@ test('a crossed or late quote response cannot reach the card',async()=>{
  }
 });
 
-test('research slots are placed by Eastern hour, and an unrecorded day is not called a failure',async()=>{
+test('the status grids load only on the Status tab, explain a tapped square and purge on sign-out', async()=>{
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',trading:tradingStatus()});
- // The grid only keeps the last nine weekdays, so a pinned calendar date ages
- // out of it and fails on a date that has nothing to do with the code. Derive
- // the day instead, and derive the Eastern offset with it so the run keys --
- // which carry a UTC hour -- still land on 09:00 Eastern across a DST switch.
- const back=new Date(Date.now()-86400000);
- while([0,6].includes(back.getUTCDay()))back.setUTCDate(back.getUTCDate()-1);
- const day=back.toISOString().slice(0,10),stamp=day.replaceAll('-','');
- const easternHour=at=>Number(new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'2-digit',hour12:false}).format(at));
- const noonUtc=new Date(`${day}T12:00:00Z`);
- const offset=12-easternHour(noonUtc),utcHour=String(9+offset).padStart(2,'0');
- const run=(hour,status,outcome,reportId=null,prefix='research')=>({
-  runKey:`${prefix}-${stamp}T${String(Number(utcHour)+hour).padStart(2,'0')}${reportId&&prefix==='manual'?`-${reportId}`:''}`,
-  status,outcome,reportId,startedAt:`${day}T${utcHour}:10:00.000Z`,finishedAt:`${day}T${utcHour}:25:00.000Z`});
- h.backend.health=healthStatus({researchRuns:[
-  run(0,'FAILED','failed'),
-  run(1,'COMPLETED','report_created','11111111-1111-4111-8111-111111111111'),
-  run(2,'COMPLETED','report_created','11111111-1111-4111-8111-111111111111','manual'),
- ]});
+ assert.equal(h.requests.some(r=>r.path==='/api/health/grid'),false,'no rows are read until the tab is open');
+ h.backend.grid=buildGrid({at:Date.now(),monitoringStart:0,components:['cron','broker']});
+ h.elements.get('tab-settings').events.get('click')(); await h.settle(); await new Promise(setImmediate);
+ assert.equal(h.requests.filter(r=>r.path==='/api/health/grid').length,1);
+ const buttons=id=>descendants(h.elements.get(id)).filter(node=>node.tagName==='BUTTON');
+ assert.equal(buttons('research-grid').length,70,'ten days of seven slots');
+ assert.equal(buttons('service-grid').length,h.backend.grid.services.length*10);
+ const first=buttons('service-grid')[0];
+ first.events.get('click')();
+ assert.ok(descendants(h.elements.get('service-grid')).some(node=>node.className==='grid-detail'&&node.textContent===first.getAttribute('aria-label')));
  await h.click('refresh');
- const grid=descendants(h.elements.get('research-grid'));
- const label=day.slice(5);
- const row=grid.filter(node=>node.tagName==='TR').find(line=>descendants(line).some(cell=>cell.textContent===label));
- assert.ok(row,'the day appears as its own row');
- const cells=descendants(row).filter(node=>node.className?.startsWith('slot-'));
- assert.equal(cells.length,7,'one cell per Eastern slot hour');
- assert.equal(cells[0].textContent,'✕','09:00 Eastern failed');
- assert.equal(cells[1].textContent,'✓','10:00 Eastern saved a report');
- assert.equal(cells[2].textContent,'M','11:00 Eastern was recovered by hand');
- // A day with no receipts at all is unknown, not a row of failures: the browser
- // has no trading calendar and a holiday looks identical from here.
- const blank=grid.filter(node=>node.tagName==='TR').filter(line=>descendants(line).some(cell=>cell.className==='slot-cell slot-unknown'));
- assert.ok(blank.length,'days without receipts are marked unrecorded');
- assert.ok(grid.some(node=>node.textContent==='? No receipt recorded for this day'),'and the key says what that means');
+ assert.equal(h.requests.filter(r=>r.path==='/api/health/grid').length,1,'cached for five minutes');
+ assert.equal(buttons('service-grid')[0],first,'an unchanged grid is not rebuilt');
+ h.backend.private401=true; await h.click('refresh');
+ assert.equal(buttons('service-grid').length,0); assert.equal(buttons('research-grid').length,0);
 });
 
 test('an old book is labelled as one and draws no fill judgment',async()=>{

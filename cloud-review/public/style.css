@@ -674,17 +674,22 @@ body:has(#desk-rail:not([hidden])) .wordmark{display:none}
    -- it sat in the first columns -- and a list of receipts never showed that. */
 .research-grid{background:var(--white);border:1px solid #232934;border-radius:16px;padding:18px 20px;margin:0 0 20px}
 .research-grid h3{margin:0 0 14px;font-size:14px;font-weight:600;letter-spacing:-.2px}
-.slot-grid{border-collapse:collapse;font-variant-numeric:tabular-nums}
-.slot-grid th{padding:6px 8px;font-size:11px;font-weight:600;color:#7d8899;text-align:center}
-.slot-grid tbody th{text-align:right;padding-right:12px;font-size:11.5px;color:var(--muted);white-space:nowrap}
-.slot-cell{width:30px;height:28px;padding:0;text-align:center;font-size:13px;font-weight:600;color:var(--muted)}
-.slot-report{color:var(--positive)}
-.slot-manual{color:var(--teal)}
-.slot-failed,.slot-missing{color:var(--negative)}
-.slot-due,.slot-closed{color:#4a5468}
-.slot-unknown{color:#5a6474}
-.slot-grid tbody tr.is-unknown th{color:#5a6474}
-.slot-key{list-style:none;margin:14px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:14px;font-size:11.5px;color:#7d8899}
+.grid-scroll{overflow-x:auto;max-width:100%}
+.status-grid{border-collapse:collapse;font-variant-numeric:tabular-nums}
+.status-grid th{padding:4px 2px;font-size:11px;font-weight:600;color:var(--muted);text-align:center;white-space:nowrap}
+.status-grid tbody th{text-align:right;padding-right:10px}
+.status-grid td{padding:2px}
+.grid-cell,.grid-swatch{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:1px solid var(--line-strong);border-radius:6px;background:var(--surface-raised);color:var(--idle);font-weight:700}
+.grid-cell{cursor:pointer}
+.grid-cell:hover{filter:brightness(1.25)}
+.level-ok{background:rgba(63,214,143,.18);border-color:var(--positive);color:var(--positive)}
+.level-warn{background:rgba(245,185,66,.18);border-color:var(--amber);color:var(--amber)}
+.level-bad{background:rgba(255,123,114,.18);border-color:var(--red);color:var(--red)}
+.grid-detail{margin:10px 0 0;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.grid-key{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:var(--muted)}
+.grid-key li{display:flex;align-items:center;gap:6px}
+.grid-swatch{width:18px;height:18px;border-radius:4px;font-size:10px}
+#service-grid:empty{display:none}
 /* Gains and losses read as gains and losses in the sub-line too; only the
    provenance half stays muted. */
 .hero-sub-figure{font-weight:600;font-variant-numeric:tabular-nums}

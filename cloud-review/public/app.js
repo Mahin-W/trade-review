@@ -69,6 +69,7 @@ function selectTab(tab,fromUser=false) {
     $('tab-'+name).tabIndex=lit?0:-1;
   }
   if(fromUser&&['today','holdings','position'].includes(tab)){void loadHoldingHistory();void loadPortfolioHistory();void syncExpandedChart();}
+  if(fromUser&&tab==='settings')void loadStatusGrid();
   renderBackControl();
 }
 for(const [index,name] of deskTabs.entries()){
@@ -205,6 +206,7 @@ function clearPrivateState() {
   state.tradeError = '';state.tradeWarning = '';
   state.health = null;
   state.healthError = false;
+  state.grid = null;state.gridError = false;state.gridAt = 0;
   state.security = null;
   state.recoveryCode = '';
   $('security-recovery-code').value = '';
@@ -1787,89 +1789,74 @@ function readinessIsFresh() {
   const checkedAt=state.health?.readiness?.checkedAt,age=Date.now()-Date.parse(checkedAt);
   return Boolean(validTimestamp(checkedAt)&&age>=-2000&&age<=180000);
 }
-const RESEARCH_SLOT_HOURS=Object.freeze([9,10,11,12,13,14,15]);
-const easternParts=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',hourCycle:'h23'});
-function easternSlot(at){
-  const parts=Object.fromEntries(easternParts.formatToParts(at).filter(part=>part.type!=='literal').map(part=>[part.type,part.value]));
-  return {date:`${parts.year}-${parts.month}-${parts.day}`,hour:Number(parts.hour)};
+// Two history grids, aggregated by the server: research slots by day, and one
+// row per service by day. Fetched only while the Status tab is open.
+const gridLevels=Object.freeze({ok:['✓','OK'],warn:['!','Minor issue'],bad:['✕','Problem'],none:['–','No data or not applicable']});
+const gridTTL=300_000;
+const validGridCell=cell=>cell&&Object.hasOwn(gridLevels,cell.level)&&typeof cell.note==='string'&&cell.note.length<=600;
+function validStatusGrid(value){
+  return Boolean(value&&validTimestamp(value.generatedAt)&&Array.isArray(value.days)&&value.days.length>0&&value.days.length<=14
+    &&value.days.every(day=>/^\d{4}-\d{2}-\d{2}$/.test(day))&&Array.isArray(value.slots)&&value.slots.length<=12&&value.slots.every(Number.isInteger)
+    &&Array.isArray(value.runs)&&value.runs.length===value.days.length&&value.runs.every(row=>row&&value.days.includes(row.date)&&Array.isArray(row.cells)&&row.cells.length===value.slots.length&&row.cells.every(validGridCell))
+    &&Array.isArray(value.services)&&value.services.length<=24&&value.services.every(row=>row&&typeof row.label==='string'&&row.label.length<=60&&Array.isArray(row.cells)&&row.cells.length===value.days.length&&row.cells.every(validGridCell)));
 }
-// A run key is `research-YYYYMMDDTHH` in UTC, or `manual-…` for an owner re-run,
-// so each receipt can be placed in the Eastern slot it belongs to.
-function researchRunSlot(runKey){
-  const match=/^(research|manual)-(\d{4})(\d{2})(\d{2})T(\d{2})(?:-[0-9a-f-]{36})?$/i.exec(runKey??'');
-  if(!match)return null;
-  const at=Date.parse(`${match[2]}-${match[3]}-${match[4]}T${match[5]}:00:00.000Z`);
-  if(!Number.isFinite(at))return null;
-  return {...easternSlot(at),manual:match[1].toLowerCase()==='manual',at};
+async function loadStatusGrid(){
+  if(state.activeTab!=='settings'||!state.ready||!state.auth?.authenticated||state.offline||state.gridLoading||Date.now()-(state.gridAt??0)<gridTTL)return;
+  const generation=connectivityGeneration;
+  state.gridLoading=true;state.gridAt=Date.now();
+  try{
+    const data=await api('/api/health/grid');
+    if(generation!==connectivityGeneration||!state.auth?.authenticated)return;
+    if(!validStatusGrid(data))throw new Error('Unverified history');
+    state.grid=data;state.gridError=false;
+  }catch{if(state.auth?.authenticated){state.gridError=true;state.gridAt=0;}}
+  finally{state.gridLoading=false;if(state.auth?.authenticated)renderStatusGrids();}
 }
-// Nine weekdays of slots. This records what reached the server and nothing
-// more: the browser has no trading calendar, so a market holiday and a day the
-// scheduler never ran look identical from here and are labelled as unknown
-// rather than guessed at.
-function researchSlotGrid(runs,now=Date.now()){
-  const days=[],today=easternSlot(now);
-  for(let back=0;days.length<9&&back<30;back++){
-    const at=now-back*86400000,day=easternSlot(at);
-    if([0,6].includes(new Date(day.date+'T12:00:00Z').getUTCDay()))continue;
-    days.push(day.date);
-  }
-  const byDay=new Map(days.map(date=>[date,new Map()]));
-  for(const run of runs??[]){
-    const slot=researchRunSlot(run.runKey);
-    if(!slot||!byDay.has(slot.date)||!RESEARCH_SLOT_HOURS.includes(slot.hour))continue;
-    const cell=byDay.get(slot.date).get(slot.hour);
-    const mark=run.status==='COMPLETED'&&['report_created','no_material_change'].includes(run.outcome)?(slot.manual?'manual':'report')
-      :run.status==='COMPLETED'&&run.outcome==='market_closed'?'closed'
-      :run.status==='FAILED'?'failed':'started';
-    // A later successful receipt for the same slot supersedes a failed one.
-    const rank={report:4,manual:3,closed:2,started:1,failed:0};
-    if(!cell||rank[mark]>rank[cell])byDay.get(slot.date).set(slot.hour,mark);
-  }
-  return days.map(date=>{
-    const recorded=byDay.get(date);
-    const known=recorded.size>0;
-    return {date,unknown:!known,cells:RESEARCH_SLOT_HOURS.map(hour=>{
-      const mark=recorded.get(hour);
-      if(mark)return {hour,mark};
-      if(!known)return {hour,mark:'unknown'};
-      const past=date<today.date||(date===today.date&&today.hour>hour);
-      return {hour,mark:past?'missing':'due'};
-    })};
-  });
-}
-const slotGlyphs=Object.freeze({report:['✓','Report saved'],manual:['M','Recovered by a manual re-run'],
-  closed:['–','Market closed'],started:['…','Started, no completion recorded'],failed:['✕','Run failed'],
-  missing:['✕','Never reached the server'],due:['–','Not due yet'],unknown:['?','No receipt recorded for this day']});
-function renderResearchGrid(){
-  const host=$('research-grid');if(!host)return;
-  host.replaceChildren();
-  const h=state.health;
-  if(!state.auth?.authenticated||!h)return;
-  const rows=researchSlotGrid(h.researchRuns,Date.now());
-  host.append(element('h3','','Did each slot reach the server?'));
-  const table=element('table','slot-grid');
-  const head=element('thead'),headRow=element('tr');
-  const corner=element('th','',' ');corner.setAttribute('scope','col');headRow.append(corner);
-  for(const hour of RESEARCH_SLOT_HOURS){const cell=element('th','',String(hour));cell.setAttribute('scope','col');headRow.append(cell);}
-  head.append(headRow);table.append(head);
-  const body=element('tbody');
+function gridTable(host,title,columns,rows){
+  host.append(element('h3','',title));
+  const table=element('table','status-grid'),head=element('thead'),headRow=element('tr'),body=element('tbody');
+  const detail=element('p','grid-detail','Tap a square to see why.');detail.setAttribute('role','status');
+  for(const text of ['',...columns]){const th=element('th','',text);th.setAttribute('scope','col');headRow.append(th);}
+  head.append(headRow);
   for(const row of rows){
-    const line=element('tr',row.unknown?'is-unknown':'');
-    const label=element('th','',row.date.slice(5));label.setAttribute('scope','row');line.append(label);
-    for(const cell of row.cells){
-      const [glyph,description]=slotGlyphs[cell.mark];
-      const box=element('td',`slot-cell slot-${cell.mark}`,glyph);
-      box.setAttribute('title',`${row.date} ${cell.hour}:00 ET — ${description}`);
-      line.append(box);
-    }
+    const line=element('tr'),label=element('th','',row.label);label.setAttribute('scope','row');line.append(label);
+    row.cells.forEach((cell,index)=>{
+      const [glyph,name]=gridLevels[cell.level],text=`${row.label}, ${row.context(index)}: ${name}. ${cell.note}`;
+      const box=element('td'),button=element('button',`grid-cell level-${cell.level}`,glyph);
+      button.type='button';button.setAttribute('title',text);button.setAttribute('aria-label',text);
+      button.addEventListener('click',()=>{detail.textContent=text;});
+      box.append(button);line.append(box);
+    });
     body.append(line);
   }
-  table.append(body);host.append(table);
-  const key=element('ul','slot-key');
-  for(const mark of ['report','manual','missing','due','unknown'])
-    key.append(element('li','',`${slotGlyphs[mark][0]} ${slotGlyphs[mark][1]}`));
-  host.append(key);
-  host.append(element('p','tiny-note','Eastern slot hours, weekdays only. This records server receipts and nothing else: the browser has no trading calendar, so a market holiday and a day the scheduler never ran are both shown as unrecorded rather than guessed at.'));
+  table.append(head,body);
+  const scroll=element('div','grid-scroll');scroll.append(table);
+  host.append(scroll,detail);
+}
+function renderStatusGrids(){
+  const runs=$('research-grid'),services=$('service-grid');
+  const grid=state.auth?.authenticated?state.grid:null;
+  // Rebuilding unchanged grids would drop the tapped detail and keyboard focus.
+  const key=grid?`${grid.generatedAt}|${Boolean(state.gridError)}`:`none|${Boolean(state.gridError&&state.auth?.authenticated)}`;
+  if(state.gridRendered===key)return;
+  state.gridRendered=key;
+  runs.replaceChildren();services.replaceChildren();
+  if(!grid){
+    if(state.gridError&&state.auth?.authenticated)runs.append(element('p','tiny-note','Run history is unavailable. Refresh to try again.'));
+    return;
+  }
+  const short=date=>date.slice(5);
+  gridTable(runs,'Did each slot reach the server?',grid.slots.map(String),
+    grid.runs.map(row=>({label:short(row.date),cells:row.cells,context:index=>`${grid.slots[index]}:00 ET`})));
+  const legend=element('ul','grid-key');
+  for(const [level,text] of [['ok','Full run or no issues'],['warn','Minor issue or recovered'],['bad','Missed, failed or outage'],['none','Not due, closed or no data']]){
+    const item=element('li');item.append(element('span',`grid-swatch level-${level}`,gridLevels[level][0]),element('span','',text));legend.append(item);
+  }
+  runs.append(legend,element('p','tiny-note','Eastern slot hours. A full run saved a report from at least 4 loaded sources with none unavailable.'));
+  // Newest first, so today is visible before a narrow screen scrolls.
+  gridTable(services,'Services by day',grid.days.map(short),
+    grid.services.map(row=>({label:row.label,cells:row.cells,context:index=>short(grid.days[index])})));
+  if(state.gridError)services.append(element('p','tiny-note','The latest refresh failed; these grids may be out of date.'));
 }
 // Component status belongs on the screen, not inside a disclosure: "is anything
 // broken right now" is the question this tab exists to answer.
@@ -1895,7 +1882,7 @@ function renderHealth() {
   const target = $('health-details'); target.replaceChildren();
   const h = state.health;
   renderHealthComponents();
-  renderResearchGrid();
+  renderStatusGrids();
   if (!state.auth?.authenticated || !h) return;
   if (requestedHealthId && uuid.test(requestedHealthId)) $('health-history').open = true;
   target.append(element('p','tiny-note',`Status retrieved ${h.checkedAt}. Last scheduled check completed ${h.lastCronAt || 'not recorded'}.`));
@@ -3907,6 +3894,7 @@ async function load() {
     if(state.expandedHolding)void loadHoldingDetails(state.expandedHolding);
     void loadHoldingHistory();
     void loadPortfolioHistory();
+    void loadStatusGrid();
     void loadQuotes();
     if(generation!==connectivityGeneration&&!state.offline&&!state.busy&&!state.authBusy)void load();
   }
