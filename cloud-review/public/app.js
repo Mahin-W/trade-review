@@ -115,6 +115,21 @@ function safeActivationDiagnostic(value) {
   return { stage: value.stage, code: value.code, brokerStatus: value.brokerStatus };
 }
 
+// The Home Screen app can stay open across deploys, and Refresh only refetches
+// data. Old code reading a new server is how the health panel went blank, so a
+// changed server version reloads the page once nothing typed would be lost.
+let loadedVersion = null, outdated = false;
+function noteAppVersion(value) {
+  if (!/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(value ?? '')) return;
+  if (loadedVersion === null) loadedVersion = value;
+  else if (value !== loadedVersion) outdated = true;
+}
+function reloadIfOutdated() {
+  if (!outdated || state.busy || state.authBusy || state.preparingPush || state.recoveryCode
+    || ['trade-symbol','trade-qty','trade-limit','recovery-code'].some(id => $(id).value)) return;
+  location.reload();
+}
+
 async function api(path, body) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
@@ -133,6 +148,7 @@ async function api(path, body) {
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
+    noteAppVersion(response.headers.get('x-app-version'));
     if (safeMutation && errorHTTPStatus(response.status)) mutationStatus = response.status;
     // Purge on HTTP status before parsing; a proxy may return HTML or broken
     // JSON for an expired session, which must not leave private records visible.
@@ -1736,19 +1752,27 @@ function healthAction(code) {
   if(['STALE_QUOTE','QUOTE_PROVIDER_UNAVAILABLE'].includes(code)) return 'Wait for a fresh quote and refresh the card. A stale or unavailable quote cannot authorize an order.';
   return null;
 }
+// A newer server may record a check this page does not know yet. That must cost
+// one generic row, never the whole panel. The raw value is validated as a short
+// token and is never displayed.
+const healthToken = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,100}$/.test(value);
+const componentLabel = value => Object.hasOwn(healthComponents,value) ? healthComponents[value] : 'Unrecognised check';
+const codeLabel = value => Object.hasOwn(healthCodes,value) ? healthCodes[value] : 'Unrecognised result';
+const outcomeLabel = value => value === null ? 'Started; completion not recorded' : Object.hasOwn(researchOutcomes,value) ? researchOutcomes[value] : 'Unrecognised outcome';
+const healthRowComponents = rows => [...new Set([...Object.keys(healthComponents),...rows.map(row=>row.component)])];
 const healthCount = value => Number.isSafeInteger(value) && value >= 0 && value <= 1000000;
 const optionalTime = value => value === null || validTimestamp(value);
 function validHealth(value) {
   return value && validTimestamp(value.checkedAt) && optionalTime(value.monitoringStartedAt) && typeof value.healthy === 'boolean' && optionalTime(value.lastCronAt)
-    && Array.isArray(value.observations) && value.observations.length <= 512 && value.observations.every(row => row && Object.hasOwn(healthComponents,row.component)
-      && typeof row.ok === 'boolean' && Object.hasOwn(healthCodes,row.code) && validTimestamp(row.lastAttemptAt) && optionalTime(row.lastSuccessAt) && healthCount(row.consecutiveFailures))
+    && Array.isArray(value.observations) && value.observations.length <= 512 && value.observations.every(row => row && healthToken(row.component)
+      && typeof row.ok === 'boolean' && healthToken(row.code) && validTimestamp(row.lastAttemptAt) && optionalTime(row.lastSuccessAt) && healthCount(row.consecutiveFailures))
     && Array.isArray(value.incidents) && value.incidents.length <= 256 && value.incidents.every(row => row && typeof row.id === 'string' && uuid.test(row.id)
-      && Object.hasOwn(healthComponents,row.kind) && Object.hasOwn(healthCodes,row.code) && validTimestamp(row.firstSeenAt) && validTimestamp(row.lastSeenAt)
+      && healthToken(row.kind) && healthToken(row.code) && validTimestamp(row.firstSeenAt) && validTimestamp(row.lastSeenAt)
       && optionalTime(row.resolvedAt) && healthCount(row.notification?.accepted) && healthCount(row.notification?.failed) && row.notification.deliveryConfirmed === false)
     && Array.isArray(value.researchRuns) && value.researchRuns.length <= 100 && value.researchRuns.every(row => row && ['STARTED','COMPLETED','FAILED'].includes(row.status)
-      && (row.outcome === null || Object.hasOwn(researchOutcomes,row.outcome)) && validTimestamp(row.startedAt) && optionalTime(row.finishedAt))
+      && (row.outcome === null || healthToken(row.outcome)) && validTimestamp(row.startedAt) && optionalTime(row.finishedAt))
     && (value.lastPush === null || (healthCount(value.lastPush?.accepted) && healthCount(value.lastPush.failed) && healthCount(value.lastPush.removed)
-      && Object.hasOwn(healthCodes,value.lastPush.code) && validTimestamp(value.lastPush.attemptedAt) && value.lastPush.deliveryConfirmed === false));
+      && healthToken(value.lastPush.code) && validTimestamp(value.lastPush.attemptedAt) && value.lastPush.deliveryConfirmed === false));
 }
 function updateHealthStatus() {
   const h = state.health, age = h ? Date.now()-Date.parse(h.checkedAt) : Infinity;
@@ -1853,13 +1877,13 @@ function renderHealthComponents(){
   const host=$('health-components');host.replaceChildren();
   const h=state.health;
   if(!state.auth?.authenticated||!h)return;
-  for(const component of Object.keys(healthComponents)){
+  for(const component of healthRowComponents(h.observations)){
     const row=h.observations.filter(entry=>entry.component===component)
       .sort((a,b)=>Number(a.ok)-Number(b.ok)||Date.parse(b.lastAttemptAt)-Date.parse(a.lastAttemptAt))[0];
     if(!row)continue;
     const tile=element('div',`health-tile ${row.ok?'is-ok':'is-bad'}`);
-    tile.append(element('p','health-tile-name',healthComponents[component]));
-    tile.append(element('p','health-tile-state',healthCodes[row.code]));
+    tile.append(element('p','health-tile-name',componentLabel(component)));
+    tile.append(element('p','health-tile-state',codeLabel(row.code)));
     tile.append(element('p','health-tile-when',row.lastSuccessAt?`Last success ${readableTime(row.lastSuccessAt)}`:'No success recorded'));
     host.append(tile);
   }
@@ -1883,7 +1907,7 @@ function renderHealth() {
   const incidents = [...active].sort((a,b) => a.id === requestedHealthId ? -1 : b.id === requestedHealthId ? 1 : Number(a.resolvedAt !== null)-Number(b.resolvedAt !== null));
   for (const row of incidents.slice(0,10)) {
     const item = element('div','health-incident'+(row.id === requestedHealthId ? ' highlight' : ''));
-    item.append(element('p','',`${healthComponents[row.kind]} · ${healthCodes[row.code]} · ${row.resolvedAt ? 'Recovered' : 'Needs attention'}`),
+    item.append(element('p','',`${componentLabel(row.kind)} · ${codeLabel(row.code)} · ${row.resolvedAt ? 'Recovered' : 'Needs attention'}`),
       element('p','tiny-note',`First recorded ${readableTime(row.firstSeenAt)} · Last observed ${readableTime(row.lastSeenAt)}${row.resolvedAt ? ` · Recovery recorded ${readableTime(row.resolvedAt)}` : ''}.`));
     const action=healthAction(row.code);if(!row.resolvedAt&&action)item.append(element('p','tiny-note',action));
     target.append(item);
@@ -1892,16 +1916,16 @@ function renderHealth() {
   else if (!incidents.length) target.append(element('p','tiny-note','No incident needs attention. Self-recovered checks are not listed.'));
   if (requestedHealthId && (!uuid.test(requestedHealthId) || !h.incidents.some(row => row.id === requestedHealthId))) target.append(element('p','tiny-note','This linked alert is unavailable. Current saved health status is shown.'));
   const observations = element('ul','health-observations');
-  for (const component of Object.keys(healthComponents)) {
+  for (const component of healthRowComponents(h.observations)) {
     const row = h.observations.filter(row => row.component === component).sort((a,b) => Number(a.ok)-Number(b.ok)||Date.parse(b.lastAttemptAt)-Date.parse(a.lastAttemptAt))[0];
-    if (row) observations.append(element('li','',`${healthComponents[component]}: ${healthCodes[row.code]} · Last attempt ${readableTime(row.lastAttemptAt)} · Last success ${row.lastSuccessAt ? readableTime(row.lastSuccessAt) : 'not recorded'}.`));
+    if (row) observations.append(element('li','',`${componentLabel(component)}: ${codeLabel(row.code)} · Last attempt ${readableTime(row.lastAttemptAt)} · Last success ${row.lastSuccessAt ? readableTime(row.lastSuccessAt) : 'not recorded'}.`));
   }
   target.append(observations);
   if (h.researchRuns.length) {
     target.append(element('h3','health-subheading','Recent research receipts'));
-    for (const row of h.researchRuns.slice(0,5)) target.append(element('p','tiny-note',`${row.outcome ? researchOutcomes[row.outcome] : 'Started; completion not recorded'} · Started ${readableTime(row.startedAt)}${row.finishedAt ? ` · Finished ${readableTime(row.finishedAt)}` : ''}.`));
+    for (const row of h.researchRuns.slice(0,5)) target.append(element('p','tiny-note',`${outcomeLabel(row.outcome)} · Started ${readableTime(row.startedAt)}${row.finishedAt ? ` · Finished ${readableTime(row.finishedAt)}` : ''}.`));
   }
-  if (h.lastPush) target.append(element('p','tiny-note',`Last push attempt ${readableTime(h.lastPush.attemptedAt)}: ${healthCodes[h.lastPush.code]}; accepted ${h.lastPush.accepted}, failed ${h.lastPush.failed}, removed ${h.lastPush.removed}. Device delivery unconfirmed.`));
+  if (h.lastPush) target.append(element('p','tiny-note',`Last push attempt ${readableTime(h.lastPush.attemptedAt)}: ${codeLabel(h.lastPush.code)}; accepted ${h.lastPush.accepted}, failed ${h.lastPush.failed}, removed ${h.lastPush.removed}. Device delivery unconfirmed.`));
   else target.append(element('p','tiny-note','No push attempt recorded. Device delivery unconfirmed.'));
   if(h.observationsTruncated===true)target.append(element('p','tiny-note','Showing a bounded selection of checks, with failures first. Older successful checks are omitted.'));
   if(h.readiness&&typeof h.readiness==='object'){
@@ -3879,6 +3903,7 @@ async function load() {
     state.loading = false;
     $('trade-intents').setAttribute('aria-busy', 'false');
     render();
+    reloadIfOutdated();
     if(state.expandedHolding)void loadHoldingDetails(state.expandedHolding);
     void loadHoldingHistory();
     void loadPortfolioHistory();

@@ -93,6 +93,12 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
   const queuedNotification=async()=>({queued:true,attempted:false,deliveryConfirmed:false});
   const researchMcp=createResearchMcpHandler({now,tradingFactory,onCreated:queuedNotification,onTradeCreated:queuedNotification,onOperationalFailure:(value,env)=>observe(env,value),onOperationalSuccess:(value,env)=>observe(env,value)});
   return async function handle(request,env) {
+    const response=await route(request,env),version=env.CF_VERSION_METADATA?.id;
+    // Lets an already-open page notice a deploy and reload itself.
+    if(version&&new URL(request.url).pathname.startsWith('/api/'))response.headers.set('X-App-Version',version);
+    return response;
+  };
+  async function route(request,env) {
     const url=new URL(request.url);
     try {
       if (url.pathname === '/mcp/research') return await researchMcp(request,env);
@@ -321,7 +327,7 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
       }
       return json({error:status===503 && !(error instanceof ReviewError) ? 'Trade Review is temporarily unavailable. Refresh before trying again.' : error.message},status);
     }
-  };
+  }
 }
 
 // Only the authenticated decision route may submit a discretionary entry/exit.

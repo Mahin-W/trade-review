@@ -171,7 +171,7 @@ async function makeHarness({ enrolled = false, authenticated = false, fragment =
     addEventListener: (name, callback) => documentEvents.set(name, callback),
     visibilityState: 'visible',
   };
-  const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => 'application/json' }, json: async () => body });
+  const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, headers: { get: name => name.toLowerCase() === 'x-app-version' ? backend.appVersion ?? null : 'application/json' }, json: async () => body });
   const storage = { getItem(...args) { storageCalls.push(['get', ...args]); }, setItem(...args) { storageCalls.push(['set', ...args]); } };
   const context = vm.createContext({
     document, location: new URL(`https://review.example/${query}${fragment}`),
@@ -1548,6 +1548,34 @@ test('every component and code the monitor can record is readable by the desk', 
   });
   await h.click('refresh');
   assert.equal(monitorPill(h),'ok:OK');
+});
+
+test('a check this page does not know costs one generic row, never the whole panel', async()=>{
+  const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus()});
+  const at=new Date().toISOString();
+  const row=(component,code)=>({component,subject:'',ok:true,code,lastAttemptAt:at,lastSuccessAt:at,consecutiveFailures:0});
+  // The live shape that blanked the panel: a component newer than the page.
+  h.backend.health=healthStatus({
+    observations:[row('cron','OK'),row('future_check','FUTURE_CODE')],
+    incidents:[{id:'6e73ee37-7b3b-4f48-8e4a-bfd85777f6c8',kind:'future_check',subject:'',code:'FUTURE_CODE',firstSeenAt:at,lastSeenAt:at,resolvedAt:at,notification:{accepted:0,failed:0,deliveryConfirmed:false}}],
+    researchRuns:[{status:'COMPLETED',outcome:'future_outcome',startedAt:at,finishedAt:at}],
+    lastPush:{accepted:0,failed:0,removed:0,code:'FUTURE_CODE',attemptedAt:at,deliveryConfirmed:false},
+  });
+  await h.click('refresh');
+  assert.doesNotMatch(h.elements.get('health-summary').textContent,/unavailable/i);
+  assert.match(h.text(),/Scheduled checks/); assert.match(h.text(),/Unrecognised check/);
+  assert.doesNotMatch(h.text(),/future_check|FUTURE_CODE|future_outcome/);
+});
+
+test('an open page reloads after a deploy, but not over a typed ticket', async()=>{
+  const h=await makeHarness({enrolled:true,authenticated:true,trading:tradingStatus()});
+  let reloads=0; h.context.location.reload=()=>{reloads++;};
+  h.backend.appVersion='11111111-1111-1111-1111-111111111111';
+  await h.click('refresh'); await h.click('refresh'); assert.equal(reloads,0);
+  h.backend.appVersion='22222222-2222-2222-2222-222222222222';
+  h.fillTrade(); await h.click('refresh'); assert.equal(reloads,0);
+  for(const id of ['trade-symbol','trade-qty','trade-limit'])h.elements.get(id).value='';
+  await h.click('refresh'); assert.equal(reloads,1);
 });
 
 test('the monitor pill ignores expected and unverifiable records but shows real ones', async()=>{
