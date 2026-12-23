@@ -1,5 +1,6 @@
 import {sendNotification,safePushFailures} from './push.mjs';
 import {ReviewError} from './errors.mjs';
+import {HEALTH_ALERT_GRACE_MS} from './health-grace.mjs';
 // Completed notifications are kept only long enough to be auditable; the
 // dispatcher scans these tables on every run.
 const COMPLETED_RETENTION_MS=2*86400000;
@@ -8,6 +9,16 @@ const fail=()=>{throw new ReviewError(503,'Notification storage is unavailable.'
 const kinds=new Set(['research','trade','order','health']);
 const easternDate=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'});
 // A confirmed non-trading day, from the official calendar the watchdog caches.
+// The same rule as alertDueAt in health-grace.mjs, applied where events are
+// claimed. An incident that resolved is never sent; an event with no incident
+// (an execution discrepancy) waits out the same grace from its creation.
+const HEALTH_DUE=`(kind!='health' OR CASE WHEN EXISTS(SELECT 1 FROM health_incidents h WHERE h.id=notification_events.subject)
+ THEN EXISTS(SELECT 1 FROM health_incidents h WHERE h.id=notification_events.subject AND h.resolved_at IS NULL AND
+  CASE WHEN h.component='research' AND h.subject LIKE 'research-%'
+  THEN MAX(CAST(unixepoch(substr(h.subject,10,4)||'-'||substr(h.subject,14,2)||'-'||substr(h.subject,16,2)||' '||substr(h.subject,19,2)||':00:00') AS INTEGER)*1000,
+   COALESCE((SELECT started_at FROM research_runs r WHERE r.owner='owner' AND r.run_key=substr(h.subject,1,20) AND r.status='STARTED'),0))
+  ELSE h.first_seen END<=?)
+ ELSE created_at<=? END)`;
 // Operational health alerts are held on those days: nothing is trading, so
 // nothing is actionable until the next session. A missing or stale calendar row
 // means "unknown", and alerts go out as normal rather than being lost.
@@ -20,7 +31,7 @@ async function marketClosedToday(db,at){
  }catch{return false;}
 }
 const states=new Set(['ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED']);
-const components=new Set(['cron','broker','quotes','calendar','research','order','reconciliation','requests','push','backup','protection']);
+const components=new Set(['cron','broker','quotes','calendar','research','order','reconciliation','requests','push','backup','protection','pair_bars']);
 function payload(value,kind){
  if(!value||Object.getPrototypeOf(value)!==Object.prototype)fail();
  const keys=Object.keys(value).sort().join(',');
@@ -38,7 +49,7 @@ function payload(value,kind){
  if(kind==='health'&&keys==='healthAlertId,healthComponent,healthState'&&id(value.healthAlertId)&&components.has(value.healthComponent)&&['problem','recovered'].includes(value.healthState))return value;
  fail();
 }
-export function createNotificationOutbox(env,{now=Date.now,send=sendNotification}={}){
+export function createNotificationOutbox(env,{now=Date.now,send=sendNotification,alertGraceMs=HEALTH_ALERT_GRACE_MS}={}){
  const db=env.DB,clock=()=>{const at=now();if(!Number.isSafeInteger(at)||at<0)fail();return at;};
  async function enqueue({id,owner,kind,payload:message,createdAt,expiresAt}){
   if(typeof id!=='string'||id.length>240||owner!=='owner'||!kinds.has(kind)||!Number.isSafeInteger(createdAt)||!Number.isSafeInteger(expiresAt)||expiresAt<=createdAt||expiresAt-createdAt>DAY)fail();
@@ -62,6 +73,8 @@ export function createNotificationOutbox(env,{now=Date.now,send=sendNotification
    db.prepare(`UPDATE notification_events SET completed_at=NULL,expires_at=?,next_attempt=MIN(next_attempt,?),lease_token=NULL,lease_until=0
     WHERE kind='health' AND expires_at<=? AND lease_until<=? AND EXISTS(SELECT 1 FROM health_incidents h WHERE h.id=notification_events.subject AND h.resolved_at IS NULL AND h.notified_generation<h.generation AND notification_events.id=('health:'||h.id||':'||h.generation))`).bind(at+6*60*MINUTE,at,at,at),
    db.prepare(`UPDATE notification_deliveries SET state='pending',next_attempt=MIN(next_attempt,?) WHERE state='expired' AND event_id IN(SELECT e.id FROM notification_events e JOIN health_incidents h ON h.id=e.subject WHERE e.kind='health' AND e.completed_at IS NULL AND e.expires_at>? AND h.resolved_at IS NULL AND h.notified_generation<h.generation AND e.id=('health:'||h.id||':'||h.generation))`).bind(at,at),
+   // An acknowledgement inside the grace period has no alert to follow up.
+   db.prepare("UPDATE notification_events SET completed_at=? WHERE completed_at IS NULL AND id LIKE 'execution-audit-resolved:%' AND NOT EXISTS(SELECT 1 FROM notification_deliveries d WHERE d.event_id='execution-audit:'||notification_events.subject AND d.state='accepted')").bind(at),
    db.prepare('DELETE FROM notification_deliveries WHERE event_id IN (SELECT id FROM notification_events WHERE completed_at<?)').bind(at-COMPLETED_RETENTION_MS),
    db.prepare('DELETE FROM notification_events WHERE completed_at<?').bind(at-COMPLETED_RETENTION_MS)
   ]);
@@ -71,7 +84,8 @@ export function createNotificationOutbox(env,{now=Date.now,send=sendNotification
   // Health alerts are suppressed on a confirmed non-trading day. Trade, order
   // and research notices are never held: those are the owner's own activity.
   const quiet=await marketClosedToday(db,at);
-  const row=await db.prepare(`UPDATE notification_events SET lease_token=?,lease_until=? WHERE id=(SELECT id FROM notification_events WHERE completed_at IS NULL AND expires_at>? AND next_attempt<=? AND lease_until<=? AND (?=0 OR kind!='health') ORDER BY expires_at,next_attempt,created_at,id LIMIT 1) AND completed_at IS NULL AND lease_until<=? RETURNING *`).bind(token,at+2*MINUTE,at,at,at,quiet?1:0,at).first();
+  const settledBefore=at-alertGraceMs;
+  const row=await db.prepare(`UPDATE notification_events SET lease_token=?,lease_until=? WHERE id=(SELECT id FROM notification_events WHERE completed_at IS NULL AND expires_at>? AND next_attempt<=? AND lease_until<=? AND (?=0 OR kind!='health') AND ${HEALTH_DUE} ORDER BY expires_at,next_attempt,created_at,id LIMIT 1) AND completed_at IS NULL AND lease_until<=? RETURNING *`).bind(token,at+2*MINUTE,at,at,at,quiet?1:0,settledBefore,settledBefore,at).first();
   if(!row)return {...totals,pending:(await summary()).pending,deliveryConfirmed:false};
   const message=payload(JSON.parse(row.payload),row.kind);
   const hydration=await db.batch([

@@ -1780,7 +1780,7 @@ function updateHealthStatus() {
   const cronCurrent = h?.lastCronAt && Date.now()-Date.parse(h.lastCronAt) >= -2000 && Date.now()-Date.parse(h.lastCronAt) <= 180000;
   $('health-summary').textContent = !state.auth?.authenticated ? 'Sign in to view operational health.' : state.offline ? 'Offline · Health cannot be checked.'
     : !h || state.healthError || !state.ready ? 'Health status unavailable. Refresh to check again.' : !current ? 'Stale health status. Refresh to check again.'
-    : h.healthy && cronCurrent && !h.incidents.some(i => i.resolvedAt === null) ? 'Operational checks current · No active incident recorded.' : 'Operational checks need attention.';
+    : h.healthy && cronCurrent && !h.incidents.some(i => i.resolvedAt === null && !i.pending) ? (h.incidents.some(i => i.resolvedAt === null) ? 'Operational checks current · Checking a recent blip.' : 'Operational checks current · No active incident recorded.') : 'Operational checks need attention.';
   $('health-sync').textContent = h ? `Last checked ${readableTime(h.checkedAt)}${current ? '' : ' · May be stale'}` : 'Not checked';
 }
 function readinessIsFresh() {
@@ -1881,9 +1881,9 @@ function renderHealthComponents(){
     const row=h.observations.filter(entry=>entry.component===component)
       .sort((a,b)=>Number(a.ok)-Number(b.ok)||Date.parse(b.lastAttemptAt)-Date.parse(a.lastAttemptAt))[0];
     if(!row)continue;
-    const tile=element('div',`health-tile ${row.ok?'is-ok':'is-bad'}`);
+    const tile=element('div',`health-tile ${row.ok?'is-ok':row.pending?'is-pending':'is-bad'}`);
     tile.append(element('p','health-tile-name',componentLabel(component)));
-    tile.append(element('p','health-tile-state',codeLabel(row.code)));
+    tile.append(element('p','health-tile-state',!row.ok&&row.pending?'Checking…':codeLabel(row.code)));
     tile.append(element('p','health-tile-when',row.lastSuccessAt?`Last success ${readableTime(row.lastSuccessAt)}`:'No success recorded'));
     host.append(tile);
   }
@@ -1907,7 +1907,7 @@ function renderHealth() {
   const incidents = [...active].sort((a,b) => a.id === requestedHealthId ? -1 : b.id === requestedHealthId ? 1 : Number(a.resolvedAt !== null)-Number(b.resolvedAt !== null));
   for (const row of incidents.slice(0,10)) {
     const item = element('div','health-incident'+(row.id === requestedHealthId ? ' highlight' : ''));
-    item.append(element('p','',`${componentLabel(row.kind)} · ${codeLabel(row.code)} · ${row.resolvedAt ? 'Recovered' : 'Needs attention'}`),
+    item.append(element('p','',`${componentLabel(row.kind)} · ${codeLabel(row.code)} · ${row.resolvedAt ? 'Recovered' : row.pending ? 'Checking…' : 'Needs attention'}`),
       element('p','tiny-note',`First recorded ${readableTime(row.firstSeenAt)} · Last observed ${readableTime(row.lastSeenAt)}${row.resolvedAt ? ` · Recovery recorded ${readableTime(row.resolvedAt)}` : ''}.`));
     const action=healthAction(row.code);if(!row.resolvedAt&&action)item.append(element('p','tiny-note',action));
     target.append(item);
@@ -3542,7 +3542,7 @@ function needsYouItems(){
   if(exposed.length)items.push({kind:'alert',tone:'warn',
     title:`${exposed.length} ${exposed.length===1?'position has':'positions have'} no complete stop`,
     detail:`${exposed.slice(0,6).map(row=>row.symbol).join(', ')}.`,action:{label:'Open Status & Alerts',tab:'settings'}});
-  const incidents=(state.health?.incidents??[]).filter(row=>!row.resolvedAt);
+  const incidents=(state.health?.incidents??[]).filter(row=>!row.resolvedAt&&!row.pending);
   if(incidents.length)items.push({kind:'alert',tone:'info',
     title:`${incidents.length} operational ${incidents.length===1?'check needs':'checks need'} attention`,
     detail:`${incidents.slice(0,3).map(row=>`${row.kind} ${row.code.replaceAll('_',' ').toLowerCase()}`).join(' · ')}.`,
@@ -3625,7 +3625,7 @@ function renderRailMeta(){
   set('meta-holdings',positions===null||positions===0?'':String(positions));
   const pending=(state.intents??[]).filter(intent=>tradeStatus(intent)==='PENDING').length;
   set('meta-proposals',pending?String(pending):'','rail-badge');
-  const unwell=(state.health?.incidents??[]).some(row=>!row.resolvedAt)||state.healthError||state.trading?.enabled===false;
+  const unwell=(state.health?.incidents??[]).some(row=>!row.resolvedAt&&!row.pending)||state.healthError||state.trading?.enabled===false;
   set('meta-settings',unwell?'·':'','rail-dot');
 }
 // Market state and the time of the last successful read belong above the
@@ -3655,11 +3655,11 @@ function renderStatusStrip(){
   // Two records are expected and stay on the Status tab only: longs are held
   // unhedged by choice, and an old request failure nothing can reverify.
   const quiet=code=>code==='PROTECTION_UNRESOLVED'||code==='UNVERIFIED';
-  const open=h.incidents.filter(row=>row.resolvedAt===null&&!quiet(row.code)).length;
-  const failing=h.observations.filter(row=>!row.ok);
+  const open=h.incidents.filter(row=>row.resolvedAt===null&&!row.pending&&!quiet(row.code)).length;
+  const failing=h.observations.filter(row=>!row.ok&&!row.pending);
   if(!onTime)pill('warn','Monitor','Late');
   else if(open)pill('warn','Monitor',`${open} ${open===1?'issue':'issues'}`);
-  else if(failing.some(row=>!quiet(row.code))||(!h.healthy&&!failing.length&&!h.incidents.some(row=>row.resolvedAt===null)))pill('warn','Monitor','Check');
+  else if(failing.some(row=>!quiet(row.code))||(!h.healthy&&!failing.length&&!h.incidents.some(row=>row.resolvedAt===null)&&!h.observations.some(row=>row.pending)))pill('warn','Monitor','Check');
   else pill('ok','Monitor','OK');
 }
 function renderTopbar(){

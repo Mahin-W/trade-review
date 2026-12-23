@@ -16,7 +16,7 @@ function fixture(changes={}){
   async getLatestQuotes(){calls.push('quotes');return {SPY:{bp:500,ap:500.01,t:new Date(state.now-state.quoteAge).toISOString()}};}
  });
  const push=async(_db,_owner,_env,message)=>{pushes.push(message);return state.pushResult??{accepted:1,failed:0,removed:0};};
- const watchdog=()=>createWatchdog(env,{now:()=>state.now,clientFactory,push});
+ const watchdog=()=>createWatchdog(env,{alertGraceMs:0,now:()=>state.now,clientFactory,push});
  return {db,state,env,calls,pushes,watchdog,close:()=>db.close()};
 }
 test('missed scheduled research creates one durable incident and one alert, then recovery',async()=>{
@@ -160,7 +160,7 @@ test('a crash after provider acceptance leaves a durable lease and only bounded 
 test('an obsolete in-flight failure alert cannot mark its later recovery generation notified',async()=>{
  const h=fixture({closed:true});try{
   let release;const sent=[];
-  const watchdog=createWatchdog(h.env,{now:()=>h.state.now,push:async(_db,_owner,_env,message)=>{sent.push(message);await new Promise(resolve=>release=resolve);return {accepted:1,failed:0,removed:0};}});
+  const watchdog=createWatchdog(h.env,{alertGraceMs:0,now:()=>h.state.now,push:async(_db,_owner,_env,message)=>{sent.push(message);await new Promise(resolve=>release=resolve);return {accepted:1,failed:0,removed:0};}});
   await watchdog.observe({component:'requests',ok:false,code:'REQUEST_FAILED'});const dispatch=watchdog.dispatchAlerts();
   while(!release)await new Promise(resolve=>setImmediate(resolve));
   // Recovery is no longer pushed, so the in-flight alert must not be able to

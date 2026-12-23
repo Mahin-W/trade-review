@@ -66,7 +66,7 @@ test('actual active-order reconciliation, terminal audit, monitoring and cold pu
         getOrderByClientId:async id=>{assert.ok(orders.has(id));return read(orders.get(id));},
         submitLimitOrder:write,submitStopOrder:write,cancelOrder:write,setCashOnlyConfiguration:write};
     };
-    const watchdog=createWatchdog(env,{now:()=>NOW,clientFactory,
+    const watchdog=createWatchdog(env,{alertGraceMs:0,now:()=>NOW,clientFactory,
       push:(database,owner,bindings,payload,_fetch,auth,delivery)=>sendNotification(database,owner,bindings,payload,async(url,options)=>{
         assert.equal(new URL(url).origin,'https://web.push.apple.com');assert.equal(options.method.toUpperCase(),'POST');
         assert.equal(options.redirect,'manual');assert.ok(options.headers.Authorization||options.headers.authorization);

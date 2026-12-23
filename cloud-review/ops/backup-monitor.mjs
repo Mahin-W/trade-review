@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { cachedVapidHeaders,validateVapidConfiguration } from '../src/push-auth.mjs';
 import { sendNotification, validateSubscription } from '../src/push.mjs';
 import { digest } from '../src/store.mjs';
+import { HEALTH_ALERT_GRACE_MS } from '../src/health-grace.mjs';
 
 // Set MONITOR_ORIGIN to your deployed Worker, e.g.
 // https://trade-review.<your-subdomain>.workers.dev
@@ -175,7 +176,7 @@ function safeState(state, skipped = false) {
 }
 
 /** No broker capabilities exist here. Dependencies are injectable only by trusted code. */
-export function createBackupMonitor(input, { db, fetchImpl = fetch, now = Date.now, sendPush = sendNotification } = {}) {
+export function createBackupMonitor(input, { db, fetchImpl = fetch, now = Date.now, sendPush = sendNotification, alertGraceMs = HEALTH_ALERT_GRACE_MS } = {}) {
   const config = configuration(input);
   valid(db && typeof fetchImpl === 'function' && typeof now === 'function' && typeof sendPush === 'function');
   async function tick() {
@@ -227,7 +228,9 @@ export function createBackupMonitor(input, { db, fetchImpl = fetch, now = Date.n
       } else {
         if (!state.consecutiveFailures) state.firstFailureAt = at;
         state.consecutiveFailures++;
-        if (state.consecutiveFailures >= 3 && !state.incidentActive) {
+        // The primary already held its own faults for the grace period.
+        if (state.consecutiveFailures >= 3 && !state.incidentActive
+          && (state.code === 'PRIMARY_UNHEALTHY' || at - state.firstFailureAt >= alertGraceMs)) {
           state.incidentActive = true; state.incidentId = crypto.randomUUID();
           state.generation++; state.attempts = 0; state.nextAttemptAt = 0;
         }

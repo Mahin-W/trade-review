@@ -34,7 +34,7 @@ test('backup retries the failed device without repeating accepted device after r
  const seed=openMonitorDatabase(':memory:');await saveSubscription(seed,'owner@example.com',subscription,NOW);await saveSubscription(seed,'owner@example.com',{...subscription,endpoint:'https://web.push.apple.com/synthetic-second'},NOW);
  const list=seed.prepare('SELECT * FROM subscriptions ORDER BY endpoint').all().results;seed.close();
  const db=openMonitorDatabase(':memory:');let at=NOW,failed=true;const calls=[];
- const options={db,now:()=>at,fetchImpl:async()=>{throw Error('offline');},sendPush:async(_db,_owner,_env,_message,_fetch,_auth,delivery)=>{
+ const options={alertGraceMs:0,db,now:()=>at,fetchImpl:async()=>{throw Error('offline');},sendPush:async(_db,_owner,_env,_message,_fetch,_auth,delivery)=>{
   const id=delivery?.subscriptionIds?.[0];calls.push(id);return id===list[1].id&&failed?{accepted:0,failed:1,removed:0}:{accepted:1,failed:0,removed:0};
  }};
  try{const cfg={...config,subscriptions:list};for(let i=0;i<3;i++){await createBackupMonitor(cfg,options).tick();at+=60000;}
@@ -71,7 +71,7 @@ function harness({ db = openMonitorDatabase(':memory:'), initial = NOW, configur
     assert.equal(authOptions.reuseUntilNearExpiry, true);
     return response;
   };
-  const options = { db, fetchImpl, now: () => at, sendPush };
+  const options = { alertGraceMs: 0, db, fetchImpl, now: () => at, sendPush };
   return { db, options, configuration, requests, alerts,
     monitor: createBackupMonitor(configuration, options),
     get sends() { return sends; }, setMode(value) { mode = value; },
@@ -205,7 +205,7 @@ test('default sender encrypts a backup notification and reuses the imported prim
   try {
     const original = await cachedVapidHeaders(primary, subscription, { publicKey, privateKey: jwk.d, subject: config.VAPID_SUBJECT });
     const vapidCache = (await primary.prepare('SELECT * FROM push_auth_cache').all()).results;
-    const monitor = createBackupMonitor({ ...config, vapidCache }, { db, now: () => at, fetchImpl: async (url, options) => {
+    const monitor = createBackupMonitor({ ...config, vapidCache }, { alertGraceMs: 0, db, now: () => at, fetchImpl: async (url, options) => {
       if (url.startsWith(MONITOR_ORIGIN)) throw new Error('Simulated primary outage');
       assert.equal(url, subscription.endpoint); assert.equal(options.redirect, 'manual');
       assert.equal(options.headers.authorization === original.headers.authorization, true);
@@ -224,7 +224,7 @@ test('oversized JSON and a backwards process clock cannot replace existing monit
   try {
     h.setMode('offline'); await h.monitor.tick();
     h.setNow(NOW - 1); await assert.rejects(h.monitor.tick(), /Monitor data is invalid/);
-    const monitor = createBackupMonitor(config, { ...h.options, now: () => NOW + MINUTE,
+    const monitor = createBackupMonitor(config, { alertGraceMs: 0, ...h.options, now: () => NOW + MINUTE,
       fetchImpl: async () => new Response(' '.repeat(512 * 1024 + 1), { headers: { 'content-type': 'application/json' } }) });
     const result = await monitor.tick(); assert.equal(result.healthy, false);
     assert.equal(result.firstFailureAt, new Date(NOW).toISOString());
@@ -236,11 +236,22 @@ test('an unresponsive transport is aborted by the total request deadline', { tim
   const db = openMonitorDatabase(':memory:');
   let signal;
   try {
-    const monitor = createBackupMonitor(config, { db, now: () => NOW,
+    const monitor = createBackupMonitor(config, { alertGraceMs: 0, db, now: () => NOW,
       fetchImpl: async (_url, options) => { signal = options.signal; return new Promise(() => {}); } });
     const result = await monitor.tick();
     assert.equal(signal.aborted, true);
     assert.equal(result.healthy, false); assert.equal(result.code, 'PRIMARY_UNREACHABLE');
     assert.equal(result.consecutiveFailures, 1);
+  } finally { db.close(); }
+});
+
+test('an unreachable primary is not pushed until it has lasted the grace period', async () => {
+  const db = openMonitorDatabase(':memory:'); let at = NOW, sends = 0;
+  const monitor = createBackupMonitor(config, { db, now: () => at, fetchImpl: async () => { throw Error('offline'); },
+    sendPush: async () => { sends++; return { accepted: 1, failed: 0, removed: 0 }; } });
+  try {
+    for (let minute = 0; minute < 25; minute++) { at = NOW + minute * 60000; await monitor.tick(); }
+    assert.equal(sends, 0);
+    at = NOW + 25 * 60000; await monitor.tick(); assert.ok(sends > 0);
   } finally { db.close(); }
 });

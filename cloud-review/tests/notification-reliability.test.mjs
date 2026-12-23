@@ -12,7 +12,7 @@ test('durable report trigger survives a process dying before a notification hook
  const db=database();try{
   await db.prepare('INSERT INTO research_reports VALUES(?,?,?,?,?,?)').bind('report-id','owner','research-20261117T01','{}','a'.repeat(64),NOW).run();
   const rows=await db.prepare('SELECT * FROM notification_events').all();assert.equal(rows.results.length,1);assert.deepEqual(JSON.parse(rows.results[0].payload),{researchId:'report-id'});
-  await device(db,'one');let calls=0;const factory=await load();const outbox=factory({DB:db},{now:()=>NOW,send:async()=>{calls++;return {accepted:1,failed:0,removed:0};}});
+  await device(db,'one');let calls=0;const factory=await load();const outbox=factory({DB:db},{alertGraceMs:0,now:()=>NOW,send:async()=>{calls++;return {accepted:1,failed:0,removed:0};}});
   assert.equal((await outbox.dispatch()).accepted,1);await outbox.dispatch();assert.equal(calls,1);
  }finally{db.close();}
 });
@@ -21,11 +21,11 @@ test('a saved one-hour card precedes older six-hour report and health notices wi
  const db=database();try{
   await device(db,'one');
   await db.prepare('INSERT INTO research_reports VALUES(?,?,?,?,?,?)').bind('older-report','owner','research-20261117T01','{}','a'.repeat(64),NOW-180000).run();
-  const watchdog=createWatchdog({DB:db},{now:()=>NOW-120000});
+  const watchdog=createWatchdog({DB:db},{alertGraceMs:0,now:()=>NOW-120000});
   await watchdog.observe({component:'broker',ok:false,code:'BROKER_UNAVAILABLE'});
   const scope={owner:'owner',accountId:'synthetic',mode:'live',policyVersion:'v1'},proof=await mintProof(db,scope,'DEMO',NOW);
   const intent=await createTradeIntentStore(db,scope).createPending({order:{symbol:'DEMO',side:'sell',qty:'1',limitPrice:'100',timeInForce:'day'},rationale:'Synthetic saved card.',risk:'Synthetic risk.',sources:[{title:'SEC',url:'https://www.sec.gov/'}]},{now:NOW,contextReceiptId:proof.contextReceiptId});
-  const factory=await load(),sent=[],outbox=factory({DB:db},{now:()=>NOW+1000,send:async(_db,_owner,_env,message)=>{sent.push(message);return {accepted:1,failed:0,removed:0};}});
+  const factory=await load(),sent=[],outbox=factory({DB:db},{alertGraceMs:0,now:()=>NOW+1000,send:async(_db,_owner,_env,message)=>{sent.push(message);return {accepted:1,failed:0,removed:0};}});
   const first=await outbox.dispatch({maxDeliveries:1});
   assert.equal(first.accepted,1);
   // The alert names the reviewed trade, so the phone says what it is for.
@@ -42,7 +42,7 @@ test('a saved one-hour card precedes older six-hour report and health notices wi
 test('deadline priority skips future retries and active leases and never sends expired notifications',async()=>{
  const db=database();try{
   await device(db,'one');let now=NOW;const sent=[],factory=await load();
-  const outbox=factory({DB:db},{now:()=>now,send:async(_db,_owner,_env,message)=>{sent.push(message);return {accepted:1,failed:0,removed:0};}});
+  const outbox=factory({DB:db},{alertGraceMs:0,now:()=>now,send:async(_db,_owner,_env,message)=>{sent.push(message);return {accepted:1,failed:0,removed:0};}});
   for(const [id,expiresAt] of [['expired',NOW],['retry',NOW+60000],['leased',NOW+120000]])await outbox.enqueue({id,owner:'owner',kind:'trade',payload:{tradeIntentId:id},createdAt:NOW-60000,expiresAt});
   await db.prepare("UPDATE notification_events SET next_attempt=? WHERE id='retry'").bind(NOW+30000).run();
   await db.prepare("UPDATE notification_events SET lease_token='another-dispatch',lease_until=? WHERE id='leased'").bind(NOW+45000).run();
@@ -58,7 +58,7 @@ test('deadline priority skips future retries and active leases and never sends e
 test('per-device retry never resends the already accepted device and uses exact relevance deadline',async()=>{
  const factory=await load(),db=database();try{
   await device(db,'one');await device(db,'two');let now=NOW,fail=true;const calls=[];
-  const outbox=factory({DB:db},{now:()=>now,send:async(_db,_owner,_env,_payload,_fetch,_auth,delivery)=>{calls.push(delivery);return delivery.subscriptionIds[0]==='two'&&fail?{accepted:0,failed:1,removed:0,failures:[{stage:'push',status:503,code:'ServiceUnavailable'}]}:{accepted:1,failed:0,removed:0};}});
+  const outbox=factory({DB:db},{alertGraceMs:0,now:()=>now,send:async(_db,_owner,_env,_payload,_fetch,_auth,delivery)=>{calls.push(delivery);return delivery.subscriptionIds[0]==='two'&&fail?{accepted:0,failed:1,removed:0,failures:[{stage:'push',status:503,code:'ServiceUnavailable'}]}:{accepted:1,failed:0,removed:0};}});
   await outbox.enqueue({id:'synthetic-card',owner:'owner',kind:'trade',payload:{tradeIntentId:'card'},createdAt:NOW,expiresAt:NOW+1800000});
   assert.equal((await outbox.dispatch()).accepted,1);assert.deepEqual(calls.map(x=>x.subscriptionIds[0]),['one','two']);
   await outbox.dispatch();assert.equal(calls.length,2);now+=60000;fail=false;await outbox.dispatch();assert.deepEqual(calls.map(x=>x.subscriptionIds[0]),['one','two','two']);
@@ -67,7 +67,7 @@ test('per-device retry never resends the already accepted device and uses exact 
 });
 test('zero devices stays queued until enrollment, while expired work never pushes',async()=>{
  const factory=await load(),db=database();try{let now=NOW,calls=0;
-  const outbox=factory({DB:db},{now:()=>now,send:async()=>{calls++;return {accepted:1,failed:0,removed:0};}});
+  const outbox=factory({DB:db},{alertGraceMs:0,now:()=>now,send:async()=>{calls++;return {accepted:1,failed:0,removed:0};}});
   await outbox.enqueue({id:'waiting',owner:'owner',kind:'research',payload:{researchId:'report'},createdAt:now,expiresAt:now+3600000});
   assert.equal((await outbox.dispatch()).attempted,0);assert.equal((await outbox.summary()).pending,1);
   await device(db,'one');await outbox.dispatch();assert.equal(calls,1);
@@ -76,8 +76,8 @@ test('zero devices stays queued until enrollment, while expired work never pushe
 });
 
 test('an unannounced continuing incident survives its notification TTL and late enrollment',async()=>{
- const factory=await load(),db=database();try{let now=NOW;const sent=[],w=createWatchdog({DB:db},{now:()=>now});
-  const outbox=factory({DB:db},{now:()=>now,send:async(_db,_owner,_env,message)=>{sent.push(message);return {accepted:1,failed:0,removed:0};}});
+ const factory=await load(),db=database();try{let now=NOW;const sent=[],w=createWatchdog({DB:db},{alertGraceMs:0,now:()=>now});
+  const outbox=factory({DB:db},{alertGraceMs:0,now:()=>now,send:async(_db,_owner,_env,message)=>{sent.push(message);return {accepted:1,failed:0,removed:0};}});
   await w.observe({component:'research',subject:'synthetic-slot',ok:false,code:'RESEARCH_MISSING'});await outbox.dispatch();
   const original=await db.prepare("SELECT * FROM notification_events WHERE kind='health'").first();now+=6*3600000+1;await outbox.dispatch();
   await device(db,'late');await outbox.dispatch();assert.equal(sent.length,1);assert.equal(sent[0].healthAlertId,original.subject);
@@ -87,9 +87,9 @@ test('an unannounced continuing incident survives its notification TTL and late 
 });
 
 test('health TTL renewal preserves accepted devices, while recovered alerts and expired cards stay retired',async()=>{
- const factory=await load(),db=database();try{let now=NOW,failing=true;const sent=[],w=createWatchdog({DB:db},{now:()=>now});
+ const factory=await load(),db=database();try{let now=NOW,failing=true;const sent=[],w=createWatchdog({DB:db},{alertGraceMs:0,now:()=>now});
   await device(db,'one');await device(db,'two');
-  const outbox=factory({DB:db},{now:()=>now,send:async(_db,_owner,_env,message,_fetch,_auth,delivery)=>{sent.push({message,id:delivery.subscriptionIds[0]});return failing&&delivery.subscriptionIds[0]==='two'?{accepted:0,failed:1,removed:0}:{accepted:1,failed:0,removed:0};}});
+  const outbox=factory({DB:db},{alertGraceMs:0,now:()=>now,send:async(_db,_owner,_env,message,_fetch,_auth,delivery)=>{sent.push({message,id:delivery.subscriptionIds[0]});return failing&&delivery.subscriptionIds[0]==='two'?{accepted:0,failed:1,removed:0}:{accepted:1,failed:0,removed:0};}});
   await w.observe({component:'broker',ok:false,code:'BROKER_UNAVAILABLE'});await outbox.dispatch();
   await outbox.enqueue({id:'expired-card',owner:'owner',kind:'trade',payload:{tradeIntentId:'synthetic-card'},createdAt:now,expiresAt:now+60000});
   now+=6*3600000+1;failing=false;await outbox.dispatch();assert.deepEqual(sent.map(row=>row.id),['one','two','two']);
@@ -99,8 +99,8 @@ test('health TTL renewal preserves accepted devices, while recovered alerts and 
 });
 
 test('removing every obsolete device cannot retire an unannounced current health incident',async()=>{
- const factory=await load(),db=database();try{let now=NOW;const calls=[],w=createWatchdog({DB:db},{now:()=>now});await device(db,'obsolete');
-  const outbox=factory({DB:db},{now:()=>now,send:async(db,_owner,_env,_message,_fetch,_auth,delivery)=>{
+ const factory=await load(),db=database();try{let now=NOW;const calls=[],w=createWatchdog({DB:db},{alertGraceMs:0,now:()=>now});await device(db,'obsolete');
+  const outbox=factory({DB:db},{alertGraceMs:0,now:()=>now,send:async(db,_owner,_env,_message,_fetch,_auth,delivery)=>{
    const id=delivery.subscriptionIds[0];calls.push(id);if(id==='obsolete'){await db.prepare('DELETE FROM subscriptions WHERE id=?').bind(id).run();return {accepted:0,failed:0,removed:1};}return {accepted:1,failed:0,removed:0};
   }});
   await w.observe({component:'broker',ok:false,code:'BROKER_UNAVAILABLE'});await outbox.dispatch();now+=1000;await device(db,'replacement');await outbox.dispatch();
@@ -111,7 +111,7 @@ test('removing every obsolete device cannot retire an unannounced current health
 test('five historical delivery rows cannot crowd a newly enrolled recipient out of dispatch',async()=>{
  const factory=await load(),db=database();try{let now=NOW,first=true;const calls=[];
   for(const id of ['a1','a2','a3','a4','a5'])await device(db,id);
-  const outbox=factory({DB:db},{now:()=>now,send:async(_db,_owner,_env,_message,_fetch,_auth,delivery)=>{const id=delivery.subscriptionIds[0];calls.push(id);return first?{accepted:0,failed:1,removed:0}:{accepted:1,failed:0,removed:0};}});
+  const outbox=factory({DB:db},{alertGraceMs:0,now:()=>now,send:async(_db,_owner,_env,_message,_fetch,_auth,delivery)=>{const id=delivery.subscriptionIds[0];calls.push(id);return first?{accepted:0,failed:1,removed:0}:{accepted:1,failed:0,removed:0};}});
   await outbox.enqueue({id:'rotation',owner:'owner',kind:'research',payload:{researchId:'report'},createdAt:now,expiresAt:now+3600000});await outbox.dispatch({maxDeliveries:5});
   await db.prepare('DELETE FROM subscriptions').run();now+=1000;await device(db,'z-current');first=false;await outbox.dispatch();
   assert.deepEqual(calls,['a1','a2','a3','a4','a5','z-current']);await outbox.dispatch();assert.equal(calls.length,6);
@@ -121,7 +121,7 @@ test('five historical delivery rows cannot crowd a newly enrolled recipient out 
 test('successful delivery to another device cannot recover a still-failing notification channel',async()=>{
  const factory=await load(),db=database();try{let now=NOW,failed=true;await device(db,'one');await device(db,'two');
   const send=async(_db,_owner,_env,_message,_fetch,_auth,delivery)=>delivery.subscriptionIds[0]==='one'&&failed?{accepted:0,failed:1,removed:0}:{accepted:1,failed:0,removed:0};
-  const outbox=factory({DB:db},{now:()=>now,send}),watchdog=createWatchdog({DB:db},{now:()=>now,push:send});
+  const outbox=factory({DB:db},{alertGraceMs:0,now:()=>now,send}),watchdog=createWatchdog({DB:db},{alertGraceMs:0,now:()=>now,push:send});
   await outbox.enqueue({id:'two-device-failure',owner:'owner',kind:'research',payload:{researchId:'report'},createdAt:now,expiresAt:now+3600000});
   await watchdog.dispatchAlerts();now++;await watchdog.dispatchAlerts();
   assert.equal((await db.prepare("SELECT ok FROM health_observations WHERE component='push' AND subject=''").first()).ok,0);
@@ -136,14 +136,14 @@ test('successful delivery to another device cannot recover a still-failing notif
 test('atomic observation cannot leave an older incident after a newer success',async()=>{
  const db=database();try{let now=NOW,release,entered;const gate=new Promise(resolve=>entered=resolve),original=db.prepare.bind(db);let block=true;
   db.prepare=sql=>{const statement=original(sql);if(block&&sql.includes('INSERT INTO health_incidents')){block=false;const run=statement.run.bind(statement);statement.run=async()=>{entered();await new Promise(resolve=>release=resolve);return run();};}return statement;};
-  const w=createWatchdog({DB:db},{now:()=>now}),old=w.observe({component:'requests',subject:'race',ok:false,code:'REQUEST_FAILED'});await gate;now++;
+  const w=createWatchdog({DB:db},{alertGraceMs:0,now:()=>now}),old=w.observe({component:'requests',subject:'race',ok:false,code:'REQUEST_FAILED'});await gate;now++;
   const success=w.observe({component:'requests',subject:'race',ok:true});await new Promise(resolve=>setImmediate(resolve));release();await Promise.all([old,success]);
   assert.equal((await db.prepare("SELECT ok FROM health_observations WHERE subject='race'").first()).ok,1);
   assert.notEqual((await db.prepare("SELECT resolved_at FROM health_incidents WHERE subject='race'").first())?.resolved_at,null);
  }finally{db.close();}
 });
 test('resolved history cannot prevent a fresh critical incident or hide its diagnostic',async()=>{
- const db=database();try{const w=createWatchdog({DB:db},{now:()=>NOW});
+ const db=database();try{const w=createWatchdog({DB:db},{alertGraceMs:0,now:()=>NOW});
   for(let i=0;i<256;i++)await db.prepare('INSERT INTO health_incidents(id,component,subject,code,first_seen,last_seen,resolved_at,generation,notified_generation) VALUES(?,?,?,?,?,?,?,1,1)').bind(`old${i}`,'requests',String(i),'REQUEST_FAILED',NOW-1,NOW-1,NOW-1).run();
   for(let i=0;i<520;i++)await w.observe({component:'requests',subject:`a${i}`,ok:true});
   await w.observe({component:'requests',subject:'zzz-new',ok:false,code:'REQUEST_FAILED'});
@@ -159,7 +159,7 @@ test('real push preparation plus worst-case monitoring and five devices stays be
   for(let i=0;i<5;i++)await saveSubscription(db,'owner',{endpoint:`https://web.push.apple.com/fixture${i}`,keys:{p256dh:publicKey,auth:Buffer.alloc(16,1).toString('base64url')}},now);
   let pushes=0;const push=(db,owner,env,message,_fetch,auth,delivery)=>sendNotification(db,owner,env,message,async()=>{pushes++;return new Response(null,{status:201});},auth,delivery);
   const clientFactory=()=>{const client={getCalendar:async date=>[{date,open:'09:30',close:'16:00'}],getAccount:async()=>({id:'synthetic',status:'ACTIVE',currency:'USD',trading_blocked:false,account_blocked:false,trade_suspended_by_user:false,short_market_value:'0',cash:'1000'}),getClock:async()=>({timestamp:new Date(now).toISOString(),is_open:true}),getAccountConfiguration:async()=>({max_margin_multiplier:'1',no_shorting:true}),getLatestQuotes:async symbols=>Object.fromEntries(symbols.map(symbol=>[symbol,{bp:100,ap:100.01,t:new Date(now).toISOString()}]))};return Object.fromEntries(Object.entries(client).map(([name,fn])=>[name,async(...args)=>{external++;return fn(...args);}]))};
-  const w=createWatchdog(env,{now:()=>now,clientFactory,push});for(const symbol of ['AAPL','MSFT','GOOG','AMZN'])await w.observe({component:'quotes',subject:`market-data.quote.${symbol}`,ok:false,code:'STALE_QUOTE'});await w.observe({component:'requests',subject:'api.settings',ok:false,code:'REQUEST_FAILED'});
+  const w=createWatchdog(env,{alertGraceMs:0,now:()=>now,clientFactory,push});for(const symbol of ['AAPL','MSFT','GOOG','AMZN'])await w.observe({component:'quotes',subject:`market-data.quote.${symbol}`,ok:false,code:'STALE_QUOTE'});await w.observe({component:'requests',subject:'api.settings',ok:false,code:'REQUEST_FAILED'});
   await db.prepare('INSERT INTO health_monitoring(singleton,started_at) VALUES(1,?)').bind(now-2*86400000).run();
   const prepare=db.prepare.bind(db),batch=db.batch.bind(db),count=()=>{queries++;assert.ok(queries<=50,`D1 invocation exceeded50 queries (${queries})`);};
   db.prepare=sql=>{const statement=prepare(sql);for(const method of ['first','all','run']){const original=statement[method].bind(statement);statement[method]=async()=>{if(!inBatch)count();return original();};}return statement;};
@@ -198,13 +198,13 @@ test('an unsent partial fill cannot retry after the newer terminal result',async
   const item=await store.createPending({order:{symbol:'DEMO',side:'buy',qty:'1',limitPrice:'100',timeInForce:'day'},rationale:'Synthetic.',risk:'Synthetic risk.',sources:[{title:'SEC',url:'https://www.sec.gov/'}]},{now,contextReceiptId:proof.contextReceiptId});await store.decideExplicit(item.id,{decision:'approve',payloadHash:item.payloadHash,reviewerId:'owner',now:++now});
   await db.prepare("UPDATE trade_intents SET state='SUBMITTING',client_order_id='synthetic-order',reserved_cash=100,remaining_qty=1,updated_at=? WHERE id=?").bind(new Date(++now).toISOString(),item.id).run();
   await db.prepare("UPDATE trade_intents SET state='PARTIALLY_FILLED',filled_qty=0.5,reserved_cash=50,remaining_qty=0.5,updated_at=? WHERE id=?").bind(new Date(++now).toISOString(),item.id).run();await device(db,'one');
-  const calls=[],outbox=factory({DB:db},{now:()=>now,send:async(_db,_owner,_env,message)=>{calls.push(message.tradeState);return message.tradeState==='PARTIALLY_FILLED'?{accepted:0,failed:1,removed:0}:{accepted:1,failed:0,removed:0};}});await outbox.dispatch();
+  const calls=[],outbox=factory({DB:db},{alertGraceMs:0,now:()=>now,send:async(_db,_owner,_env,message)=>{calls.push(message.tradeState);return message.tradeState==='PARTIALLY_FILLED'?{accepted:0,failed:1,removed:0}:{accepted:1,failed:0,removed:0};}});await outbox.dispatch();
   await db.prepare("UPDATE trade_intents SET state='FILLED',filled_qty=1,reserved_cash=0,remaining_qty=0,updated_at=? WHERE id=?").bind(new Date(++now).toISOString(),item.id).run();await outbox.dispatch();now+=120000;await outbox.dispatch();assert.deepEqual(calls,['PARTIALLY_FILLED','FILLED']);
  }finally{db.close();}
 });
 
 test('protective coverage health is a finite generic notification and stays unhealthy until confirmed recovery',async()=>{
- const db=database();try{await device(db,'one');let now=NOW;const messages=[],w=createWatchdog({DB:db},{now:()=>now,push:async(_db,_owner,_env,message)=>{messages.push(message);return {accepted:1,failed:0,removed:0};}});
+ const db=database();try{await device(db,'one');let now=NOW;const messages=[],w=createWatchdog({DB:db},{alertGraceMs:0,now:()=>now,push:async(_db,_owner,_env,message)=>{messages.push(message);return {accepted:1,failed:0,removed:0};}});
   await w.observe({component:'protection',ok:false,code:'PROTECTION_UNRESOLVED'});await w.dispatchAlerts();
   const failed=await w.status();assert.equal(failed.healthy,false);assert.ok(failed.observations.some(row=>row.component==='protection'&&row.code==='PROTECTION_UNRESOLVED'&&!row.ok));
   assert.deepEqual(Object.keys(messages[0]).sort(),['healthAlertId','healthComponent','healthState']);assert.equal(messages[0].healthComponent,'protection');
@@ -218,7 +218,7 @@ test('protective coverage health is a finite generic notification and stays unhe
 
 test('protective lifecycle payloads route the child separately and reject private or ambiguous fields',async()=>{
  const db=database();try{const factory=await load(),parent=crypto.randomUUID(),child=crypto.randomUUID(),messages=[];await device(db,'one');
-  const outbox=factory({DB:db},{now:()=>NOW,send:async(_db,_owner,_env,message)=>{messages.push(message);return {accepted:1,failed:0,removed:0};}});
+  const outbox=factory({DB:db},{alertGraceMs:0,now:()=>NOW,send:async(_db,_owner,_env,message)=>{messages.push(message);return {accepted:1,failed:0,removed:0};}});
   for(const state of ['ACKNOWLEDGED','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED']){
    const payload={tradeIntentId:parent,protectionId:child,protectionState:state};
    await outbox.enqueue({id:'synthetic-protection-'+state,owner:'owner',kind:'order',payload,createdAt:NOW,expiresAt:NOW+86400000});
@@ -238,7 +238,7 @@ test('protective SQL lifecycle queues the child fill transactionally and superse
   await db.prepare("INSERT INTO trade_intents(id,owner,account_id,mode,policy_version,payload,payload_hash,created_at,expires_at,approval,approved_at,state,client_order_id,filled_qty,updated_at) VALUES(?,'owner','synthetic','live','v1',?,?,?,?,?,?,'FILLED','synthetic-parent',3,?)")
    .bind(parent,JSON.stringify(payload),hash,at(),new Date(now+1800000).toISOString(),JSON.stringify(approval),at(),at()).run();
   await db.prepare("INSERT INTO trade_protective_orders(id,parent_id,owner,account_id,from_qty,to_qty,qty,symbol,stop_price,client_order_id,state,reserved_qty,created_at,updated_at,last_checked_at) VALUES(?,?,'owner','synthetic',0,3,3,'AAPL','95.00','synthetic-child','CLAIMED',3,?,?,?)").bind(child,parent,at(),at(),at()).run();
-  await device(db,'one');const messages=[],outbox=factory({DB:db},{now:()=>now,send:async(_db,_owner,_env,message)=>{messages.push(message);return message.protectionState==='FILLED'?{accepted:1,failed:0,removed:0}:{accepted:0,failed:1,removed:0};}});
+  await device(db,'one');const messages=[],outbox=factory({DB:db},{alertGraceMs:0,now:()=>now,send:async(_db,_owner,_env,message)=>{messages.push(message);return message.protectionState==='FILLED'?{accepted:1,failed:0,removed:0}:{accepted:0,failed:1,removed:0};}});
   now++;await db.prepare("UPDATE trade_protective_orders SET state='ACKNOWLEDGED',updated_at=?,last_checked_at=? WHERE id=?").bind(at(),at(),child).run();await outbox.dispatch();
   for(const filled of [1,2]){now++;await db.prepare("UPDATE trade_protective_orders SET state='PARTIALLY_FILLED',filled_qty=?,reserved_qty=?,updated_at=?,last_checked_at=? WHERE id=?").bind(filled,3-filled,at(),at(),child).run();}
   const partial=await db.prepare("SELECT completed_at FROM notification_events WHERE id=?").bind('protection:'+child+':PARTIALLY_FILLED').first();assert.ok(partial);assert.equal(partial.completed_at,null,'A quantity update must retain the pending partial-fill alert');
@@ -251,7 +251,7 @@ test('protective SQL lifecycle queues the child fill transactionally and superse
 test('a trade alert names the side, quantity and symbol, and rejects anything else',async()=>{
  const {createNotificationOutbox}=await import('../src/notification-outbox.mjs');
  const db=database();try{
-  const outbox=createNotificationOutbox({DB:db},{now:()=>NOW,send:async()=>({accepted:1,failed:0,removed:0})});
+  const outbox=createNotificationOutbox({DB:db},{alertGraceMs:0,now:()=>NOW,send:async()=>({accepted:1,failed:0,removed:0})});
   const id='3f1d0f2e-1c2b-4a5d-9e8f-0a1b2c3d4e5f';
   const good={tradeIntentId:id,tradeSymbol:'NVDA',tradeSide:'buy',tradeQty:'3'};
   await outbox.enqueue({id:'ok',owner:'owner',kind:'trade',payload:good,createdAt:NOW,expiresAt:NOW+3600000});
@@ -269,7 +269,7 @@ test('health alerts are held on a confirmed non-trading day; the owner\'s own tr
  const {createNotificationOutbox}=await import('../src/notification-outbox.mjs');
  const db=database();try{
   const sent=[];
-  const outbox=createNotificationOutbox({DB:db},{now:()=>NOW,send:async(_d,_o,_e,message)=>{sent.push(message);return {accepted:1,failed:0,removed:0};}});
+  const outbox=createNotificationOutbox({DB:db},{alertGraceMs:0,now:()=>NOW,send:async(_d,_o,_e,message)=>{sent.push(message);return {accepted:1,failed:0,removed:0};}});
   await device(db,'sub');
   // Saturday: the official calendar has a row for the date with no session.
   const date=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(NOW));
@@ -294,7 +294,7 @@ test('watchdog judges broker settings by the owner shorting activation, not cash
   if(activated)await db.prepare('INSERT INTO live_trading_activation(account_id,policy_version,activated_at) VALUES(?,?,?)').bind('synthetic','live-shorting-v1-20261215',new Date(now-60000).toISOString()).run();
   const clientFactory=()=>({getCalendar:async date=>[{date,open:'09:30',close:'16:00'}],getAccount:async()=>({id:'synthetic',status:'ACTIVE',currency:'USD',trading_blocked:false,account_blocked:false,trade_suspended_by_user:false,short_market_value:shortValue,cash:'1000'}),
    getClock:async()=>({timestamp:new Date(now).toISOString(),is_open:false}),getAccountConfiguration:async()=>config,getLatestQuotes:async()=>({})});
-  await createWatchdog(env,{now:()=>now,clientFactory}).runChecks({reconcile:async()=>({intents:[]})});
+  await createWatchdog(env,{alertGraceMs:0,now:()=>now,clientFactory}).runChecks({reconcile:async()=>({intents:[]})});
   const row=async subject=>(await db.prepare("SELECT ok,code FROM health_observations WHERE component='broker' AND subject=?").bind(subject).first());
   return {configuration:await row('configuration'),account:await row('')};
  }finally{db.close();}};

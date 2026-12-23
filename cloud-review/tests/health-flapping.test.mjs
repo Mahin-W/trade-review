@@ -15,7 +15,7 @@ function fixture(){
  db.prepare("INSERT INTO subscriptions(id,owner,endpoint,subscription,created_at) VALUES('d','owner','https://web.push.apple.com/d','{}',?)").bind(NOW).run();
  const env={DB:db,ALPACA_READ_KEY:'k',ALPACA_READ_SECRET:'s',ALPACA_READ_MODE:'live',ALPACA_EXPECTED_ACCOUNT_ID:'a'};
  const push=async(_db,_owner,_env,message)=>{pushes.push(message);return {accepted:1,failed:0,removed:0};};
- const watchdog=()=>createWatchdog(env,{now:()=>state.now,push});
+ const watchdog=()=>createWatchdog(env,{alertGraceMs:0,now:()=>state.now,push});
  const tick=async ok=>{state.now+=180000;await watchdog().observe({component:'requests',subject:'flapper',ok,...(ok?{}:{code:'REQUEST_FAILED'})});await watchdog().dispatchAlerts();};
  const events=()=>db.prepare("SELECT COUNT(*) n FROM notification_events WHERE kind='health'").get?.() ;
  return {db,state,pushes,watchdog,tick,close:()=>db.close()};
@@ -87,7 +87,7 @@ test('each missed research slot is its own incident, so mornings still alert at 
   // Research subjects carry the run key, so a missed slot is never a re-open
   // of yesterday's. The 75-minute Run now window is not spent waiting.
   for(const slot of ['research-20261127T14.start','research-20261130T14.start']){
-   h.state.now+=180000;
+   h.state.now=Date.parse(slot.replace(/^research-(\d{4})(\d\d)(\d\d)T(\d\d).*$/,'$1-$2-$3T$4:00:00Z'))+180000;
    await h.watchdog().observe({component:'research',subject:slot,ok:false,code:'RESEARCH_NOT_STARTED'});
    await h.watchdog().dispatchAlerts();
   }

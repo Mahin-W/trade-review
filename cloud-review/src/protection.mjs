@@ -170,6 +170,7 @@ export function createProtectionCoordinator({db,accountId,owner='owner',broker,n
     SELECT ?,'protection','',?,?,?,? WHERE (?=0 OR EXISTS(SELECT 1 FROM health_incidents WHERE id=?))
     AND EXISTS(SELECT 1 FROM health_observations WHERE component='protection' AND subject='' AND last_attempt=? AND ok=? AND code=?)
     ON CONFLICT(id) DO UPDATE SET code=excluded.code,last_seen=excluded.last_seen,resolved_at=excluded.resolved_at,
+    first_seen=CASE WHEN resolved_at IS NOT NULL AND excluded.resolved_at IS NULL THEN excluded.first_seen ELSE first_seen END,
     generation=generation+CASE WHEN (resolved_at IS NULL)!=(excluded.resolved_at IS NULL) THEN 1 ELSE 0 END
     WHERE last_seen<=excluded.last_seen`).bind(INCIDENT_ID,code,at,at,healthy?at:null,healthy?1:0,INCIDENT_ID,at,healthy?1:0,code)
   ]);

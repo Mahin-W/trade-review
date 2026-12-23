@@ -958,3 +958,7 @@ runs ended with fewer than four loaded sources.
 
 The server does not reject a report with fewer than four sources: the research
 has already been paid for, so it is stored and labeled instead.
+
+## Health alerts wait 25 minutes (2026-12-23)
+
+No health push is sent until a problem has lasted `HEALTH_ALERT_GRACE_MINUTES` (25, in `src/health-grace.mjs`). A research slot is judged from the slot itself, or from the start of a run that is still working; everything else from when it first failed. A problem that resolves sooner sends nothing. Until then the status response marks it `pending`, the app shows “Checking…”, and it does not count against `healthy`. `ops/backup-monitor.mjs` applies the same wait when it cannot reach the service, which takes effect when the backup monitor is reinstalled. The buy gate and other safety checks still act on the first failure.
