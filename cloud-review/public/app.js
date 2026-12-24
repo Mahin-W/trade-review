@@ -33,6 +33,18 @@ let expandedChartMount=null,expandedChartGeneration=0;
 state.portfolioHistoryCache={};state.portfolioHistoryEpoch=0;
 // Which index proxies are overlaid. SPY only by default so the chart stays legible.
 state.benchmarksOn={SPY:true,QQQ:false,DIA:false,IWM:false};
+// The holding chart's two independent layers, remembered on this device. SPY
+// starts off so the axis reads in dollars against what was paid.
+const chartToggleKey='trade-review-holding-chart';
+function savedChartToggles(){try{const saved=JSON.parse(localStorage.getItem(chartToggleKey));return {priceChange:saved?.priceChange!==false,spy:saved?.spy===true};}catch{return {priceChange:true,spy:false};}}
+state.savedToggles=null;state.holdingOpened={};state.holdingExtreme=null;
+function chartToggles(){return state.savedToggles??=savedChartToggles();}
+function flipChartToggle(name){
+  state.savedToggles={...chartToggles(),[name]:!chartToggles()[name]};
+  try{localStorage.setItem(chartToggleKey,JSON.stringify(state.savedToggles));}catch{/* The choice still applies to this visit. */}
+  // The stand-in chart depends on the layers too, so it is rebuilt with them.
+  expandedChartHostKey='';renderPosition();void syncExpandedChart();
+}
 // Which single index the period comparison metric is measured against.
 state.compareIndex='SPY';
 let connectivityGeneration=0;
@@ -194,7 +206,7 @@ function clearPrivateState() {
   state.researchUpdatedAt = null;
   state.broker = null;
   state.brokerError = '';
-  state.expandedHolding=null;state.holdingDetails={};state.holdingViews={};state.holdingSearch='';state.holdingHistoryCache={};
+  state.expandedHolding=null;state.holdingDetails={};state.holdingViews={};state.holdingOpened={};state.holdingExtreme=null;state.holdingSearch='';state.holdingHistoryCache={};
   clearPortfolioHistory();
   state.intents = [];
   state.quotes = null;
@@ -647,16 +659,72 @@ function validHoldingHistory(value,range,symbols){
   }
   return true;
 }
-function makeHoldingChart(row,large=false){
+// What the holding chart draws besides price. The purchase reference is the
+// worst-priced lot still in the holding (dearest buy, cheapest short sale), not
+// the average, and the average stands in only when fills cannot say. Anything
+// missing stays null, and whatever depends on it is simply left out.
+function holdingOverlayFor(position){
+  if(!position||!chartToggles().priceChange)return null;
+  const number=value=>value===null||value===undefined||value===''||!Number.isFinite(Number(value))?null:Number(value);
+  const opened=state.holdingOpened[position.symbol],data=opened?.data;
+  const lot=data?.openedAt&&number(data.lotPrice)>0?number(data.lotPrice):null;
+  const side=position.side==='short'?'short':'long',entry=lot??number(position.avgEntryPrice),current=number(position.currentPrice),qty=number(position.qty);
+  const known=entry>0&&current>0&&qty!==null;
+  return {side,entry,current,
+    pl:known?(current-entry)*qty:null,plPercent:known?(current/entry-1)*(side==='short'?-100:100):null,
+    // undefined while loading, null when no lot could be determined.
+    openedAt:lot!==null?data.openedAt:opened&&(!opened.loading||data)?null:undefined,since:lot!==null?data.since??null:null};
+}
+const holdingOpenedTTL=300000;
+function validHoldingOpened(value,symbol){
+  return Boolean(value)&&value.symbol===symbol&&value.canExecute===false&&(value.openedAt===null||validTimestamp(value.openedAt));
+}
+async function loadHoldingOpened(symbol){
+  const position=state.broker?.positions?.find(row=>row.symbol===symbol);
+  if(!position||!state.auth?.authenticated||!state.ready||state.offline)return;
+  const old=state.holdingOpened[symbol];
+  if(old&&old.qty===position.qty&&(old.loading||Date.now()-old.requestedAt<holdingOpenedTTL))return;
+  // A changed quantity may be a different position; do not carry its date over.
+  const generation=connectivityGeneration,entry={loading:true,requestedAt:Date.now(),qty:position.qty,data:old?.qty===position.qty?old.data:null};
+  state.holdingOpened[symbol]=entry;
+  try{
+    const data=await api(`/api/holdings/${encodeURIComponent(symbol)}/opened`);
+    if(validHoldingOpened(data,symbol))entry.data=data;
+  }catch{/* The chart still draws; it just has no purchase date. */}
+  entry.loading=false;
+  if(state.holdingOpened[symbol]===entry&&generation===connectivityGeneration&&state.expandedHolding===symbol&&state.auth?.authenticated)void syncExpandedChart();
+}
+// Purchase and current price for the SVG fallback, pinned to the edge when the
+// level is outside what was observed.
+function holdingLevels(svg,holding,{width,height,pad,low,high,yAt}){
+  const add=(tag,attributes,text)=>{const node=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [key,value] of Object.entries(attributes))node.setAttribute(key,String(value));if(text!==undefined)node.textContent=text;svg.append(node);};
+  const move=holding.pl??(holding.entry!==null&&holding.current!==null?(holding.current-holding.entry)*(holding.side==='short'?-1:1):0);
+  const levels=[['entry',holding.entry,'#9ba5b4','#3a4352','#f2f4f7'],['now',holding.current,move<0?'#ff9478':'#4ade9b',move<0?'#ff9478':'#4ade9b','#101318']]
+    .filter(([,value])=>value!==null&&value>0).map(([kind,value,stroke,fill,ink])=>{
+      const off=value<low||value>high,y=value>high?pad:value<low?height-pad:yAt(value);
+      add('line',{class:`holding-${kind}-line`,x1:0,x2:width,y1:y,y2:y,stroke,'stroke-width':2,...(kind==='entry'?{'stroke-dasharray':off?'3 9':'9 6'}:off?{'stroke-dasharray':'3 9'}:{})});
+      return {kind,value,fill,ink,y:Math.max(14,Math.min(height-14,y))};
+    });
+  if(levels.length===2&&Math.abs(levels[0].y-levels[1].y)<30){
+    const [upper,lower]=levels[0].y<=levels[1].y?levels:[levels[1],levels[0]];
+    const top=Math.max(14,Math.min((upper.y+lower.y)/2-15,height-44));upper.y=top;lower.y=top+30;
+  }
+  for(const tag of levels){
+    add('rect',{x:width+2,y:tag.y-13,width:104,height:26,rx:5,fill:tag.fill});
+    add('text',{class:`holding-tag holding-tag-${tag.kind}`,x:width+54,y:tag.y+7,fill:tag.ink,'font-size':20,'font-weight':700,'text-anchor':'middle'},`$${tag.value.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})}`);
+  }
+}
+function makeHoldingChart(row,large=false,holding=null){
   if(!row||row.status==='unavailable'||row.points.length<2)return element('span','holding-chart-unavailable','—');
-  const width=large?640:140,height=large?220:48,pad=large?10:3,points=row.points;
+  const axis=large&&holding&&(holding.entry!==null||holding.current!==null)?108:0;
+  const width=(large?640:140)-axis,height=large?220:48,pad=large?10:3,points=row.points;
   const low=Math.min(...points.map(p=>p.price)),high=Math.max(...points.map(p=>p.price)),span=high-low;
-  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox',`0 0 ${width} ${height}`);
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox',`0 0 ${width+axis} ${height}`);
   svg.setAttribute('class',`${large?'holding-chart-large':'holding-sparkline'} ${changeClass(row.priceChangePercent)}`);svg.setAttribute('role','img');
   svg.setAttribute('aria-label',`${row.symbol} ${state.holdingRange} observed stock-price history${row.status==='partial'?' · Partial coverage':''}`);
   // Same rule as the account chart: even index spacing and one line per
   // session, so overnight gaps are breaks rather than long straight segments.
-  const last=points.length-1,xAt=index=>pad+(last?index/last:0.5)*(width-pad*2);
+  const last=points.length-1,xAt=index=>pad+(last?index/last:0.5)*(width-pad-(large?0:pad));
   const yAt=price=>span?height-pad-(price-low)/span*(height-pad*2):height/2;
   for(const segment of sessionSegments(points,intradayFrame(holdingHistoryEntry()?.data?.window?.timeframe))){
     if(segment.length<2)continue;
@@ -664,6 +732,7 @@ function makeHoldingChart(row,large=false){
     line.setAttribute('points',segment.map(s=>`${xAt(s.index).toFixed(2)},${yAt(s.point.price).toFixed(2)}`).join(' '));
     line.setAttribute('fill','none');line.setAttribute('stroke','currentColor');line.setAttribute('stroke-width',large?'2':'1.8');line.setAttribute('vector-effect','non-scaling-stroke');svg.append(line);
   }
+  if(axis)holdingLevels(svg,holding,{width,height,pad,low,high,yAt});
   return svg;
 }
 function chooseHoldingRange(range){if(!holdingRanges.includes(range))return;state.holdingRange=range;repaintHistoryViews();void loadHoldingHistory();void loadPortfolioHistory();}
@@ -738,6 +807,10 @@ async function loadHoldingHistory(){
     if(state.auth?.authenticated&&generation===connectivityGeneration&&key===holdingHistoryKey())repaintHistoryViews();
   }
 }
+function spyOverlay(){
+  const row=holdingHistoryEntry()?.data?.benchmarks?.find(r=>r.symbol==='SPY');
+  return row&&row.status!=='unavailable'&&row.points.length>=2?[{symbol:'SPY',label:benchmarkCatalogue[0].label,color:benchmarkCatalogue[0].color,points:row.points}]:[];
+}
 function disposeExpandedChart({resetHost=false}={}){
   expandedChartGeneration++;
   const mounted=expandedChartMount;expandedChartMount=null;
@@ -748,17 +821,22 @@ async function syncExpandedChart(){
   const symbol=state.expandedHolding,view=state.holdingViews[symbol],row=holdingHistoryRow(symbol),host=view?.chartHost;
   if(!state.auth?.authenticated||state.activeTab!=='position'||document.visibilityState!=='visible'||state.offline||!host?.isConnected||view.body.hidden||!row||row.status==='unavailable'||row.points.length<2){disposeExpandedChart();return;}
   // Changing the overlay selection must remount, so it is part of the identity.
-  const overlays=activeBenchmarks().map(b=>({symbol:b.symbol,label:b.label,color:b.color,points:b.row.points}));
-  const overlayKey=overlays.map(b=>b.symbol).join(',');
-  if(expandedChartMount?.host===host&&expandedChartMount.row===row&&expandedChartMount.overlayKey===overlayKey)return;
+  const overlays=chartToggles().spy?spyOverlay():[];
+  const overlayKey=`${overlays.map(b=>b.symbol).join(',')}|${chartToggles().priceChange}`;
+  const position=()=>state.broker?.positions?.find(p=>p.symbol===symbol);
+  // Price marks and the purchase date move without new bars, so they are pushed
+  // into the mounted chart instead of rebuilding it and losing zoom and pan.
+  if(expandedChartMount?.host===host&&expandedChartMount.row===row&&expandedChartMount.overlayKey===overlayKey){expandedChartMount.controller?.update?.(holdingOverlayFor(position()));return;}
   disposeExpandedChart();const generation=expandedChartGeneration,range=state.holdingRange,mounted={host,row,overlayKey,controller:null};expandedChartMount=mounted;
   const isCurrent=()=>expandedChartMount===mounted&&generation===expandedChartGeneration&&state.auth?.authenticated&&state.expandedHolding===symbol&&state.activeTab==='position'&&document.visibilityState==='visible'&&!state.offline&&state.holdingRange===range&&host.isConnected&&!view.body.hidden;
   try{
     const module=await import('./expanded-chart.js');if(!isCurrent())return;
-    const controller=await module.mountExpandedChart(host,{row,range,type:state.chartStyle==='candles'?'candles':'line',benchmarks:overlays,onTypeChange:type=>{if(isCurrent())state.chartStyle=type==='candles'?'candles':'line';},isCurrent});
-    if(!isCurrent()){controller?.dispose();return;}mounted.controller=controller;
+    const extremeKey=`${symbol}|${range}`;
+    const controller=await module.mountExpandedChart(host,{row,range,type:state.chartStyle==='candles'?'candles':'line',benchmarks:overlays,onTypeChange:type=>{if(isCurrent())state.chartStyle=type==='candles'?'candles':'line';},isCurrent,
+      holding:holdingOverlayFor(position()),selected:state.holdingExtreme?.key===extremeKey?state.holdingExtreme.kind:null,onSelect:kind=>{state.holdingExtreme=kind?{key:extremeKey,kind}:null;}});
+    if(!isCurrent()){controller?.dispose();return;}mounted.controller=controller;controller?.update?.(holdingOverlayFor(position()));
   }catch{
-    if(isCurrent()){host.replaceChildren(makeHoldingChart(row,true),element('p','tiny-note','Interactive chart unavailable. The observed price line remains visible.'));}
+    if(isCurrent()){host.replaceChildren(makeHoldingChart(row,true,holdingOverlayFor(position())),element('p','tiny-note','Interactive chart unavailable. The observed price line remains visible.'));}
   }
 }
 // The chart host persists across repaints of the same symbol and range. It
@@ -767,25 +845,32 @@ async function syncExpandedChart(){
 // refresh, which discarded the owner's zoom and pan twice a minute while they
 // were reading a position.
 let expandedChartHostNode=null,expandedChartHostKey='';
-function expandedChartHost(symbol,row){
+function expandedChartHost(symbol,row,holding=null){
   const key=`${symbol}|${state.holdingRange}`;
   if(expandedChartHostKey!==key||!expandedChartHostNode){
     expandedChartHostKey=key;
     expandedChartHostNode=element('div','expanded-chart-host');
-    expandedChartHostNode.append(makeHoldingChart(row,true));
+    expandedChartHostNode.append(makeHoldingChart(row,true,holding));
   }
   return expandedChartHostNode;
 }
 function renderExpandedHoldingChart(body,position){
   const section=element('section','holding-chart-section'),controls=element('div','holding-range-controls');controls.setAttribute('aria-label','Portfolio and stock history range');
   for(const range of holdingRanges){const button=element('button','',range);button.type='button';button.setAttribute('aria-pressed',String(range===state.holdingRange));button.disabled=Boolean(state.offline||!state.ready);button.addEventListener('click',()=>chooseHoldingRange(range));controls.append(button);}
-  const row=holdingHistoryRow(position.symbol),entry=holdingHistoryEntry(),host=expandedChartHost(position.symbol,row);
+  const row=holdingHistoryRow(position.symbol),entry=holdingHistoryEntry(),host=expandedChartHost(position.symbol,row,holdingOverlayFor(position));
   if(state.holdingViews[position.symbol])state.holdingViews[position.symbol].chartHost=host;
   section.append(controls,host);
+  const toggles=element('div','holding-chart-toggles');toggles.setAttribute('role','group');toggles.setAttribute('aria-label','Chart layers');
+  for(const [name,label] of [['priceChange','Price change'],['spy','SPY']]){
+    const button=element('button','',label);button.type='button';button.dataset.chartToggle=name;
+    button.setAttribute('aria-pressed',String(chartToggles()[name]));
+    button.addEventListener('click',()=>flipChartToggle(name));toggles.append(button);
+  }
+  section.append(toggles);
   section.append(element('p',`holding-period-detail ${changeClass(row?.priceChangePercent)}`,`${state.holdingRange} price ${row?.priceChangePercent==null?'—':percent(row.priceChangePercent)}${row?.status==='partial'?' · Partial coverage':''}`));
   section.append(element('p','tiny-note',row?.asOf?`Observed ${readableTime(row.firstObservedAt)} → ${readableTime(row.asOf)} (bar start times). ${holdingFrames[state.holdingRange]} bars · Complete bars only. ${entry?.data?.window.regularSessionOnly?'Regular-session bars. ':''}IEX split/spin-off-adjusted closes; gaps may exist. Movement is first-to-last observed price, not your profit.${entry?.error||state.offline||Date.now()-(entry?.requestedAt??0)>holdingHistoryTTL?' Saved history may be stale.':''}`:'Price history is unavailable for this range. No performance value is inferred.'));
   body.append(section);
-  if(state.expandedHolding===position.symbol)void Promise.resolve().then(syncExpandedChart);
+  if(state.expandedHolding===position.symbol)void Promise.resolve().then(()=>{if(chartToggles().priceChange)void loadHoldingOpened(position.symbol);return syncExpandedChart();});
 }
 const portfolioHistoryTTL=60000;
 const portfolioFrames=PORTFOLIO_FRAMES;

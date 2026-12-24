@@ -419,6 +419,21 @@ Real Alpaca IEX bar closes supply the stock-price charts within those same trail
 
 Only the expanded holding view uses the locally bundled TradingView Lightweight Charts library: a dark chart with **Line / Candles**, a New York time axis, a price axis, optional volume pane, crosshair OHLC/volume inspection, touch/desktop zoom and pan, reset, and keyboard point inspection. The compact holdings sparklines remain unchanged. Candles require actual returned OHLC observations; missing bars are not invented, and missing volume is not zero. Fewer than two valid OHLC observations disables candles while preserving an available line chart. The library loads only for the expanded view, uses no TradingView market-data request, and is disposed when the view closes or changes. Required attribution and licenses are available at [Chart attribution](public/chart-attribution.html).
 
+### What the holding chart overlays
+
+Two independent buttons under the holding chart, **Price change** (on by default) and **SPY** (off by default), are remembered on the device. All four combinations work, in line and candle mode, on every range.
+
+**Price change** draws:
+
+- **Purchase line** (dashed grey), starting at the buy. The purchase price is deliberately pessimistic: the highest-priced buy fill among those that make up the current holding (since the position was last flat), or the lowest-priced short sale for a short. It is not the average entry price. The card figures above the chart stay as Alpaca reports them, so the badge and the header can differ.
+- **Now line** and two price tags on the right axis. The line, tags, badge and tint are green in profit and red in loss, for shorts too.
+- **Tint** between the price and the purchase price from the buy onward, a **gain badge** (dollars on the held quantity and percent against the purchase price), and a **buy-date line** with a `Bought`/`Shorted` tag. A date before the visible range shows as an edge tag.
+- **H** and **L** markers for the highest and lowest price since that buy (wicks for candles, closes for the line). Tap one to read the date and distance under the chart; tap again to hide it.
+
+With SPY on as well, the chart uses the percent scale and the dollar levels are placed with the same base as the price series. A level outside the price range is pinned to the edge with a sparser dash.
+
+The lot comes from `GET /api/holdings/{symbol}/opened`, which reads Alpaca fill activities (at most 1,000 fills) and bars, with no D1 reads and no writes to Alpaca. If the fills cannot account for the quantity held (older history, or a share split), the average entry price is used, no buy-date line is drawn, and the tint and markers cover the whole chart. The fallback drawing used when the chart library cannot load shows only the two lines and their tags.
+
 Expanded holdings also show per-share prices, bounded dividend activity, related news and recent saved evaluations. Dividend history queries at most 200 DIV activities across a 365-day **activity-creation** window, filters the requested symbol and excludes explicitly pending or canceled records. It is not lifetime dividend income or future yield. News excludes the latest 15 minutes and may be delayed longer. Recent evaluations show a dated private portfolio snapshot and up to five saved Claude proposals; the app does not invent a stored reason for every hold decision. Sell refreshes current available shares into a manual ticket; it neither chooses a limit nor sends an order.
 
 ## Approval, risk and transition limits

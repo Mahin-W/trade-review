@@ -61,6 +61,10 @@ const readPrivateHoldingHistory=async(env,scope,options)=>{
   const {readHoldingHistory}=await import('./holding-history.mjs');
   return readHoldingHistory(env,scope,options);
 };
+const readPrivateHoldingOpened=async(env,scope,options)=>{
+  const {readHoldingOpened}=await import('./holding-opened.mjs');
+  return readHoldingOpened(env,scope,options);
+};
 const readPrivatePortfolioHistory=async(env,scope,options)=>{
   const {readPortfolioHistory}=await import('./portfolio-history.mjs');
   return readPortfolioHistory(env,scope,options);
@@ -79,7 +83,7 @@ async function authorizeMonitor(request,env){
   if(difference)throw new ReviewError(401,'The monitor credential is invalid.');
   if(request.headers.has('Origin'))throw new ReviewError(403,'The monitor endpoint is server-only.');
 }
-export function createHandler({authorize=authenticate,now=Date.now,push=sendNotification,brokerStatus=readBrokerStatus,tradingFactory=liveTradingFactory,watchdogFactory=createWatchdog,portfolioReviewReader=readPrivatePortfolioReview,holdingDetailsReader=readPrivateHoldingDetails,holdingHistoryReader=readPrivateHoldingHistory,portfolioHistoryReader=readPrivatePortfolioHistory,ownerQuoteReader=readOwnerQuotes} = {}) {
+export function createHandler({authorize=authenticate,now=Date.now,push=sendNotification,brokerStatus=readBrokerStatus,tradingFactory=liveTradingFactory,watchdogFactory=createWatchdog,portfolioReviewReader=readPrivatePortfolioReview,holdingDetailsReader=readPrivateHoldingDetails,holdingHistoryReader=readPrivateHoldingHistory,holdingOpenedReader=readPrivateHoldingOpened,portfolioHistoryReader=readPrivatePortfolioHistory,ownerQuoteReader=readOwnerQuotes} = {}) {
   const watchdog=env=>watchdogFactory(env,{now,push});
   // Telemetry must never turn a durable trade result into an apparent failure.
   const observe=async(env,value)=>{try{await watchdog(env).observe(value);}catch{}};
@@ -179,6 +183,13 @@ export function createHandler({authorize=authenticate,now=Date.now,push=sendNoti
         if([...url.searchParams.keys()].join(',')!=='range'||!HISTORY_RANGES.includes(url.searchParams.get('range')))throw new ReviewError(400,'Choose one supported price-history range.');
         const result=await holdingHistoryReader(env,{owner:user.id,range:url.searchParams.get('range')},{now});
         await observe(env,{component:'requests',subject:'api.holdings',ok:true});return json(result);
+      }
+      const holdingOpened=url.pathname.match(/^\/api\/holdings\/([A-Z][A-Z0-9.-]{0,14})\/opened$/);
+      if(holdingOpened){
+        method(request,'GET');if(user.id!=='owner')throw new ReviewError(403,'Owner access is required.');
+        const result=await holdingOpenedReader(env,{symbol:holdingOpened[1],owner:user.id},{now});
+        await observe(env,{component:'requests',subject:'api.holdings',ok:true});
+        return json(result);
       }
       const holdingDetails=url.pathname.match(/^\/api\/holdings\/([A-Z][A-Z0-9.-]{0,14})\/details$/);
       if(holdingDetails){

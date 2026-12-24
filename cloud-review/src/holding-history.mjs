@@ -27,14 +27,14 @@ const invalid=()=>{throw new HistoryError('INVALID_RESPONSE');};
 const check=condition=>{if(!condition)invalid();};
 const formatter=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
 const eastern=at=>Object.fromEntries(formatter.formatToParts(at).filter(p=>p.type!=='literal').map(p=>[p.type,p.value]));
-const dateOf=at=>{const p=eastern(at);return`${p.year}-${p.month}-${p.day}`;};
-const addDays=(date,days)=>iso(Date.parse(date+'T12:00:00Z')+days*DAY).slice(0,10);
+export const dateOf=at=>{const p=eastern(at);return`${p.year}-${p.month}-${p.day}`;};
+export const addDays=(date,days)=>iso(Date.parse(date+'T12:00:00Z')+days*DAY).slice(0,10);
 function addMonths(date,months){
  const [year,month,day]=date.split('-').map(Number),target=new Date(Date.UTC(year,month-1+months,1));
  const last=new Date(Date.UTC(target.getUTCFullYear(),target.getUTCMonth()+1,0)).getUTCDate();
  return `${target.getUTCFullYear()}-${String(target.getUTCMonth()+1).padStart(2,'0')}-${String(Math.min(day,last)).padStart(2,'0')}`;
 }
-function localTime(date,time='00:00'){
+export function localTime(date,time='00:00'){
  const target=Date.parse(`${date}T${time}:00Z`);let at=target+5*3600000;
  for(let i=0;i<2;i++){const p=eastern(at);at+=target-Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}Z`);}return at;
 }
@@ -48,8 +48,8 @@ async function boundedJSON(response,signal){
   try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));}catch{invalid();}
  }finally{signal.removeEventListener('abort',cancel);reader.releaseLock();}
 }
-function transport(env,fetchImpl,timeoutMs,deadline){
- const routes=new Set(['https://api.alpaca.markets/v2/account','https://api.alpaca.markets/v2/positions','https://api.alpaca.markets/v2/calendar','https://data.alpaca.markets/v2/stocks/bars']);
+export function transport(env,fetchImpl,timeoutMs,deadline){
+ const routes=new Set(['https://api.alpaca.markets/v2/account','https://api.alpaca.markets/v2/positions','https://api.alpaca.markets/v2/calendar','https://data.alpaca.markets/v2/stocks/bars','https://api.alpaca.markets/v2/account/activities/FILL']);
  return async(base,params={})=>{
   check(routes.has(base));const remaining=Math.min(timeoutMs,Math.floor(deadline-performance.now()));if(remaining<1)throw new HistoryError('TIMEOUT');
   const url=new URL(base);url.search=new URLSearchParams(params).toString();const controller=new AbortController();let timer;
