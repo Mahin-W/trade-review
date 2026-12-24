@@ -421,18 +421,19 @@ Only the expanded holding view uses the locally bundled TradingView Lightweight 
 
 ### What the holding chart overlays
 
-Two independent buttons under the holding chart, **Price change** (on by default) and **SPY** (off by default), are remembered on the device. All four combinations work, in line and candle mode, on every range.
+Three independent buttons under the holding chart, **Price change** (on by default), **SPY** (off) and **Volume** (on), are remembered on the device. They work in any combination, in line and candle mode, on every range. Hiding volume gives its space to the price.
 
-**Price change** draws:
+**Price change** draws, in price per share:
 
-- **Purchase line** (dashed grey), starting at the buy. The purchase price is deliberately pessimistic: the highest-priced buy fill among those that make up the current holding (since the position was last flat), or the lowest-priced short sale for a short. It is not the average entry price. The card figures above the chart stay as Alpaca reports them, so the badge and the header can differ.
-- **Now line** and two price tags on the right axis. The line, tags, badge and tint are green in profit and red in loss, for shorts too.
-- **Tint** between the price and the purchase price from the buy onward, a **gain badge** (dollars on the held quantity and percent against the purchase price), and a **buy-date line** with a `Bought`/`Shorted` tag. A date before the visible range shows as an edge tag.
-- **H** and **L** markers for the highest and lowest price since that buy (wicks for candles, closes for the line). Tap one to read the date and distance under the chart; tap again to hide it.
+- **One dashed line per buy lot.** A lot is one trading day's buys still held, at their quantity-weighted price; sells are applied first in, first out. Short positions use their short sales. Each line starts at the lot's date and is green if that lot is up, red if it is down (inverted for shorts). A numbered point marks each lot, in date order. With more than six lots, the six largest by shares are drawn.
+- **Now line** and tags on the right axis: each lot's price with its own percentage change, and the current price marked `now`. Tags are spread so they do not overlap.
+- **Gain badge:** the combined unrealized dollars over all lots, with no percentage.
+- **Buy-date line** with a `Bought`/`Shorted` tag at the first lot, and a **tint** from there between the price and the highest-priced lot (the lowest for a short), the worst case.
+- **H** and **L** markers for the highest and lowest price since the first lot (wicks for candles, closes for the line). Tap one to read the date and distance under the chart; tap again to hide it.
 
-With SPY on as well, the chart uses the percent scale and the dollar levels are placed with the same base as the price series. A level outside the price range is pinned to the edge with a sparser dash.
+With SPY on as well, the chart uses the percent scale and the lot levels are placed with the same base as the price series. A level outside the price range is pinned to the edge with a sparser dash.
 
-The lot comes from `GET /api/holdings/{symbol}/opened`, which reads Alpaca fill activities (at most 1,000 fills) and bars, with no D1 reads and no writes to Alpaca. If the fills cannot account for the quantity held (older history, or a share split), the average entry price is used, no buy-date line is drawn, and the tint and markers cover the whole chart. The fallback drawing used when the chart library cannot load shows only the two lines and their tags.
+The lots come from `GET /api/holdings/{symbol}/opened`, which reads Alpaca fill activities (at most 1,000 fills) and bars, with no D1 reads and no writes to Alpaca. If the fills cannot account for the quantity held (older history, or a share split), a single lot at the average entry price is shown with no date, no buy-date line is drawn, and the tint and markers cover the whole chart. The fallback drawing used when the chart library cannot load shows only the lot lines, the now line and price tags.
 
 Expanded holdings also show per-share prices, bounded dividend activity, related news and recent saved evaluations. Dividend history queries at most 200 DIV activities across a 365-day **activity-creation** window, filters the requested symbol and excludes explicitly pending or canceled records. It is not lifetime dividend income or future yield. News excludes the latest 15 minutes and may be delayed longer. Recent evaluations show a dated private portfolio snapshot and up to five saved Claude proposals; the app does not invent a stored reason for every hold decision. Sell refreshes current available shares into a manual ticket; it neither chooses a limit nor sends an order.
 

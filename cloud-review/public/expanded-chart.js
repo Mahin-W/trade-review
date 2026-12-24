@@ -82,9 +82,18 @@ export function holdingTone(holding){
  return move>0?PNL.up:move<0?PNL.down:PNL.muted;
 }
 export function gainText(holding){
- const {pl,plPercent}=holding;
- if(!finite(pl)||!finite(plPercent))return null;
- return `${signed(pl,'$'+Math.abs(pl).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}))} · ${signedPercent(plPercent)}`;
+ const {pl}=holding;
+ return finite(pl)?signed(pl,'$'+Math.abs(pl).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})):null;
+}
+// A lot's own result at the current price; inverted for a short.
+export function lotChange(lot,holding){
+ return price(holding.current)&&price(lot.price)?(holding.current/lot.price-1)*(holding.side==='short'?-100:100):null;
+}
+// At most six lots are drawn, the largest by shares, numbered in date order.
+export function shownLots(lots){
+ const valid=(lots??[]).filter(lot=>price(lot?.price));
+ const largest=new Set([...valid].sort((a,b)=>(b.qty??0)-(a.qty??0)).slice(0,6));
+ return valid.filter(lot=>largest.has(lot));
 }
 // Index of the bar whose period holds a moment; -1 when it predates every bar.
 function barAt(times,seconds){
@@ -122,16 +131,16 @@ export function sinceExtremes(observations,holding,mode,intraday){
 export function extremeText(kind,found,holding,range){
  const verb=holding.side==='short'?'shorted':'bought';
  const parts=[`${kind==='high'?'Highest':'Lowest'} ${holding.openedAt?`since you ${verb}`:'on this chart'}: ${tagPrice(found.price)} on ${holdingDate(found.at,range)}`];
- if(price(holding.entry))parts.push(`${signedPercent((found.price/holding.entry-1)*100)} vs purchase`);
  if(price(holding.current))parts.push(`now ${signedPercent((holding.current/found.price-1)*100)} from it`);
  return parts.join(' · ');
 }
-// Keep two tag centres apart and inside the pane.
-export function spreadTags(a,b,gap,lo,hi){
- const clamp=v=>Math.max(lo,Math.min(hi,v));a=clamp(a);b=clamp(b);
- if(Math.abs(a-b)>=gap)return [a,b];
- const first=a<=b,top=Math.max(lo,Math.min(clamp((a+b)/2-gap/2),hi-gap));
- return first?[top,top+gap]:[top+gap,top];
+// Keep tag centres apart and inside the pane, moving each as little as it can.
+export function spreadTags(positions,gap,lo,hi){
+ const order=positions.map((at,index)=>({at:Math.max(lo,Math.min(hi,at)),index})).sort((a,b)=>a.at-b.at||a.index-b.index);
+ const step=Math.min(gap,(hi-lo)/Math.max(1,order.length-1));
+ let floor=lo;for(const item of order){item.at=Math.max(item.at,floor);floor=item.at+step;}
+ let ceiling=hi;for(let i=order.length-1;i>=0;i--){order[i].at=Math.min(order[i].at,ceiling);ceiling=order[i].at-step;}
+ const out=[];for(const item of order)out[item.index]=item.at;return out;
 }
 const overlaps=(a,b)=>a.x<b.x+b.w&&b.x<a.x+a.w&&a.y<b.y+b.h&&b.y<a.y+a.h;
 
@@ -153,17 +162,17 @@ function holdingOverlay({doc,chart,library,wrap,info,data,range,symbol,series,mo
   buttons[kind]=button;
  }
  wrap.append(under,over,buttons.high,buttons.low);
+ const toneOf=move=>move>0?PNL.up:move<0?PNL.down:PNL.muted;
  const tagLayout=()=>{
   const height=chart.paneSize(0).height,tags=[];
-  for(const [kind,value,fill,ink]of [['entry',holding.entry,'#3a4352','#f2f4f7'],['now',holding.current,holdingTone(holding),PNL.background]]){
-   const at=price(value)?series().priceToCoordinate(value):null;
-   if(at!==null)tags.push({kind,value,fill,ink,at:Math.max(9,Math.min(height-9,at))});
-  }
-  if(tags.length===2)[tags[0].at,tags[1].at]=spreadTags(tags[0].at,tags[1].at,19,9,height-9);
-  return tags;
+  const add=(kind,value,note,colour)=>{const at=price(value)?series().priceToCoordinate(value):null;if(at!==null)tags.push({kind,value,note,colour,at});};
+  for(const lot of shownLots(holding.lots)){const change=lotChange(lot,holding);add('entry',lot.price,change===null?'':signedPercent(change),toneOf(change??0));}
+  add('now',holding.current,'now',holdingTone(holding));
+  const placed=spreadTags(tags.map(tag=>tag.at),30,15,height-15);
+  return tags.map((tag,i)=>({...tag,at:placed[i]}));
  };
  // An axis label that would sit under a tag is left blank, not half covered.
- const hidden=value=>{const at=value===null?null:series().priceToCoordinate(value);return at!==null&&tagLayout().some(tag=>Math.abs(tag.at-at)<15);};
+ const hidden=value=>{const at=value===null?null:series().priceToCoordinate(value);return at!==null&&tagLayout().some(tag=>Math.abs(tag.at-at)<20);};
  const priceFormatter=value=>value.toFixed(2);
  for(const item of series.all)item.applyOptions({priceFormat:{type:'custom',minMove:.01,formatter:priceFormatter,tickmarksFormatter:values=>values.map(value=>hidden(value)?'':priceFormatter(value))}});
  // On a percent scale a label stands for a price relative to the first bar in view.
@@ -182,7 +191,11 @@ function holdingOverlay({doc,chart,library,wrap,info,data,range,symbol,series,mo
   const openedX=openedIndex>=0?x(times[openedIndex]):null,beforeView=opened&&(openedIndex<0||openedX===null||openedX<-1.5);
   const inView=openedX!==null&&!beforeView&&openedX<=plot+1;
   const level=value=>{const at=price(value)?y(value):null;if(at===null)return null;const off=at<0?'above':at>height?'below':null;return {y:Math.max(1,Math.min(height-1,at)),off};};
-  const bought=level(entry),latest=level(now);
+  const bought=level(entry),latest=level(now),sign=holding.side==='short'?-1:1;
+  const lots=shownLots(holding.lots).map((lot,i)=>{
+   const at=level(lot.price),lotMs=Date.parse(lot.date),index=Number.isFinite(lotMs)?barAt(times,lotMs/1000):-1,px=index>=0?x(times[index]):null;
+   return {number:i+1,at,x:px,colour:toneOf(price(now)?(now-lot.price)*sign:0)};
+  }).filter(lot=>lot.at);
   const clipped=svgNode('g',{'clip-path':`url(#${clipId}-pane)`}),defs=svgNode('defs');under.append(defs,clipped);
   const clip=(id,top,size)=>{const node=svgNode('clipPath',{id});node.append(svgNode('rect',{x:0,y:top,width:plot,height:Math.max(0,size)}));defs.append(node);};
   clip(`${clipId}-pane`,0,height);
@@ -198,7 +211,7 @@ function holdingOverlay({doc,chart,library,wrap,info,data,range,symbol,series,mo
     }
    }
   }
-  if(bought)clipped.append(svgNode('line',{class:'holding-entry-line',x1:inView?Math.max(0,openedX):0,x2:plot,y1:bought.y,y2:bought.y,stroke:PNL.muted,'stroke-width':1.5,'stroke-dasharray':bought.off?'2 6':'6 4'}));
+  for(const lot of lots)clipped.append(svgNode('line',{class:'holding-entry-line',x1:lot.x===null?0:Math.max(0,lot.x),x2:plot,y1:lot.at.y,y2:lot.at.y,stroke:lot.colour,'stroke-width':1.5,'stroke-dasharray':lot.at.off?'2 6':'6 4'}));
   if(latest)clipped.append(svgNode('line',{class:'holding-now-line',x1:0,x2:plot,y1:latest.y,y2:latest.y,stroke:tone,'stroke-width':1.5,...(latest.off?{'stroke-dasharray':'2 6'}:{})}));
   const taken=[];
   if(opened&&(inView||beforeView)){
@@ -206,10 +219,19 @@ function holdingOverlay({doc,chart,library,wrap,info,data,range,symbol,series,mo
    const left=beforeView?6:Math.max(4,Math.min(plot-w-4,openedX-w/2)),box={x:left,y:5,w,h:19};taken.push(box);
    if(inView){
     clipped.append(svgNode('line',{class:'holding-buy-line',x1:openedX,x2:openedX,y1:24,y2:height,stroke:PNL.buy,'stroke-width':1.5,'stroke-dasharray':'4 4'}));
-    if(bought&&!bought.off)over.append(svgNode('circle',{class:'holding-buy-point',cx:openedX,cy:bought.y,r:4,fill:PNL.background,stroke:PNL.buy,'stroke-width':2}));
    }
    over.append(svgNode('rect',{x:box.x,y:box.y,width:w,height:box.h,rx:5,fill:'#17263f',stroke:PNL.buy,'stroke-opacity':.6}),
     svgNode('text',{class:'holding-buy-tag',x:box.x+w/2,y:box.y+13,fill:'#cfe0ff','font-size':11,'text-anchor':'middle'},label));
+  }
+  // A numbered point marks each dated lot; neighbours step aside vertically.
+  if(holding.openedAt)for(const lot of lots){
+   if(lot.x===null||lot.x<-1.5||lot.x>plot+1.5||lot.at.off)continue;
+   const cx=Math.max(9,Math.min(plot-9,lot.x));let cy=Math.max(9,Math.min(height-9,lot.at.y));
+   const box=()=>({x:cx-8,y:cy-8,w:16,h:16});
+   for(let tries=0;tries<6&&taken.some(other=>overlaps(box(),other));tries++)cy+=cy<height/2?17:-17;
+   taken.push(box());
+   over.append(svgNode('circle',{class:'holding-buy-point',cx,cy,r:8,fill:'#17263f',stroke:PNL.buy,'stroke-width':1.5}),
+    svgNode('text',{class:'holding-lot-number',x:cx,y:cy+3.5,fill:PNL.buy,'font-size':10,'font-weight':700,'text-anchor':'middle'},String(lot.number)));
   }
   found=sinceExtremes(observations,holding,mode(),intraday);
   for(const kind of ['high','low']){
@@ -232,7 +254,7 @@ function holdingOverlay({doc,chart,library,wrap,info,data,range,symbol,series,mo
    const cost=box=>taken.filter(other=>overlaps(box,other)).length*1000
     +points.filter(p=>p.x>=box.x-4&&p.x<=box.x+w+4&&p.y>=box.y-4&&p.y<=box.y+h+4).length*10
     +(inView&&openedX>=box.x-3&&openedX<=box.x+w+3?100:0)
-    +[bought,latest].filter(l=>l&&l.y>=box.y-2&&l.y<=box.y+h+2).length*25;
+    +[...lots.map(lot=>lot.at),latest].filter(l=>l&&l.y>=box.y-2&&l.y<=box.y+h+2).length*25;
    const box=spots.reduce((best,spot)=>cost(spot)<cost(best)?spot:best);
    over.append(svgNode('rect',{x:box.x,y:box.y,width:w,height:h,rx:10,fill:PNL.background,'fill-opacity':.9,stroke:tone}),
     svgNode('text',{class:'holding-gain',x:box.x+w/2,y:box.y+14.5,fill:tone,'font-size':11.5,'font-weight':700,'text-anchor':'middle'},gain));
@@ -240,8 +262,10 @@ function holdingOverlay({doc,chart,library,wrap,info,data,range,symbol,series,mo
   // Levels come from priceToCoordinate, which converts with the series' own
   // base on a percent scale too, so dollar tags sit correctly there as well.
   if(axis>0)for(const tag of tagLayout()){
-   over.append(svgNode('rect',{x:plot+2,y:tag.at-8.5,width:axis-3,height:17,rx:3,fill:tag.fill}),
-    svgNode('text',{class:`holding-tag holding-tag-${tag.kind}`,x:plot+axis/2,y:tag.at+4,fill:tag.ink,'font-size':11,'font-weight':700,'text-anchor':'middle'},tagPrice(tag.value)));
+   const now=tag.kind==='now',middle=plot+axis/2;
+   over.append(svgNode('rect',{class:`holding-tag-box holding-tag-box-${tag.kind}`,x:plot+2.5,y:tag.at-14,width:axis-4,height:28,rx:3,fill:now?tag.colour:'#1b2028',stroke:tag.colour}),
+    svgNode('text',{class:`holding-tag holding-tag-${tag.kind}`,x:middle,y:tag.at-2,fill:now?PNL.background:'#f2f4f7','font-size':11,'font-weight':700,'text-anchor':'middle'},tagPrice(tag.value)),
+    svgNode('text',{class:`holding-tag-note holding-tag-note-${tag.kind}`,x:middle,y:tag.at+10,fill:now?PNL.background:tag.colour,'font-size':10,'font-weight':600,'text-anchor':'middle'},tag.note));
   }
   say();
  };
@@ -256,7 +280,7 @@ function holdingOverlay({doc,chart,library,wrap,info,data,range,symbol,series,mo
   dispose(){disposed=true;scale.unsubscribeVisibleLogicalRangeChange?.(schedule);scale.unsubscribeSizeChange?.(schedule);for(const item of attached)item.detachPrimitive?.(primitive);}};
 }
 const nextFrame=fn=>globalThis.requestAnimationFrame?globalThis.requestAnimationFrame(fn):fn();
-export async function mountExpandedChart(host,{row,range,type='line',benchmarks=[],onTypeChange=()=>{},isCurrent=()=>true,holding=null,selected=null,onSelect=()=>{}},{document:doc=globalThis.document,loadLibrary:load=loadLibrary,frame=nextFrame}={}){
+export async function mountExpandedChart(host,{row,range,type='line',benchmarks=[],onTypeChange=()=>{},isCurrent=()=>true,holding=null,selected=null,onSelect=()=>{},showVolume=true},{document:doc=globalThis.document,loadLibrary:load=loadLibrary,frame=nextFrame}={}){
  const data=chartObservations(row?.points);
  if(data.line.length<2)throw new Error('At least two chart observations are required.');
  const overlays=benchmarkLines(benchmarks),comparing=overlays.length>0;
@@ -268,7 +292,6 @@ export async function mountExpandedChart(host,{row,range,type='line',benchmarks=
  const lineButton=element('button','','Line'),candleButton=element('button','','Candles');lineButton.type=candleButton.type='button';candleButton.disabled=data.candleCount<2;
  if(candleButton.disabled)candleButton.title='At least two verified OHLC bars are needed for candles.';
  modes.append(lineButton,candleButton);toolbar.append(modes);
- const volumeLabel=element('label','expanded-volume-toggle'),volumeToggle=element('input');volumeToggle.type='checkbox';volumeToggle.checked=data.volumeCount>0;volumeToggle.disabled=!data.volumeCount;volumeToggle.setAttribute('aria-label','Show trading volume');volumeLabel.append(volumeToggle,element('span','','Volume'));toolbar.append(volumeLabel);
  const zoomOut=element('button','','−'),zoomIn=element('button','','+'),reset=element('button','','Reset');
  for(const [button,label]of [[zoomOut,'Zoom out'],[zoomIn,'Zoom in'],[reset,'Reset chart view']]){button.type='button';button.setAttribute('aria-label',label);toolbar.append(button);}
  const heading=element('p','expanded-chart-axis-label',comparing?`${row.symbol} vs index proxies · Percent change · Time in New York`:`${row.symbol} · USD · Time in New York`),readout=element('p','expanded-chart-readout'),canvas=element('div','expanded-chart-canvas');
@@ -286,19 +309,20 @@ export async function mountExpandedChart(host,{row,range,type='line',benchmarks=
  let chart,overlay=null,disposed=false,selectedType=type==='candles'&&data.candleCount>=2?'candles':'line';
  const options=chartOptions(range);
  // The tint and level lines sit beneath the series, so the chart itself is clear.
- if(holding){options.layout.background={type:'solid',color:'transparent'};const widest=Math.max(holding.entry??0,holding.current??0);if(widest)options.rightPriceScale.minimumWidth=Math.max(68,tagPrice(widest).length*7+14);}
+ if(holding){options.layout.background={type:'solid',color:'transparent'};const widest=Math.max(holding.current??0,...(holding.lots??[]).map(lot=>lot.price));if(widest)options.rightPriceScale.minimumWidth=Math.max(68,tagPrice(widest).length*7+14);}
  try{chart=library.createChart(canvas,options);}catch(error){host.replaceChildren();throw error;}
  const lines=chart.addSeries(library.LineSeries,{color:COLORS.line,lineWidth:2,priceLineVisible:true,visible:selectedType==='line'});
  const candles=chart.addSeries(library.CandlestickSeries,{upColor:COLORS.up,downColor:COLORS.down,borderVisible:false,wickUpColor:COLORS.up,wickDownColor:COLORS.down,visible:selectedType==='candles'});
- const volume=chart.addSeries(library.HistogramSeries,{priceFormat:{type:'volume'},priceLineVisible:false,lastValueVisible:true,visible:data.volumeCount>0},1);
- lines.setData(data.line);candles.setData(data.candles);volume.setData(data.volume);
+ // A hidden histogram is not added at all, so its pane leaves no empty space.
+ const volume=showVolume&&data.volumeCount>0?chart.addSeries(library.HistogramSeries,{priceFormat:{type:'volume'},priceLineVisible:false,lastValueVisible:true},1):null;
+ lines.setData(data.line);candles.setData(data.candles);volume?.setData(data.volume);
  for(const overlay of overlays){
   const series=chart.addSeries(library.LineSeries,{color:overlay.color,lineWidth:1,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});
   series.setData(overlay.data);
  }
  // Percentage mode rebases every series to its own first visible observation.
  if(comparing)chart.priceScale?.('right')?.applyOptions?.({mode:2});
- chart.panes()[1]?.setHeight(84);
+ if(volume)chart.panes()[1]?.setHeight(84);
  // The series runs to the price scale: a line ends on the edge itself, and the
  // last candle keeps the half slot its body needs.
  const slots=new Set([...data.line,...overlays.flatMap(o=>o.data)].map(p=>p.time)).size;
@@ -325,7 +349,6 @@ export async function mountExpandedChart(host,{row,range,type='line',benchmarks=
  };
  const events=[];const on=(el,event,fn)=>{el.addEventListener(event,fn);events.push([el,event,fn]);};
  on(lineButton,'click',()=>selectMode('line'));on(candleButton,'click',()=>selectMode('candles'));
- on(volumeToggle,'change',()=>{if(!disposed&&isCurrent()){volume.applyOptions({visible:volumeToggle.checked});overlay?.schedule();}});
  for(const event of ['pointerdown','wheel'])on(canvas,event,()=>{atFit=false;});
  const zoom=factor=>{if(disposed||!isCurrent())return;const scale=chart.timeScale(),visible=scale.getVisibleLogicalRange();if(!visible)return;const middle=(visible.from+visible.to)/2,span=Math.max(3,Math.min(data.line.length*3,(visible.to-visible.from)*factor));atFit=false;scale.setVisibleLogicalRange({from:middle-span/2,to:middle+span/2});};
  on(zoomIn,'click',()=>zoom(.7));on(zoomOut,'click',()=>zoom(1.4));on(reset,'click',()=>{if(!disposed&&isCurrent())fit();});

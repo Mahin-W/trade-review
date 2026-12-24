@@ -33,10 +33,10 @@ let expandedChartMount=null,expandedChartGeneration=0;
 state.portfolioHistoryCache={};state.portfolioHistoryEpoch=0;
 // Which index proxies are overlaid. SPY only by default so the chart stays legible.
 state.benchmarksOn={SPY:true,QQQ:false,DIA:false,IWM:false};
-// The holding chart's two independent layers, remembered on this device. SPY
+// The holding chart's independent layers, remembered on this device. SPY
 // starts off so the axis reads in dollars against what was paid.
 const chartToggleKey='trade-review-holding-chart';
-function savedChartToggles(){try{const saved=JSON.parse(localStorage.getItem(chartToggleKey));return {priceChange:saved?.priceChange!==false,spy:saved?.spy===true};}catch{return {priceChange:true,spy:false};}}
+function savedChartToggles(){try{const saved=JSON.parse(localStorage.getItem(chartToggleKey));return {priceChange:saved?.priceChange!==false,spy:saved?.spy===true,volume:saved?.volume!==false};}catch{return {priceChange:true,spy:false,volume:true};}}
 state.savedToggles=null;state.holdingOpened={};state.holdingExtreme=null;
 function chartToggles(){return state.savedToggles??=savedChartToggles();}
 function flipChartToggle(name){
@@ -659,21 +659,24 @@ function validHoldingHistory(value,range,symbols){
   }
   return true;
 }
-// What the holding chart draws besides price. The purchase reference is the
-// worst-priced lot still in the holding (dearest buy, cheapest short sale), not
-// the average, and the average stands in only when fills cannot say. Anything
+// What the holding chart draws besides price: one lot per buying day still
+// held, or a single undated lot at the average when fills cannot say. Anything
 // missing stays null, and whatever depends on it is simply left out.
 function holdingOverlayFor(position){
   if(!position||!chartToggles().priceChange)return null;
   const number=value=>value===null||value===undefined||value===''||!Number.isFinite(Number(value))?null:Number(value);
   const opened=state.holdingOpened[position.symbol],data=opened?.data;
-  const lot=data?.openedAt&&number(data.lotPrice)>0?number(data.lotPrice):null;
-  const side=position.side==='short'?'short':'long',entry=lot??number(position.avgEntryPrice),current=number(position.currentPrice),qty=number(position.qty);
-  const known=entry>0&&current>0&&qty!==null;
-  return {side,entry,current,
-    pl:known?(current-entry)*qty:null,plPercent:known?(current/entry-1)*(side==='short'?-100:100):null,
+  const side=position.side==='short'?'short':'long',sign=side==='short'?-1:1,current=number(position.currentPrice),average=number(position.avgEntryPrice),qty=number(position.qty);
+  let lots=(Array.isArray(data?.lots)?data.lots:[]).filter(lot=>lot&&validTimestamp(lot.date)&&number(lot.qty)>0&&number(lot.price)>0)
+    .map(lot=>({date:lot.date,qty:number(lot.qty),price:number(lot.price)}));
+  const dated=lots.length>0;
+  if(!dated&&average>0)lots=[{date:null,qty:qty===null?null:Math.abs(qty),price:average}];
+  const known=current>0&&lots.length>0&&lots.every(lot=>lot.qty!==null);
+  // The shading measures against the worst case: the dearest lot, or the cheapest short sale.
+  const entry=lots.length?(side==='short'?Math.min:Math.max)(...lots.map(lot=>lot.price)):null;
+  return {side,entry,current,lots,pl:known?lots.reduce((sum,lot)=>sum+(current-lot.price)*lot.qty*sign,0):null,
     // undefined while loading, null when no lot could be determined.
-    openedAt:lot!==null?data.openedAt:opened&&(!opened.loading||data)?null:undefined,since:lot!==null?data.since??null:null};
+    openedAt:dated?lots[0].date:opened&&(!opened.loading||data)?null:undefined,since:dated?data.since??null:null};
 }
 const holdingOpenedTTL=300000;
 function validHoldingOpened(value,symbol){
@@ -694,24 +697,25 @@ async function loadHoldingOpened(symbol){
   entry.loading=false;
   if(state.holdingOpened[symbol]===entry&&generation===connectivityGeneration&&state.expandedHolding===symbol&&state.auth?.authenticated)void syncExpandedChart();
 }
-// Purchase and current price for the SVG fallback, pinned to the edge when the
-// level is outside what was observed.
+// Lot and current prices for the SVG fallback, pinned to the edge when a level
+// is outside what was observed.
 function holdingLevels(svg,holding,{width,height,pad,low,high,yAt}){
   const add=(tag,attributes,text)=>{const node=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [key,value] of Object.entries(attributes))node.setAttribute(key,String(value));if(text!==undefined)node.textContent=text;svg.append(node);};
-  const move=holding.pl??(holding.entry!==null&&holding.current!==null?(holding.current-holding.entry)*(holding.side==='short'?-1:1):0);
-  const levels=[['entry',holding.entry,'#9ba5b4','#3a4352','#f2f4f7'],['now',holding.current,move<0?'#ff9478':'#4ade9b',move<0?'#ff9478':'#4ade9b','#101318']]
-    .filter(([,value])=>value!==null&&value>0).map(([kind,value,stroke,fill,ink])=>{
-      const off=value<low||value>high,y=value>high?pad:value<low?height-pad:yAt(value);
-      add('line',{class:`holding-${kind}-line`,x1:0,x2:width,y1:y,y2:y,stroke,'stroke-width':2,...(kind==='entry'?{'stroke-dasharray':off?'3 9':'9 6'}:off?{'stroke-dasharray':'3 9'}:{})});
-      return {kind,value,fill,ink,y:Math.max(14,Math.min(height-14,y))};
-    });
-  if(levels.length===2&&Math.abs(levels[0].y-levels[1].y)<30){
-    const [upper,lower]=levels[0].y<=levels[1].y?levels:[levels[1],levels[0]];
-    const top=Math.max(14,Math.min((upper.y+lower.y)/2-15,height-44));upper.y=top;lower.y=top+30;
-  }
-  for(const tag of levels){
-    add('rect',{x:width+2,y:tag.y-13,width:104,height:26,rx:5,fill:tag.fill});
-    add('text',{class:`holding-tag holding-tag-${tag.kind}`,x:width+54,y:tag.y+7,fill:tag.ink,'font-size':20,'font-weight':700,'text-anchor':'middle'},`$${tag.value.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})}`);
+  const sign=holding.side==='short'?-1:1,tone=move=>move<0?'#ff9478':move>0?'#4ade9b':'#9ba5b4';
+  const lots=[...holding.lots].sort((a,b)=>b.qty-a.qty).slice(0,6);
+  const levels=lots.map(lot=>['entry',lot.price,tone(holding.current===null?0:(holding.current-lot.price)*sign),'#262d38','#f2f4f7']);
+  if(holding.current>0)levels.push(['now',holding.current,tone(holding.pl??0),tone(holding.pl??0),'#101318']);
+  const tags=levels.map(([kind,value,stroke,fill,ink])=>{
+    const off=value<low||value>high,y=value>high?pad:value<low?height-pad:yAt(value);
+    add('line',{class:`holding-${kind}-line`,x1:0,x2:width,y1:y,y2:y,stroke,'stroke-width':2,...(kind==='entry'?{'stroke-dasharray':off?'3 9':'9 6'}:off?{'stroke-dasharray':'3 9'}:{})});
+    return {kind,value,fill,ink,stroke,y};
+  }).sort((a,b)=>a.y-b.y);
+  const gap=Math.min(28,(height-26)/Math.max(1,tags.length-1));
+  let floor=13;for(const tag of tags){tag.y=Math.max(tag.y,floor);floor=tag.y+gap;}
+  let ceiling=height-13;for(let i=tags.length-1;i>=0;i--){tags[i].y=Math.min(tags[i].y,ceiling);ceiling=tags[i].y-gap;}
+  for(const tag of tags){
+    add('rect',{x:width+2,y:tag.y-12,width:104,height:24,rx:5,fill:tag.fill,stroke:tag.stroke});
+    add('text',{class:`holding-tag holding-tag-${tag.kind}`,x:width+54,y:tag.y+7,fill:tag.ink,'font-size':19,'font-weight':700,'text-anchor':'middle'},`$${tag.value.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})}`);
   }
 }
 function makeHoldingChart(row,large=false,holding=null){
@@ -822,7 +826,7 @@ async function syncExpandedChart(){
   if(!state.auth?.authenticated||state.activeTab!=='position'||document.visibilityState!=='visible'||state.offline||!host?.isConnected||view.body.hidden||!row||row.status==='unavailable'||row.points.length<2){disposeExpandedChart();return;}
   // Changing the overlay selection must remount, so it is part of the identity.
   const overlays=chartToggles().spy?spyOverlay():[];
-  const overlayKey=`${overlays.map(b=>b.symbol).join(',')}|${chartToggles().priceChange}`;
+  const overlayKey=`${overlays.map(b=>b.symbol).join(',')}|${chartToggles().priceChange}|${chartToggles().volume}`;
   const position=()=>state.broker?.positions?.find(p=>p.symbol===symbol);
   // Price marks and the purchase date move without new bars, so they are pushed
   // into the mounted chart instead of rebuilding it and losing zoom and pan.
@@ -833,7 +837,7 @@ async function syncExpandedChart(){
     const module=await import('./expanded-chart.js');if(!isCurrent())return;
     const extremeKey=`${symbol}|${range}`;
     const controller=await module.mountExpandedChart(host,{row,range,type:state.chartStyle==='candles'?'candles':'line',benchmarks:overlays,onTypeChange:type=>{if(isCurrent())state.chartStyle=type==='candles'?'candles':'line';},isCurrent,
-      holding:holdingOverlayFor(position()),selected:state.holdingExtreme?.key===extremeKey?state.holdingExtreme.kind:null,onSelect:kind=>{state.holdingExtreme=kind?{key:extremeKey,kind}:null;}});
+      showVolume:chartToggles().volume,holding:holdingOverlayFor(position()),selected:state.holdingExtreme?.key===extremeKey?state.holdingExtreme.kind:null,onSelect:kind=>{state.holdingExtreme=kind?{key:extremeKey,kind}:null;}});
     if(!isCurrent()){controller?.dispose();return;}mounted.controller=controller;controller?.update?.(holdingOverlayFor(position()));
   }catch{
     if(isCurrent()){host.replaceChildren(makeHoldingChart(row,true,holdingOverlayFor(position())),element('p','tiny-note','Interactive chart unavailable. The observed price line remains visible.'));}
@@ -861,7 +865,7 @@ function renderExpandedHoldingChart(body,position){
   if(state.holdingViews[position.symbol])state.holdingViews[position.symbol].chartHost=host;
   section.append(controls,host);
   const toggles=element('div','holding-chart-toggles');toggles.setAttribute('role','group');toggles.setAttribute('aria-label','Chart layers');
-  for(const [name,label] of [['priceChange','Price change'],['spy','SPY']]){
+  for(const [name,label] of [['priceChange','Price change'],['spy','SPY'],['volume','Volume']]){
     const button=element('button','',label);button.type='button';button.dataset.chartToggle=name;
     button.setAttribute('aria-pressed',String(chartToggles()[name]));
     button.addEventListener('click',()=>flipChartToggle(name));toggles.append(button);

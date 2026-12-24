@@ -1,10 +1,11 @@
 import {ReviewError} from './errors.mjs';
 import {transport,localTime,dateOf,addDays} from './holding-history.mjs';
 
-// The worst-priced lot still in the current holding (the dearest buy of a long,
-// the cheapest sale of a short), when it filled, and the price extremes since.
-// Read-only Alpaca GETs, no database. Fill history is walked backwards from the
-// quantity held now until it reaches the fill that took the position off flat.
+// The buy lots still in the current holding (short sales for a short), one per
+// trading day, and the price extremes since the first of them. Read-only Alpaca
+// GETs, no database. Fill history is walked backwards from the quantity held now
+// until it reaches the fill that took the position off flat; sells are then
+// applied first in, first out.
 // https://docs.alpaca.markets/us/reference/getaccountactivitiesbyactivitytype
 const ACCOUNT='https://api.alpaca.markets/v2/account',POSITIONS=ACCOUNT.replace('account','positions');
 const FILLS=ACCOUNT+'/activities/FILL',BARS='https://data.alpaca.markets/v2/stocks/bars';
@@ -18,21 +19,37 @@ function units(value){
  return match[1]?-amount:amount;
 }
 const sign=value=>value>0n?1:value<0n?-1:0;
-async function worstLot(request,symbol,qty){
- let running=qty,token=null,lot=null;
+// Oldest first. A day's opening fills share one lot at their weighted price; a
+// closing fill consumes the oldest lots before any newer one.
+function lotsFrom(fills){
+ const lots=[];
+ for(const fill of fills){
+  if(fill.opening){
+   let lot=lots.find(row=>row.day===fill.day);
+   if(!lot)lots.push(lot={day:fill.day,date:fill.at,units:0n,cost:0});
+   lot.cost=(lot.cost*Number(lot.units)+fill.price*Number(fill.amount))/Number(lot.units+fill.amount);lot.units+=fill.amount;
+  }else{
+   let left=fill.amount;
+   while(left>0n&&lots.length){const take=left<lots[0].units?left:lots[0].units;lots[0].units-=take;left-=take;if(!lots[0].units)lots.shift();}
+  }
+ }
+ return lots.map(lot=>({date:lot.date,qty:Number(lot.units)/1e9,price:Number(lot.cost.toFixed(6))}));
+}
+// Null when the fills cannot account for the shares held.
+async function currentLots(request,symbol,qty){
+ let running=qty,token=null;const fills=[];
  for(let page=0;page<MAX_PAGES;page++){
   const rows=await request(FILLS,{direction:'desc',page_size:String(PAGE),...(token?{page_token:token}:{})});
   check(Array.isArray(rows)&&rows.length<=PAGE);
   for(const row of rows){
    if(row?.symbol!==symbol)continue;
    check(['buy','sell','sell_short'].includes(row.side)&&Number.isFinite(Date.parse(row.transaction_time)));
-   const amount=units(row.qty),signed=row.side==='buy'?amount:-amount,before=running-signed;
-   if(sign(signed)===sign(qty)){
-    const paid=Number(row.price);check(Number.isFinite(paid)&&paid>0);
-    // Walking newest first, so a tie keeps the earlier fill.
-    if(!lot||(qty>0n?paid>=lot.price:paid<=lot.price))lot={price:paid,at:new Date(row.transaction_time).toISOString()};
-   }
-   if(sign(before)!==sign(qty))return lot;
+   const amount=units(row.qty),signed=row.side==='buy'?amount:-amount,before=running-signed,opening=sign(signed)===sign(qty);
+   const price=Number(row.price);check(amount>0n&&(!opening||Number.isFinite(price)&&price>0));
+   const first=sign(before)!==sign(qty),held=running<0n?-running:running;
+   // The fill that left flat may have crossed it; only what is beyond zero opened this holding.
+   fills.push({opening,amount:first?held:amount,price,at:new Date(row.transaction_time).toISOString(),day:dateOf(Date.parse(row.transaction_time))});
+   if(first)return lotsFrom(fills.reverse());
    running=before;
   }
   if(rows.length<PAGE)return null;
@@ -79,8 +96,9 @@ export async function readHoldingOpened(env,input,{now=Date.now,fetchImpl=global
   const position=positions.find(row=>row?.symbol===symbol);qty=position?units(position.qty):0n;
  }catch{fail(503,'Current holdings could not be verified. Refresh to try again.');}
  if(qty===0n)fail(404,'Holding not found.');
- let lot=null,since=null;
- try{lot=await worstLot(request,symbol,qty);}catch{fail(503,'Purchase history could not be verified.');}
- if(lot){try{since=await extremes(request,symbol,lot.at,at);}catch{since=null;}}
- return {schemaVersion:1,symbol,checkedAt:new Date(at).toISOString(),canExecute:false,openedAt:lot?.at??null,lotPrice:lot?.price??null,since};
+ let lots=null,since=null;
+ try{lots=await currentLots(request,symbol,qty);}catch{fail(503,'Purchase history could not be verified.');}
+ const opened=lots?.[0]?.date??null;
+ if(opened){try{since=await extremes(request,symbol,opened,at);}catch{since=null;}}
+ return {schemaVersion:1,symbol,checkedAt:new Date(at).toISOString(),canExecute:false,openedAt:opened,lots:lots??[],since};
 }

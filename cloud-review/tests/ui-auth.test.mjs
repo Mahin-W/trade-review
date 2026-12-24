@@ -3259,32 +3259,35 @@ test('a range or index change repaints every screen that draws history, not just
  assert.equal(h.requests.some(request=>request.method==='POST'),false);
 });
 
-test('the holding chart layers default to price change on and SPY off, toggle independently and are remembered',async()=>{
+test('the holding chart layers default to price change and volume on and SPY off, toggle independently and are remembered',async()=>{
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
  await h.click('tab-holdings');holdingToggle(h).events.get('click')();await h.settle();
  const toggle=name=>positionNodes(h).find(x=>x.dataset.chartToggle===name);
- const pressed=()=>['priceChange','spy'].map(name=>toggle(name).getAttribute('aria-pressed'));
+ const pressed=()=>['priceChange','spy','volume'].map(name=>toggle(name).getAttribute('aria-pressed')==='true');
  const drawn=()=>positionNodes(h).some(x=>x.getAttribute?.('class')==='holding-entry-line');
- assert.deepEqual(pressed(),['true','false']);assert.equal(drawn(),true);
+ assert.deepEqual(pressed(),[true,false,true]);assert.equal(drawn(),true);
  assert.equal(h.run('spyOverlay().length'),1,'SPY data is there to be switched on');
- for(const [name,expected,line] of [['spy',['true','true'],true],['priceChange',['false','true'],false],['spy',['false','false'],false],['priceChange',['true','false'],true]]){
+ for(const [name,expected] of [['spy',[true,true,true]],['volume',[true,true,false]],['priceChange',[false,true,false]],['spy',[false,false,false]],['volume',[false,false,true]],['priceChange',[true,false,true]],['volume',[true,false,false]]]){
   toggle(name).events.get('click')();await h.settle();
-  assert.deepEqual(pressed(),expected);assert.equal(drawn(),line,expected.join());
+  assert.deepEqual(pressed(),expected);assert.equal(drawn(),expected[0],expected.join());
  }
- assert.ok(h.storageCalls.some(call=>call[0]==='set'&&call[1]==='trade-review-holding-chart'&&JSON.parse(call[2]).priceChange===true&&JSON.parse(call[2]).spy===false));
+ assert.ok(h.storageCalls.some(call=>call[0]==='set'&&call[1]==='trade-review-holding-chart'&&JSON.parse(call[2]).volume===false&&JSON.parse(call[2]).spy===false));
+ h.run("localStorage.getItem=()=>JSON.stringify({priceChange:true,spy:false,volume:false});state.savedToggles=null");
+ assert.equal(h.run('chartToggles().volume'),false,'a saved choice is read back');
 });
 
-test('the purchase reference is the worst lot when fills give one and the average otherwise',async()=>{
+test('the holding chart uses one lot per buying day and a single average lot when fills cannot say',async()=>{
  const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
  await h.click('tab-holdings');holdingToggle(h).events.get('click')();await h.settle();
  const overlay=()=>JSON.parse(h.run("JSON.stringify(holdingOverlayFor(state.broker.positions[0]))"));
  const average=Number(h.run('state.broker.positions[0].avgEntryPrice'));
- assert.equal(overlay().entry,average);assert.equal(overlay().openedAt,null,'no fills: no buy date');
- h.run("state.holdingOpened.AAPL.data={openedAt:'2026-12-01T15:00:00.000Z',lotPrice:777,since:null}");
- const lot=overlay();assert.equal(lot.entry,777);assert.equal(lot.openedAt,'2026-12-01T15:00:00.000Z');
- assert.ok(Math.abs(lot.pl-(lot.current-777)*Number(h.run('state.broker.positions[0].qty')))<1e-9);
+ assert.deepEqual(overlay().lots.map(l=>[l.date,l.price]),[[null,average]]);assert.equal(overlay().openedAt,null,'no fills: no buy date');
+ h.run("state.holdingOpened.AAPL.data={openedAt:'2026-12-01T15:00:00.000Z',lots:[{date:'2026-12-01T15:00:00.000Z',qty:1,price:80},{date:'2026-12-03T15:00:00.000Z',qty:2,price:777},{nonsense:true}],since:null}");
+ const found=overlay(),current=found.current;
+ assert.equal(found.lots.length,2);assert.equal(found.entry,777,'shading measures against the dearest lot');assert.equal(found.openedAt,'2026-12-01T15:00:00.000Z');
+ assert.ok(Math.abs(found.pl-((current-80)+(current-777)*2))<1e-9);
  h.run('state.broker.positions[0].avgEntryPrice=null;state.holdingOpened.AAPL.data=null');
- assert.equal(overlay().entry,null);
+ assert.deepEqual(overlay().lots,[]);assert.equal(overlay().entry,null);
 });
 
 test('a routine refresh does not tear down the chart the owner is reading',async()=>{
