@@ -37,7 +37,7 @@ state.benchmarksOn={SPY:true,QQQ:false,DIA:false,IWM:false};
 // starts off so the axis reads in dollars against what was paid.
 const chartToggleKey='trade-review-holding-chart';
 function savedChartToggles(){try{const saved=JSON.parse(localStorage.getItem(chartToggleKey));return {priceChange:saved?.priceChange!==false,spy:saved?.spy===true,volume:saved?.volume!==false};}catch{return {priceChange:true,spy:false,volume:true};}}
-state.savedToggles=null;state.holdingOpened={};state.holdingExtreme=null;
+state.savedToggles=null;state.olderBars={};state.chartView=null;state.holdingOpened={};state.holdingExtreme=null;
 function chartToggles(){return state.savedToggles??=savedChartToggles();}
 function flipChartToggle(name){
   state.savedToggles={...chartToggles(),[name]:!chartToggles()[name]};
@@ -206,7 +206,7 @@ function clearPrivateState() {
   state.researchUpdatedAt = null;
   state.broker = null;
   state.brokerError = '';
-  state.expandedHolding=null;state.holdingDetails={};state.holdingViews={};state.holdingOpened={};state.holdingExtreme=null;state.holdingSearch='';state.holdingHistoryCache={};
+  state.expandedHolding=null;state.holdingDetails={};state.holdingViews={};state.holdingOpened={};state.holdingExtreme=null;state.olderBars={};state.chartView=null;state.holdingSearch='';state.holdingHistoryCache={};
   clearPortfolioHistory();
   state.intents = [];
   state.quotes = null;
@@ -813,13 +813,41 @@ async function loadHoldingHistory(){
 }
 function spyOverlay(){
   const row=holdingHistoryEntry()?.data?.benchmarks?.find(r=>r.symbol==='SPY');
-  return row&&row.status!=='unavailable'&&row.points.length>=2?[{symbol:'SPY',label:benchmarkCatalogue[0].label,color:benchmarkCatalogue[0].color,points:row.points}]:[];
+  return row&&row.status!=='unavailable'&&row.points.length>=2?[{symbol:'SPY',label:benchmarkCatalogue[0].label,color:'#f8c76a',points:row.points}]:[];
+}
+// Older bars for the holding chart, kept for the session per symbol and bar size.
+const olderBarLimit=5000;
+function mergeBars(older,newer){
+  const byTime=new Map([...older,...newer].map(point=>[point.timestamp,point]));
+  return [...byTime.values()].sort((a,b)=>Date.parse(a.timestamp)-Date.parse(b.timestamp));
+}
+function olderHistory(symbol,range,row){
+  const key=`${symbol}|${holdingFrames[range]}`,spy=holdingHistoryEntry()?.data?.benchmarks?.find(r=>r.symbol==='SPY')?.points??[];
+  let cache=state.olderBars[key];
+  // A window that no longer touches what is held would leave a hole: start over.
+  if(!cache||Date.parse(row.points[0].timestamp)>Date.parse(cache.points.at(-1).timestamp))cache=state.olderBars[key]={points:[],spy:[],before:null,done:false,pending:null};
+  cache.points=mergeBars(cache.points,row.points);cache.spy=mergeBars(cache.spy,spy);
+  const snapshot=()=>({points:cache.points,spy:cache.spy,done:cache.done});
+  const fetchPage=async()=>{
+    const before=cache.before??cache.points[0].timestamp,generation=connectivityGeneration;
+    const data=await api(`/api/holdings/${encodeURIComponent(symbol)}/bars?range=${range}&before=${encodeURIComponent(before)}`);
+    if(generation!==connectivityGeneration||!state.auth?.authenticated||data?.symbol!==symbol||data.canExecute!==false||!Array.isArray(data.points)||!Array.isArray(data.benchmark))throw new Error('unverified');
+    const usable=rows=>rows.filter(point=>validTimestamp(point?.timestamp)&&typeof point.price==='number'&&point.price>0&&Date.parse(point.timestamp)<Date.parse(before));
+    cache.points=mergeBars(usable(data.points),cache.points);cache.spy=mergeBars(usable(data.benchmark),cache.spy);
+    const next=validTimestamp(data.before)&&Date.parse(data.before)<Date.parse(before)?data.before:null;
+    cache.before=next??before;cache.done=data.done===true||next===null||cache.points.length>=olderBarLimit;
+  };
+  const load=async()=>{
+    cache.pending??=fetchPage().finally(()=>{cache.pending=null;});
+    await cache.pending;return snapshot();
+  };
+  return {...snapshot(),load};
 }
 function disposeExpandedChart({resetHost=false}={}){
   expandedChartGeneration++;
   const mounted=expandedChartMount;expandedChartMount=null;
-  if(resetHost){expandedChartHostNode=null;expandedChartHostKey='';}
-  if(mounted?.controller)mounted.controller.dispose();
+  if(mounted?.controller){state.chartView={key:mounted.viewKey,view:mounted.controller.view?.()??null};mounted.controller.dispose();}
+  if(resetHost){expandedChartHostNode=null;expandedChartHostKey='';state.chartView=null;}
 }
 async function syncExpandedChart(){
   const symbol=state.expandedHolding,view=state.holdingViews[symbol],row=holdingHistoryRow(symbol),host=view?.chartHost;
@@ -831,12 +859,12 @@ async function syncExpandedChart(){
   // Price marks and the purchase date move without new bars, so they are pushed
   // into the mounted chart instead of rebuilding it and losing zoom and pan.
   if(expandedChartMount?.host===host&&expandedChartMount.row===row&&expandedChartMount.overlayKey===overlayKey){expandedChartMount.controller?.update?.(holdingOverlayFor(position()));return;}
-  disposeExpandedChart();const generation=expandedChartGeneration,range=state.holdingRange,mounted={host,row,overlayKey,controller:null};expandedChartMount=mounted;
+  disposeExpandedChart();const generation=expandedChartGeneration,range=state.holdingRange,mounted={host,row,overlayKey,controller:null,viewKey:`${symbol}|${state.holdingRange}`};expandedChartMount=mounted;
   const isCurrent=()=>expandedChartMount===mounted&&generation===expandedChartGeneration&&state.auth?.authenticated&&state.expandedHolding===symbol&&state.activeTab==='position'&&document.visibilityState==='visible'&&!state.offline&&state.holdingRange===range&&host.isConnected&&!view.body.hidden;
   try{
     const module=await import('./expanded-chart.js');if(!isCurrent())return;
-    const extremeKey=`${symbol}|${range}`;
-    const controller=await module.mountExpandedChart(host,{row,range,type:state.chartStyle==='candles'?'candles':'line',benchmarks:overlays,onTypeChange:type=>{if(isCurrent())state.chartStyle=type==='candles'?'candles':'line';},isCurrent,
+    const extremeKey=`${symbol}|${range}`,history=olderHistory(symbol,range,row);
+    const controller=await module.mountExpandedChart(host,{row,range,type:state.chartStyle==='candles'?'candles':'line',benchmarks:overlays.map(o=>({...o,points:history.spy})),history,view:state.chartView?.key===mounted.viewKey?state.chartView.view:null,onTypeChange:type=>{if(isCurrent())state.chartStyle=type==='candles'?'candles':'line';},isCurrent,
       showVolume:chartToggles().volume,holding:holdingOverlayFor(position()),selected:state.holdingExtreme?.key===extremeKey?state.holdingExtreme.kind:null,onSelect:kind=>{state.holdingExtreme=kind?{key:extremeKey,kind}:null;}});
     if(!isCurrent()){controller?.dispose();return;}mounted.controller=controller;controller?.update?.(holdingOverlayFor(position()));
   }catch{

@@ -911,3 +911,4 @@ input[type=range],input[type=checkbox]{min-height:0}
   .mode-label{font-size:10px;letter-spacing:.04em;padding:4px 8px}
   .wordmark{font-size:15px;gap:8px}
 }
+.chart-credit a{color:inherit;text-decoration:none}.chart-credit a:hover{text-decoration:underline}

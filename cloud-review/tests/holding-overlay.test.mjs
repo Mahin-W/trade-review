@@ -22,7 +22,7 @@ function fixture({percentBase=null}={}){
  }
  const document={createElement:tag=>new Element(tag),createElementNS:(_ns,tag)=>new Element(tag)},host=new Element('div'),series=[],ranges=[];
  // On a percent scale the coordinate depends on the series base, as in the library.
- const toY=value=>percentBase?150-(value/percentBase-1)*500:300-value;
+ const toY=value=>percentBase?150-value*5:300-value;
  let times=[],created;
  const chart={priceScale:()=>({applyOptions(){},width:()=>68}),paneSize:()=>({width:300,height:300}),
   addSeries(type,options){const s={type,options,setData(data){this.data=data;if(type==='line'&&!times.length)times=data.map(p=>p.time);},applyOptions(o){Object.assign(this.options,o);},priceToCoordinate:toY};series.push(s);return s;},

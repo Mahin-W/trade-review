@@ -435,6 +435,12 @@ With SPY on as well, the chart uses the percent scale and the lot levels are pla
 
 The lots come from `GET /api/holdings/{symbol}/opened`, which reads Alpaca fill activities (at most 1,000 fills) and bars, with no D1 reads and no writes to Alpaca. If the fills cannot account for the quantity held (older history, or a share split), a single lot at the average entry price is shown with no date, no buy-date line is drawn, and the tint and markers cover the whole chart. The fallback drawing used when the chart library cannot load shows only the lot lines, the now line and price tags.
 
+### Scrolling back through a holding's history
+
+Drag or zoom the holding chart toward its left edge and older bars load for the same symbol and bar size, on every range, with volume and SPY. What you are looking at stays put, one request runs at a time, and pages are kept for the session (up to 5,000 bars). At the start of the symbol's history the left edge stops. Pages come from `GET /api/holdings/{symbol}/bars?range=&before=`, which makes only read-only Alpaca market-data GETs and records nothing in D1. With SPY on, both lines show percent change from the start of the chosen range, so loading older bars never re-bases them. The account chart does not scroll: it always runs from its first observation to its latest.
+
+Charts are drawn with [TradingView Lightweight Charts](https://www.tradingview.com/). The logo on the chart is turned off; the required attribution is the "Charts by TradingView" link and notice in the app footer.
+
 Expanded holdings also show per-share prices, bounded dividend activity, related news and recent saved evaluations. Dividend history queries at most 200 DIV activities across a 365-day **activity-creation** window, filters the requested symbol and excludes explicitly pending or canceled records. It is not lifetime dividend income or future yield. News excludes the latest 15 minutes and may be delayed longer. Recent evaluations show a dated private portfolio snapshot and up to five saved Claude proposals; the app does not invent a stored reason for every hold decision. Sell refreshes current available shares into a manual ticket; it neither chooses a limit nor sends an order.
 
 ## Approval, risk and transition limits

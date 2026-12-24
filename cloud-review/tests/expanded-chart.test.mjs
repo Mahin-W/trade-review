@@ -73,9 +73,12 @@ test('index overlays are drawn as thin proxy lines on a percentage scale',async(
  const overlay=f.series.at(-1);
  assert.equal(overlay.type,'line');assert.equal(overlay.options.color,'#8ab4f8');assert.equal(overlay.options.lineWidth,1);
  assert.equal(overlay.options.lastValueVisible,false);
- assert.deepEqual(overlay.data,[{time:Date.parse(spy[0].timestamp)/1000,value:600},{time:Date.parse(spy[1].timestamp)/1000,value:606}]);
+ // Both series are percent change from the start of the range, a base that older bars cannot move.
+ assert.deepEqual(overlay.data.map(p=>[p.time,Number(p.value.toFixed(4))]),spy.map((p,i)=>[Date.parse(p.timestamp)/1000,i]));
+ assert.deepEqual(f.series[0].data.map(p=>Number(p.value.toFixed(4))),[0,Number(((101/102-1)*100).toFixed(4))]);
  // A share price and an index level are only comparable as percentages.
- assert.deepEqual(f.priceScaleOptions,{mode:2});
+ assert.equal(f.priceScaleOptions,null,'the library rebasing mode is not used');
+ assert.equal(overlay.options.priceFormat.formatter(1),'1.00%');
  view.dispose();
 });
 test('a benchmark with too few or malformed observations is dropped, not plotted',async()=>{

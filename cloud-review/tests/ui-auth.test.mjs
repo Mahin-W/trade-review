@@ -3290,6 +3290,19 @@ test('the holding chart uses one lot per buying day and a single average lot whe
  assert.deepEqual(overlay().lots,[]);assert.equal(overlay().entry,null);
 });
 
+test('the account chart cannot be panned outside its own history and draws no library logo',async()=>{
+ const h=await makeHarness({enrolled:true,authenticated:true,query:'',broker:positionSnapshot(),trading:tradingStatus()});
+ await h.click('tab-holdings');
+ const chart=portfolioNodes(h).find(x=>x.tagName==='SVG');
+ assert.deepEqual([...chart.events.keys()].filter(name=>/wheel|scroll|drag/.test(name)),[],'no pan or zoom input');
+ const xs=portfolioNodes(h).filter(x=>x.tagName==='POLYLINE').flatMap(x=>x.getAttribute('points').split(' ').map(p=>Number(p.split(',')[0])));
+ assert.equal(Math.min(...xs),16,'the first observation sits on the left edge');assert.equal(Math.max(...xs),784,'and the latest on the right');
+ chart.getBoundingClientRect=()=>({left:100,width:320});
+ chart.events.get('pointerdown')({clientX:-5000,pointerType:'touch'});
+ assert.equal(portfolioNodes(h).find(x=>x.getAttribute?.('aria-label')&&x.type==='range').value,'0');
+ assert.equal(h.requests.some(r=>r.path.includes('/bars')),false,'no older pages for the account');
+});
+
 test('a routine refresh does not tear down the chart the owner is reading',async()=>{
  // The chart host was a fresh element on every repaint, so syncExpandedChart
  // saw a new host and rebuilt the chart -- including on the 30-second refresh,

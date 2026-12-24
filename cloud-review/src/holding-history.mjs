@@ -69,8 +69,8 @@ function heldSymbols(account,positions,expected){
  for(const p of positions){check(object(p)&&typeof p.symbol==='string'&&SYMBOL.test(p.symbol)&&typeof p.qty==='string'&&/^-?(?:0|[1-9]\d*)(?:\.\d{1,18})?$/.test(p.qty)&&Number.isFinite(Number(p.qty))&&Math.abs(Number(p.qty))<=1e12);if(Number(p.qty)!==0)symbols.push(p.symbol);}
  check(new Set(positions.map(p=>p.symbol)).size===positions.length);return symbols;
 }
-function calendarRows(value,start,end){
- check(Array.isArray(value)&&value.length<=31);const seen=new Set(),rows=[];
+function calendarRows(value,start,end,limit=31){
+ check(Array.isArray(value)&&value.length<=limit);const seen=new Set(),rows=[];
  for(const row of value){check(object(row)&&validDate(row.date)&&row.date>=start&&row.date<=end&&!seen.has(row.date)&&/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(row.open??'')&&/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(row.close??'')&&row.open<row.close);seen.add(row.date);rows.push({date:row.date,open:localTime(row.date,row.open),close:localTime(row.date,row.close)});}
  return rows.sort((a,b)=>a.open-b.open);
 }
@@ -169,4 +169,39 @@ export async function readHoldingHistory(env,input,{now=Date.now,fetchImpl=globa
  const data=Date.parse(window.start)>=Date.parse(window.end)||(spec.minutes&&!sessions.length)?{rows:new Map(),reason:'NO_BARS',paginationComplete:true,truncated:new Set()}:await series(request,requested,spec,window,sessions,at);
  const output=symbols.map(symbol=>rowFor(symbol,data)),available=output.filter(row=>row.status==='available').length;
  return {...base,window,displaySession,status:available===symbols.length?'available':output.some(row=>row.points.length>=2)?'partial':'unavailable',symbols:output,benchmarks:benchmarkRows(data)};
+}
+
+// Older bars for one symbol, for a chart being panned left, with SPY over the
+// same span for its comparison. Market-data GETs only; no account reads.
+const HISTORY_START='2016-01-01T00:00:00.000Z';
+export async function readOlderBars(env,input,{now=Date.now,fetchImpl=globalThis.fetch,timeoutMs=4000}={}){
+ if(input?.owner!=='owner'||!SYMBOL.test(input.symbol??''))fail(404,'Holding history not found.');
+ if(!own(RANGES,input.range)||!stamp(input.before)||Date.parse(input.before)>now()+DAY||Date.parse(input.before)<=Date.parse(HISTORY_START))fail(400,'Request one supported history page.');
+ if(env?.ALPACA_READ_MODE!=='live'||!text(env.ALPACA_READ_KEY,512)||!text(env.ALPACA_READ_SECRET,512))fail(503,'Holding history is unavailable.');
+ const {symbol,range}=input,spec=RANGES[range],at=now(),request=transport(env,fetchImpl,timeoutMs,performance.now()+12000);
+ const before=iso(Date.parse(input.before)),window={start:HISTORY_START,end:before},end=iso(Date.parse(before)-1);
+ const page=async(name,params)=>{
+  const data=await request('https://data.alpaca.markets/v2/stocks/bars',{symbols:name,timeframe:spec.timeframe,feed:'iex',adjustment:'split,spin-off',asof:dateOf(at),currency:'USD',end,...params});
+  check(object(data)&&(data.bars===null||object(data.bars))&&own(data,'next_page_token'));
+  const bars=data.bars?.[name]??[];check(Array.isArray(bars)&&bars.length<=Number(params.limit));
+  return {bars,token:data.next_page_token};
+ };
+ try{
+  const own_=await page(symbol,{start:HISTORY_START,sort:'desc',limit:spec.minutes?'1000':'300'});
+  const oldest=own_.bars.length?iso(Date.parse(own_.bars.at(-1).t)):null;
+  let proxy=[];
+  if(oldest&&symbol!=='SPY'){
+   let token=null;
+   for(let i=0;i<3;i++){const next=await page('SPY',{start:oldest,sort:'asc',limit:'5000',...(token?{page_token:token}:{})});proxy.push(...next.bars);token=next.token;if(!token)break;}
+  }
+  let sessions=new Map();
+  if(spec.minutes&&oldest){
+   const start=dateOf(Date.parse(oldest)),last=dateOf(Date.parse(before));
+   const calendar=await request('https://api.alpaca.markets/v2/calendar',{start,end:last});
+   sessions=new Map(calendarRows(calendar,start,last,400).map(row=>[row.date,row]));
+  }
+  const points=rows=>rows.map(raw=>pointFor(raw,spec,window,sessions)).filter(Boolean).sort((a,b)=>a.timestamp.localeCompare(b.timestamp));
+  const found=points(own_.bars);
+  return {schemaVersion:1,symbol,range,checkedAt:iso(at),canExecute:false,points:found,benchmark:symbol==='SPY'?found:points(proxy),before:oldest,done:!own_.token||!oldest};
+ }catch{fail(503,'Older price history could not be verified.');}
 }
